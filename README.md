@@ -3,7 +3,7 @@
 [![CI](https://github.com/brandontautuan/totemcli/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/brandontautuan/totemcli/actions/workflows/ci.yml) · [Contribute](CONTRIBUTING.md) · [Report a bug](https://github.com/brandontautuan/totemcli/issues/new?template=bug.yml) · [Request a feature](https://github.com/brandontautuan/totemcli/issues/new?template=feature.yml) · [Security](SECURITY.md)
 
 ```text
-  ✦  TotemCLI  v0.4.0
+  ✦  TotemCLI  v0.4.1
      ~/workspace
 
                                           ⢀⣀
@@ -56,7 +56,12 @@ Run `make install` to install from the checkout.
 
 </details>
 
-With a packaged release, run `npm install -g ./totemcli-0.4.0.tgz` to install both `totemcli` and `totem`. It bundles native macOS and Linux executables for arm64 and x64. No install script or Rust toolchain is needed.
+With Node.js and npm, install the [prebuilt release](https://github.com/brandontautuan/totemcli/releases/tag/v0.4.1) for macOS or Linux on arm64 or x64. It includes both `totemcli` and `totem` and needs no Rust toolchain or install script. Skip the shell alias above if you use this method.
+
+```sh
+npm install -g https://github.com/brandontautuan/totemcli/releases/download/v0.4.1/totemcli-0.4.1.tgz
+totem
+```
 
 Type your task. TotemCLI uses your configured or saved model. Otherwise it looks on your PATH for Codex CLI first, then Claude Code. Startup runs neither CLI and makes no model request. Without an installed CLI, use `/connect` to add an API key or `/models` to browse your configured server. Solo runs one worker at a time. Routing and extra workers are opt-in. You can [ask for a second opinion in the conversation](#fix-a-bug-with-a-swarm).
 
@@ -166,7 +171,7 @@ The last command saves both choices, with Codex active in this example. Direct m
 
 If a surprising model appears, check `/status` for the selection source. A shell override (`TOTEMCLI_MODEL` or legacy `TOTEMCODE_MODEL`) takes precedence over a saved preference. Use `/default clear` to forget a saved default. Fresh installs never pick an arbitrary server model. Only `/models` or an explicit connection browses a server. No model weights or hosted router access ship with the CLI.
 
-- Select `codex` or `codex:MODEL_ID` for an ephemeral read-only Codex request in an empty temporary directory. Responses are buffered. The CLI uses low reasoning effort and a five-minute deadline. Requests use your account and may incur charges.
+- Select `codex` or `codex:MODEL_ID` for an ephemeral, read-only request in a private temporary directory. The terminal shows the current stage and displays the final reply when Codex reports a completed turn. Cleanup runs in the background. Tool requests still require a clean exit. A standalone greeting in an empty chat uses shorter instructions and skips skill descriptions. It still calls your selected model. The CLI uses low reasoning effort and a five-minute deadline. Requests use your account and may incur charges.
 - Select `cli:claude` or `cli:claude:sonnet` to use your installed Claude Code account. TotemCLI requests restricted safe mode, no tools, no MCP servers and no session persistence. This requires a Claude Code version with these options. Managed organization policies still apply. Requests are buffered with a five-minute deadline and may incur charges. For compatibility, `--model claude` in a shell still means an HTTP model. Use `--model cli:claude:sonnet` for the installed CLI.
 - For an OpenAI-compatible server, set `TOTEMCLI_BASE_URL` to the API root including `/v1` and `TOTEMCLI_MODEL` to its model ID. The default endpoint is local Ollama at `http://127.0.0.1:11434/v1`. Use `/models` to list HTTP models and `/model NAME` to switch. Supply `TOTEMCLI_API_KEY` through a secret manager if needed and explicitly set the base URL. Use HTTPS outside loopback. HTTP chat supports streaming, with a five-minute read timeout and a 30-minute request limit.
 - Use `/default` to save the active setup, or `/default codex` to select and save an installed CLI directly. `/default clear` removes it. The preference is local and applies to new interactive sessions on the same endpoint. A saved agent, backup or routing policy also requires the same router and profiles. Explicit model flags, environment model settings and resumes take precedence.

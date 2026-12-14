@@ -15,6 +15,7 @@ pub const DEFAULT_BASE: &str = "http://127.0.0.1:11434/v1";
 pub enum Output {
     Silent,
     Text,
+    Greeting,
     WithTools,
     WithMcp,
 }
@@ -305,7 +306,10 @@ impl Provider {
         if let Some(adapter) = Adapter::from_model(model) {
             let answer = tokio::time::timeout(
                 Duration::from_secs(300),
-                wait_for(adapter.label(), adapter.run(model, messages, images, LIMIT)),
+                wait_for(
+                    adapter.label(),
+                    adapter.run(model, messages, images, output, LIMIT),
+                ),
             )
             .await
             .with_context(|| format!("{} timed out after five minutes", adapter.label()))??;

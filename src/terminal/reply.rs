@@ -19,6 +19,8 @@ struct Reply {
     speaker: Speaker,
     id: String,
     waiting: Cell<bool>,
+    since: Instant,
+    stage: Cell<Option<&'static str>>,
     started: Cell<bool>,
     body: RefCell<Body>,
 }
@@ -222,15 +224,21 @@ impl Reply {
         Ok(())
     }
 
-    fn progress(&self, elapsed: Duration, frame: usize) {
+    fn progress(&self, frame: usize) {
         const DOTS: &[char] = &['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏'];
         let mark = DOTS[frame % DOTS.len()];
         let cols = totemcli::columns();
-        let time = elapsed.as_secs();
+        let time = self.since.elapsed().as_secs();
         let stop = if cols >= 48 { "    Ctrl+C to stop" } else { "" };
         let mut line = format!("  {mark} {}", self.speaker.provider);
         if !self.id.is_empty() {
             line.push_str(&format!("  @{}", self.id));
+        }
+        if let Some(stage) = self.stage.get()
+            && line.width() + stage.len() + stop.len() + 13 < cols
+        {
+            line.push_str("  ·  ");
+            line.push_str(stage);
         }
         if time > 0 {
             line.push_str(&format!("  ·  {time}s"));
@@ -283,6 +291,16 @@ impl Drop for Reply {
     }
 }
 
+pub(crate) fn stage(name: &'static str) {
+    // A state transition can land between timer ticks, particularly when
+    // motion is disabled. Refresh a visible wait line immediately.
+    let _ = REPLY.try_with(|reply| {
+        if reply.stage.replace(Some(name)) != Some(name) && reply.waiting.get() {
+            reply.progress(0);
+        }
+    });
+}
+
 pub fn active() -> bool {
     REPLY.try_with(|_| ()).is_ok()
 }
@@ -322,12 +340,13 @@ pub async fn run<T>(
         speaker: Speaker::new(session, model),
         id: crate::provider::clean(id).into_owned(),
         waiting: Cell::new(false),
+        since: Instant::now(),
+        stage: Cell::new(None),
         started: Cell::new(false),
         body: RefCell::default(),
     };
     let moving = std::env::var("TOTEMCLI_MOTION").as_deref() != Ok("off");
     let response = REPLY.scope(reply, async {
-        let start = Instant::now();
         let mut frame = 0;
         tokio::pin!(request);
         loop {
@@ -346,7 +365,7 @@ pub async fn run<T>(
             if REPLY.with(|r| r.started.get()) {
                 return request.await;
             }
-            REPLY.with(|r| r.progress(start.elapsed(), if moving { frame } else { 0 }));
+            REPLY.with(|r| r.progress(if moving { frame } else { 0 }));
             frame += 1;
         }
     });
@@ -485,6 +504,8 @@ mod tests {
             },
             id: String::new(),
             waiting: Cell::new(true),
+            since: Instant::now(),
+            stage: Cell::new(None),
             started: Cell::new(false),
             body: RefCell::default(),
         };

@@ -1,8 +1,9 @@
 //! Only explicit, built-in adapters can start a local CLI. No shell commands.
-use crate::continuity::Limit;
+mod codex;
+use crate::{continuity::Limit, provider::Output, terminal::reply};
 use anyhow::{Context, Result, ensure};
 use serde_json::Value;
-use std::{env, path::PathBuf, process::Stdio};
+use std::{env, io::IsTerminal, path::PathBuf, process::Stdio, time::Duration};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     process::Command,
@@ -307,6 +308,7 @@ impl Adapter {
         model: &str,
         messages: &[Value],
         images: &[crate::images::Image],
+        output: Output,
         limit: usize,
     ) -> Result<String> {
         let label = self.label();
@@ -319,9 +321,20 @@ impl Adapter {
         directory.permissions(std::os::unix::fs::PermissionsExt::from_mode(0o700));
         let dir = directory.tempdir()?;
         let structured = matches!(self, Self::Claude) && !images.is_empty();
+        let events = matches!(self, Self::Codex)
+            && output != Output::Silent
+            && std::io::stdout().is_terminal()
+            && std::io::stdin().is_terminal();
         match self {
             Self::Codex => {
                 configure_codex(&mut cmd);
+                if events {
+                    cmd.arg("--json");
+                    reply::stage("Starting");
+                    if output == Output::Greeting {
+                        codex::greeting(&mut cmd, dir.path())?;
+                    }
+                }
                 for (i, image) in images.iter().enumerate() {
                     let file = dir.path().join(format!("image-{i}.{}", image.format));
                     std::fs::write(&file, &image.bytes)?;
@@ -399,19 +412,56 @@ impl Adapter {
             input.push('\n');
         }
         let mut stdin = child.stdin.take().unwrap();
-        let mut stdout = child.stdout.take().unwrap().take((limit + 1) as u64);
-        let mut text = String::new();
-        // Some CLIs write output before consuming a large stdin payload.
-        let (written, _, stderr) = tokio::try_join!(
-            async move { Ok::<_, anyhow::Error>(stdin.write_all(input.as_bytes()).await) },
-            async {
-                stdout.read_to_string(&mut text).await?;
-                ensure!(text.len() <= limit, "{label} output exceeded limit");
-                Ok(())
-            },
-            async { Ok(diagnostic_tail(child.stderr.take().unwrap()).await?) }
-        )?;
+        let stdout = child.stdout.take().unwrap();
+        let diagnostics = diagnostic_tail(child.stderr.take().unwrap());
+        tokio::pin!(diagnostics);
+        // Keep all three pipes moving even when a CLI writes before consuming stdin.
+        let exchange = async move {
+            tokio::try_join!(
+                async move { Ok::<_, anyhow::Error>(stdin.write_all(input.as_bytes()).await) },
+                async {
+                    if events {
+                        return codex::read(stdout, limit).await;
+                    }
+                    let mut text = String::new();
+                    stdout
+                        .take(limit as u64 + 1)
+                        .read_to_string(&mut text)
+                        .await?;
+                    ensure!(text.len() <= limit, "{label} output exceeded limit");
+                    Ok(codex::Response::Plain(text))
+                }
+            )
+        };
+        tokio::pin!(exchange);
+        let ((written, response), stderr) = tokio::select! {
+            result = &mut exchange => (result?, None),
+            result = &mut diagnostics => (exchange.await?, Some(result?)),
+        };
+        // A completed text turn is definitive. Leave process teardown off the
+        // prompt path. Never act on a possible tool request before a clean exit.
+        if let codex::Response::Completed(text) = &response
+            && written.is_ok()
+            && !text.trim_start().starts_with('{')
+        {
+            finish_codex(worker, dir);
+            return Ok(text.trim().to_owned());
+        }
+        let stderr = match stderr {
+            Some(bytes) => bytes,
+            None => diagnostics.await?,
+        };
         let status = child.wait().await?;
+        let text = match response {
+            codex::Response::Failed { message, partial } => {
+                return Err(codex::Response::failure(
+                    model,
+                    &message,
+                    partial || written.is_err() || !matches!(status.code(), Some(1..=125)),
+                ));
+            }
+            codex::Response::Plain(text) | codex::Response::Completed(text) => text,
+        };
         if matches!(status.code(), Some(1..=125))
             && let Some(limit) = failed_limit(&text, &stderr)
         {
@@ -439,6 +489,24 @@ impl Adapter {
         }
         Ok(text.trim().to_owned())
     }
+}
+
+// Readline blocks the current-thread runtime between turns. Reap in the
+// blocking pool so an idle prompt cannot leave a zombie or a temp directory.
+fn finish_codex(mut worker: Worker, dir: tempfile::TempDir) {
+    tokio::task::spawn_blocking(move || {
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        let mut delay = Duration::from_millis(10);
+        while std::time::Instant::now() < deadline {
+            if !matches!(worker.0.try_wait(), Ok(None)) {
+                break;
+            }
+            std::thread::sleep(delay);
+            delay = (delay * 2).min(Duration::from_millis(100));
+        }
+        drop(worker);
+        drop(dir);
+    });
 }
 
 fn configure_codex(cmd: &mut Command) {

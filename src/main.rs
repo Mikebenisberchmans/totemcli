@@ -1199,7 +1199,18 @@ impl Session {
         } else {
             None
         };
-        let output = if edit {
+        let output = if tools
+            && !attached
+            && self.mcp.is_none()
+            && agent.is_none()
+            && matches!(
+                native::Adapter::from_model(model),
+                Some(native::Adapter::Codex)
+            )
+            && self.initial_greeting(task)
+        {
+            Output::Greeting
+        } else if edit {
             system.push('\n');
             system.push_str(&solve::edit_format(&files));
             Output::Silent
@@ -1354,6 +1365,32 @@ impl Session {
             self.record_chat(task, answer);
         }
         Ok(None)
+    }
+
+    // Keep the full worker whenever a greeting comes with project context.
+    fn initial_greeting(&self, task: &str) -> bool {
+        const GREETINGS: &[&str] = &[
+            "hi",
+            "hey",
+            "hello",
+            "yo",
+            "hiya",
+            "howdy",
+            "hey there",
+            "hi there",
+            "hello there",
+            "good morning",
+            "good evening",
+            "👋",
+        ];
+        let words = task.trim().trim_end_matches(['!', '.', '?']);
+        task.len() <= 24
+            && self.state.history.is_empty()
+            && self.state.goal.is_empty()
+            && self.state.latest.is_empty()
+            && self.state.decisions.is_empty()
+            && self.state.proposal.is_none()
+            && GREETINGS.iter().any(|s| words.eq_ignore_ascii_case(s))
     }
 
     fn record_chat(&mut self, task: &str, answer: String) {

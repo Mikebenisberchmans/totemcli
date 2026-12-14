@@ -282,3 +282,114 @@ class Preferences:
             ask("/memory clear")
             self.assertNotIn("stable IDs", path.read_text())
             self.quit(m, p)
+
+    def event_worker(self):
+        bins = self.mock_native_pair()
+        codex = bins / "codex"
+        codex.write_text(codex.read_text().splitlines()[0] + "\n" + r"""
+import json, os, sys, time
+from pathlib import Path
+root = Path(__file__).parent
+turns = json.loads(sys.stdin.read().split("\n", 1)[1])
+task = json.loads(turns[-1]["content"])["task"]
+with (root / "events").open("a") as log:
+    print(json.dumps([sys.argv[1:], turns]), file=log)
+if "--json" not in sys.argv:
+    print("plain output")
+    sys.exit()
+def emit(kind, **kw):
+    print(json.dumps(dict(type=kind, **kw)), flush=True)
+if task == "slow":
+    time.sleep(.22)  # Cross the first progress tick with motion off.
+emit("thread.started", thread_id="private-thread")
+emit("turn.started")
+emit("item.completed", item=dict(type="reasoning", text="private reasoning"))
+emit("item.completed", item=dict(type="command_execution", aggregated_output="private output"))
+if task in ("quota", "partial", "auth"):
+    if task == "partial":
+        emit("item.completed", item=dict(type="agent_message", text="partial reply"))
+    error = "usage_limit_reached" if task != "auth" else "401 authentication error, usage_limit_reached"
+    emit("turn.failed", error=dict(message=error + " private diagnostic"))
+    sys.exit(1)
+if task == "slow":
+    time.sleep(.15)
+emit("item.completed", item=dict(type="agent_message", phase="commentary", text="private progress"))
+emit("item.completed", item=dict(type="agent_message", text="response from model"))
+if task == "interrupted":
+    sys.exit()
+if task == "malformed":
+    print("private garbage")
+    sys.exit()
+if task == "slow":
+    (root / "pending").touch()
+emit("turn.completed", usage=dict(input_tokens=123))
+if task == "slow":
+    for _ in range(600):
+        if (root / "release").exists(): break
+        time.sleep(.01)
+    (root / "pending").unlink()
+""")
+        return bins
+
+    def test_codex_turn_completion_releases_prompt_before_process_exit(self):
+        bins = self.event_worker()
+        self.env.pop("NO_COLOR")
+        self.env["TOTEMCLI_MOTION"] = "off"
+        m, p, ask = self.interactive(columns=104)
+        ask()
+        reply = ask("slow")
+        self.assertIn("Waiting for reply", reply)
+        self.assertEqual(reply.count("response from model"), 1)
+        self.assertNotIn("private", reply)
+        self.assertNotIn("item.completed", reply)
+        self.assertTrue((bins / "pending").exists())
+        ask("continue")
+        (bins / "release").touch()
+        records = (bins / "events").read_text().splitlines()
+        self.assertEqual(len(records), 2)
+        history = json.loads(records[1])[1]
+        self.assertEqual(history[-2]["content"], "response from model")
+        self.assertNotIn("private", str(history))
+        self.quit(m, p)
+        self.assertFalse((bins / "pending").exists())
+
+    def test_codex_chat_events_fail_closed_and_only_retry_fresh_quota(self):
+        bins = self.event_worker()
+        m, p, ask = self.interactive()
+        ask()
+        for task in ("interrupted", "malformed", "partial", "auth"):
+            out = ask(task)
+            self.assertNotIn("private", out)
+            self.assertNotIn("response from model", out)
+            self.assertNotIn("claude answered", out)
+            self.assertFalse((bins / "requests").exists())
+        self.assertIn("claude answered", ask("quota"))
+        self.assertEqual(len((bins / "requests").read_text().splitlines()), 1)
+        self.quit(m, p)
+
+    def test_codex_short_greeting_is_real_pinned_and_context_free_only(self):
+        bins = self.event_worker()
+        m, p, ask = self.interactive("--model", "codex:exact-model")
+        ask()
+        self.assertIn("response from model", ask("Hi!"))
+        ask("hi")
+        ask("/clear")
+        ask("hi, can you fix a bug?")
+        ask("/clear")
+        ask("/open add.rs")
+        ask("hi")
+        ask("/close")
+        ask("/remember Retain this requirement")
+        ask("hello")
+        self.quit(m, p)
+        records = [json.loads(x) for x in (bins / "events").read_text().splitlines()]
+        self.assertEqual(len(records), 5)
+        for i, (flags, turns) in enumerate(records):
+            self.assertIn("--ignore-user-config", flags)
+            self.assertIn("--ephemeral", flags)
+            self.assertIn("--json", flags)
+            self.assertEqual(flags[flags.index("--model")+1], "exact-model")
+            self.assertEqual(flags[flags.index("--sandbox")+1], "read-only")
+            self.assertEqual(any(k.startswith("model_instructions_file=") for k in flags), i == 0)
+        self.assertIn("Retain this requirement", str(records[-1][1]))
+        self.assertEqual(self.run_cli("--model", "codex", "hi").strip(), "plain output")
