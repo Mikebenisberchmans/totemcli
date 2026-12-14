@@ -3,7 +3,7 @@
 [![CI](https://github.com/brandontautuan/totemcli/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/brandontautuan/totemcli/actions/workflows/ci.yml) · [Contribute](CONTRIBUTING.md) · [Report a bug](https://github.com/brandontautuan/totemcli/issues/new?template=bug.yml) · [Request a feature](https://github.com/brandontautuan/totemcli/issues/new?template=feature.yml) · [Security](SECURITY.md)
 
 ```text
-  ✦  TotemCLI  v0.3.1
+  ✦  TotemCLI  v0.3.2
      ~/workspace
 
                                           ⢀⣀
@@ -287,7 +287,7 @@ Try this in the same shell after exiting the CLI. The example creates an isolate
 )
 ```
 
-In a terminal, the review shows filenames, change counts, line numbers and nearby context. Additions are green and removals are red, with explicit plus and minus signs. Interactive repairs show the last eight lines of visible test output. Private guard output stays separate. Set `NO_COLOR=1` for a plain unified diff.
+In a color terminal, green and red backgrounds span each added or removed row, including wrapped lines. The gutter shows line numbers and explicit plus and minus signs. Surrounding code uses syntax colors for common file types. Interactive repairs show the last eight lines of visible test output. Private guard output stays separate. Set `NO_COLOR=1` or pipe the output for a plain unified diff.
 
 The original file stays unchanged. With redirected output, progress goes to stderr and the proposed unified diff goes to stdout. Use `--check --file maths.py --test checks.py` for a local test without calling a model. Add up to six supporting files with repeated `--with PATH` flags.
 

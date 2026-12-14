@@ -1,6 +1,7 @@
 //! Interactive-only state. Scripts never see menus, prompts or history.
 mod composer;
 mod connect;
+pub(crate) mod highlight;
 #[cfg(unix)]
 mod live;
 mod motion;

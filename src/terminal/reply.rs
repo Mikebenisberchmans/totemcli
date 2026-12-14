@@ -1,6 +1,9 @@
 //! A transient wait line belongs to one foreground request. Only actual
 //! answers get a transcript heading. Piped output and saved text stay raw.
-use super::Speaker;
+use super::{
+    Speaker,
+    highlight::{self, GREEN},
+};
 use std::{
     cell::{Cell, RefCell},
     io::{self, Write},
@@ -20,8 +23,6 @@ struct Reply {
     body: RefCell<Body>,
 }
 
-const GREEN: &str = "\x1b[38;5;114m";
-const RED: &str = "\x1b[38;5;210m";
 const RESET: &str = "\x1b[0m";
 const RAIL: &str = "  \x1b[2m│\x1b[0m ";
 
@@ -33,7 +34,6 @@ struct Body {
     literal: bool,
     fence: Option<(char, usize)>,
     diff: bool,
-    paint: &'static str,
 }
 
 impl Body {
@@ -46,6 +46,12 @@ impl Body {
         done: bool,
         out: &mut impl Write,
     ) -> io::Result<()> {
+        // A patch can split its sign, file header or a wide glyph across
+        // provider chunks. Complete one logical line before filling its cells.
+        if self.diff && !done && !text.contains('\n') {
+            self.pending.push_str(text);
+            return Ok(());
+        }
         let mut joined;
         let text = if self.pending.is_empty() {
             text
@@ -72,6 +78,7 @@ impl Body {
                         if let Some((marker, count)) = self.fence {
                             if marker == ch && n >= count && rest.trim().is_empty() {
                                 self.fence = None;
+                                self.diff = false;
                                 writeln!(out, "  \x1b[2m╰─{RESET}")?;
                                 continue;
                             }
@@ -91,17 +98,21 @@ impl Body {
                 }
                 self.literal = line.starts_with([' ', '\t']);
             }
-            if self.fence.is_some() {
+            if self.diff {
+                if !complete {
+                    self.pending.push_str(line);
+                    break;
+                }
+                for row in highlight::patch(line, width) {
+                    writeln!(out, "{row}")?;
+                }
+                continue;
+            } else if self.fence.is_some() {
                 if self.column == 0 {
                     out.write_all(RAIL.as_bytes())?;
-                    self.paint = match (self.diff, line.as_bytes().first()) {
-                        (true, Some(b'-')) => RED,
-                        (true, Some(b'+')) | (false, _) => GREEN,
-                        _ => "",
-                    };
                 }
                 if !line.is_empty() {
-                    self.span(line, self.paint, width, out)?;
+                    self.span(line, GREEN, width, out)?;
                 }
             } else {
                 self.prose(line, width, complete, out)?;
@@ -400,11 +411,52 @@ mod tests {
         let text = String::from_utf8(out).unwrap();
         assert!(text.contains(&format!("Try \x1b[1mthis{RESET} in {GREEN}game.py{RESET}.")));
         assert!(text.contains(&format!("{GREEN}    print('`hi` **'){RESET}")));
-        assert!(text.contains(&format!("{RED}-old{RESET}")));
-        assert!(text.contains(&format!("{GREEN}+new{RESET}")));
+        for (content, background) in [("-old", 52), ("+new", 22)] {
+            let line = text.lines().find(|l| l.contains(content)).unwrap();
+            assert!(line.contains(&format!("\x1b[48;5;{background}m")));
+            assert!(line.ends_with(RESET));
+        }
         assert!(text.ends_with("unmatched `\n"));
         assert!(!text.contains("```"));
         assert_eq!(text.matches("╰─").count(), 2);
+    }
+
+    #[test]
+    fn diff_streams_match_a_single_response_at_every_split() {
+        let patch = "~~~patch\n--- a/f\n+++ b/f\n@@ -1 +1 @@\n-\told 界\n+new 👩🏽‍💻 e\u{301} text that wraps\n+\n~~~\nend";
+        for width in [16, 38, 80, 487] {
+            let mut full = Vec::new();
+            Body::default()
+                .render(patch, width, true, &mut full)
+                .unwrap();
+            let text = std::str::from_utf8(&full).unwrap();
+            assert!(text.ends_with(&format!("{RAIL}end\n")));
+            for line in text.lines().filter(|s| s.contains("\x1b[48;")) {
+                assert!(line.ends_with(RESET));
+                assert!(!line.contains("+++ ") && !line.contains("--- "));
+            }
+            for (i, _) in patch.char_indices() {
+                let mut body = Body::default();
+                let mut out = Vec::new();
+                body.render(&patch[..i], width, false, &mut out).unwrap();
+                body.render(&patch[i..], width, false, &mut out).unwrap();
+                body.render("", width, true, &mut out).unwrap();
+                assert_eq!(out, full, "split at byte {i} with width {width}");
+            }
+        }
+        let mut body = Body::default();
+        let mut out = Vec::new();
+        body.render("~~~diff\n+", 106, false, &mut out).unwrap();
+        body.render("0123456789012345", 16, false, &mut out)
+            .unwrap();
+        body.render("", 16, true, &mut out).unwrap();
+        assert_eq!(
+            String::from_utf8(out)
+                .unwrap()
+                .matches("\x1b[48;5;22m")
+                .count(),
+            2
+        );
     }
 
     #[test]

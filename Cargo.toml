@@ -1,6 +1,6 @@
 [package]
 name = "totemcli"
-version = "0.3.1"
+version = "0.3.2"
 edition = "2024"
 description = "A terminal coding assistant for personal models, reviewable edits and isolated regression checks"
 readme = "README.md"
@@ -21,6 +21,7 @@ sha2 = "0.10"
 similar = "3.3"
 tempfile = "3"
 toml = { version = "1.1", default-features = false, features = ["parse", "serde", "std"] }
+unicode-segmentation = "1"
 unicode-width = "0.2"
 zeroize = "1"
 tokio = { version = "1", features = ["macros", "rt", "signal", "sync", "time", "process", "io-util", "net"] }

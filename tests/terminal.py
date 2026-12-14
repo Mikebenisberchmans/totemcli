@@ -5,6 +5,7 @@ import hashlib
 import json
 import os
 import pty
+import re
 import select
 import shutil
 import signal
@@ -640,7 +641,12 @@ else:
             self.assertNotIn("local.py", str(messages))
         self.assertIn("left + right", data["proposed_change"])
         self.assertNotIn("original_failure", data)
-        self.assertIn("left + right", ask("/jobs 1"))
+        self.assertNotIn("\x1b", data["proposed_change"])
+        detail = ask("/jobs 1")
+        self.assertIn("left + right", detail)
+        for output in (reply, detail):
+            self.assertRegex(output, r"\x1b\[48;5;52m[^\r\n]*left - right")
+            self.assertRegex(output, r"\x1b\[48;5;22m[^\r\n]*left \+ right")
         self.assertIn("Adds both operands.", ask("/jobs 2"))
         ask("apply it")
         self.assertIn("left + right", (self.root / "maths.py").read_text())
@@ -721,11 +727,13 @@ else:
         self.assertIn("more changed lines", preview)
         self.assertIn("show the diff", preview)
         self.assertNotIn("change 19", preview)
+        self.assertIn("\x1b[48;5;22m", preview)
         self.assertIn("change 39", preview)
         review = json.loads((bins / "requests").read_text().splitlines()[-1])[1]
         self.assertIn("change 19", json.loads(review[-1]["content"])["proposed_change"])
         full = ask("show the diff")
         self.assertIn("change 19", full)
+        self.assertRegex(full, r"\x1b\[48;5;22m[^\r\n]*change 19")
         self.assertNotIn("more changed lines", full)
         self.assertIn("Applied", ask("yes"))
         self.assertIn("change 19", (self.root / "maths.py").read_text())
@@ -2934,8 +2942,8 @@ else:
         )
         prompt()
         output = prompt("/solve fix addition")
-        self.assertIn("\x1b[31mFAIL  visible.py", output)
-        self.assertIn("\x1b[32mPASS  visible.py", output)
+        self.assertIn("\x1b[38;5;210mFAIL  visible.py", output)
+        self.assertIn("\x1b[38;5;114mPASS  visible.py", output)
         self.assertIn("│ total 5", output)
         self.assertIn('File "visible.py"', output)
         self.assertNotIn('File "<string>"', output)
@@ -2946,25 +2954,39 @@ else:
 
     def test_colored_code_review_and_plain_patches(self):
         del self.env["NO_COLOR"]
-        master, proc, prompt = self.interactive("--file", "add.rs")
+        master, proc, prompt = self.interactive("--file", "add.rs", columns=106)
         # Monochrome chrome uses emphasis only. Color is reserved for code.
         self.assertNotRegex(prompt(), r"\x1b\[(?:[34][0-9]|9[0-9])m")
         review = prompt("/edit repair")
-        self.assertIn("\x1b[32madd.rs\x1b[0m", review)
-        self.assertIn("\x1b[32m+1\x1b[0m", review)
-        self.assertIn("\x1b[31m-1\x1b[0m", review)
-        self.assertRegex(review, r"\x1b\[31m\s*1  - .*left - right.*\x1b\[0m")
-        self.assertRegex(review, r"\x1b\[32m\s*1  \+ .*left \+ right.*\x1b\[0m")
-        self.assertIn("\x1b[32madd.rs", prompt("/diff"))
+        self.assertIn("\x1b[38;5;114madd.rs\x1b[0m", review)
+        self.assertIn("\x1b[38;5;114m+1\x1b[0m", review)
+        self.assertIn("\x1b[38;5;210m-1\x1b[0m", review)
+        self.assertIn("\x1b[38;5;81mfn\x1b[0m", review)
+        for paint, sign in [(52, "-"), (22, "+")]:
+            line = next(s for s in review.splitlines() if f"\x1b[48;5;{paint}m" in s)
+            self.assertTrue(line.startswith(f"  \x1b[48;5;{paint}m"))
+            self.assertTrue(line.endswith("\x1b[0m"))
+            text = re.sub(r"\x1b\[[0-9;]+m", "", line)
+            self.assertEqual(len(text), 104)
+            self.assertIn(f"1 {sign} fn add", text)
+            self.assertIn(f"left {sign} right", text)
+        termios.tcsetwinsize(master, (24, 32))
+        small = prompt("/diff")
+        for paint in [52, 22]:
+            lines = [s for s in small.splitlines() if f"\x1b[48;5;{paint}m" in s]
+            self.assertGreater(len(lines), 1)
+            for line in lines:
+                self.assertEqual(len(re.sub(r"\x1b\[[0-9;]+m", "", line)), 30)
+                self.assertTrue(line.endswith("\x1b[0m"))
         self.assertEqual(self.file.read_text(), self.original)
-        self.assertIn("Applied  \x1b[32madd.rs", prompt("/apply"))
+        self.assertIn("Applied  \x1b[38;5;114madd.rs", prompt("/apply"))
         self.server.candidates = {
             "personal": (
                 0,
                 dict(before=self.original.splitlines(keepends=True)[1], after=""),
             )
         }
-        self.assertIn("\x1b[31madd.rs", prompt("/edit remove last line"))
+        self.assertIn("\x1b[38;5;210madd.rs", prompt("/edit remove last line"))
         self.quit(master, proc)
         raw = self.run_cli("--file", "add.rs", "--edit", "remove last line")
         self.assertIn("+++ b/add.rs", raw)
@@ -2976,6 +2998,31 @@ else:
             text=True,
             check=True,
         )
+
+    def test_unicode_diff_and_plain_fallback(self):
+        before = 'const item = "🦀";\r\n'
+        after = 'const item = "👩🏽‍💻";\r\n\r\n'
+        path = self.root / "label.ts"
+        path.write_bytes(before.encode())
+        self.server.candidates = {"personal": (0, dict(before=before, after=after))}
+        m, p, ask = self.interactive("--file", path.name, columns=48)
+        ask()
+        self.assertIn("+++ b/label.ts", ask("/edit change item"))
+        self.quit(m, p)
+
+        self.env.pop("NO_COLOR")
+        m, p, ask = self.interactive("--file", path.name, columns=48)
+        ask()
+        review = ask("/edit change item")
+        for text in ("🦀", "👩🏽‍💻"):
+            row = next(line for line in review.splitlines() if text in line)
+            self.assertIn(" " * 44 + "\x1b[44D", row)
+            self.assertTrue(row.endswith("\x1b[0m"))
+        self.assertEqual(review.count("\x1b[48;5;22m"), 2)
+        self.assertEqual(path.read_bytes(), before.encode())
+        self.assertIn("Applied", ask("yes"))
+        self.assertEqual(path.read_bytes(), after.encode())
+        self.quit(m, p)
 
     def test_live_box_shows_green_code_and_keeps_the_next_message_local(self):
         self.env.pop("NO_COLOR")
@@ -3000,8 +3047,8 @@ else:
         self.assertIn("\x1b[38;5;78m●".encode(), reply)
         self.assertIn(b"\x1b[38;5;114mplay.py", reply)
         self.assertIn(b"\x1b[38;5;114mprint(59)", reply)
-        self.assertIn(b"\x1b[38;5;210m-old", reply)
-        self.assertIn(b"\x1b[38;5;114m+new", reply)
+        self.assertRegex(reply, rb"\x1b\[48;5;52m[^\r\n]*-old")
+        self.assertRegex(reply, rb"\x1b\[48;5;22m[^\r\n]*\+new")
         self.assertNotIn(b"```", reply)
         tail = reply.split(b"+new", 1)[1]
         if "use 界".encode() not in tail:

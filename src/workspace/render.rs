@@ -1,24 +1,24 @@
 //! Human review is separate from the exact patch used for workers and pipes.
 use super::{Change, Proposal};
-use crate::provider::clean;
+use crate::{
+    provider::clean,
+    terminal::highlight::{self, GREEN, RED, Row},
+};
 use similar::{ChangeTag, TextDiff};
-use std::{fmt::Write, time::Duration};
+use std::time::Duration;
 use totemcli::styled;
 
-const GREEN: &str = "\x1b[32m";
-const RED: &str = "\x1b[31m";
 const DIM: &str = "\x1b[2m";
 const RESET: &str = "\x1b[0m";
 
 pub(crate) fn show_job_diff(preview: &str) {
+    let color = styled();
+    let columns = totemcli::columns();
     for line in preview.lines() {
-        let color = match line.as_bytes().first() {
-            Some(b'+') => GREEN,
-            Some(b'-') => RED,
-            _ => DIM,
-        };
-        if styled() {
-            println!("  {color}{line}{RESET}");
+        if color {
+            for row in highlight::patch(line, columns) {
+                println!("{row}");
+            }
         } else {
             println!("{line}");
         }
@@ -53,8 +53,14 @@ impl crate::verify::Check {
     }
 }
 
+enum View {
+    Applied,
+    Full,
+    Preview(usize),
+}
+
 impl Change {
-    fn review(&self, summary: bool) -> String {
+    fn review(&self, view: View) -> bool {
         let diff = TextDiff::configure()
             .timeout(Duration::from_millis(45))
             .diff_lines(self.source.text.as_str(), self.revised.as_str());
@@ -68,17 +74,41 @@ impl Change {
         }
         let filename = clean(&self.source.path);
         let color = if added == 0 { RED } else { GREEN };
-        let status = match (summary, self.source.create) {
-            (true, _) => "Applied",
-            (false, true) => "New",
+        let status = match view {
+            View::Applied => "Applied",
+            _ if self.source.create => "New",
             _ => "Edit",
         };
-        let mut out = format!(
-            "  {status}  {color}{filename}{RESET}  {GREEN}+{added}{RESET}  {RED}-{removed}{RESET}\n"
+        println!(
+            "  {status}  {color}{filename}{RESET}  {GREEN}+{added}{RESET}  {RED}-{removed}{RESET}"
         );
-        if summary {
-            return out;
+        if matches!(view, View::Applied) {
+            return false;
         }
+        // Stream full reviews immediately. In an automatic preview keep only
+        // the visible rows, dropping context before folding the middle.
+        let mut rows: Vec<Row> = Vec::new();
+        let mut folded = false;
+        let mut skipped = 0;
+        let mut emit = |row: Row| {
+            let View::Preview(budget) = view else {
+                println!("{row}");
+                return;
+            };
+            if !folded && rows.len() == budget {
+                folded = true;
+                rows.retain(|r| r.tag != ChangeTag::Equal);
+            }
+            if folded && row.tag == ChangeTag::Equal {
+                return;
+            }
+            if rows.len() == budget {
+                rows.remove(budget.div_ceil(2));
+                skipped += 1;
+            }
+            rows.push(row);
+        };
+        let columns = totemcli::columns();
         let width = (self
             .source
             .text
@@ -88,37 +118,47 @@ impl Change {
         .to_string()
         .len()
         .max(3);
-        for (i, group) in diff.grouped_ops(2).iter().enumerate() {
+        for (i, group) in diff.grouped_ops(3).iter().enumerate() {
             if i > 0 {
-                writeln!(out, "  {DIM}{:>width$}  ···{RESET}", "").unwrap();
+                emit(Row::note(format!("{:>width$}  ···", "")));
             }
             for op in group {
                 for line in diff.iter_changes(op) {
-                    let (color, sign) = match line.tag() {
-                        ChangeTag::Insert => (GREEN, '+'),
-                        ChangeTag::Delete => (RED, '-'),
-                        ChangeTag::Equal => (DIM, '│'),
+                    let sign = match line.tag() {
+                        ChangeTag::Insert => '+',
+                        ChangeTag::Delete => '-',
+                        ChangeTag::Equal => ' ',
                     };
                     let number = line.new_index().or_else(|| line.old_index()).unwrap() + 1;
                     let text = clean(line.value().trim_end_matches(['\n', '\r']));
-                    writeln!(out, "  {color}{number:>width$}  {sign} {text}{RESET}").unwrap();
+                    let gutter = format!("{number:>width$} {sign} ");
+                    for row in highlight::rows(line.tag(), &gutter, &text, &filename, columns) {
+                        emit(row);
+                    }
                     if line.missing_newline() {
-                        writeln!(
-                            out,
-                            "  {DIM}{:>width$}    No newline at end of file{RESET}",
+                        emit(Row::note(format!(
+                            "{:>width$}   No newline at end of file",
                             ""
-                        )
-                        .unwrap();
+                        )));
                     }
                 }
             }
         }
-        out
+        let middle = rows.len().div_ceil(2);
+        for (i, row) in rows.iter().enumerate() {
+            if skipped > 0 && i == middle {
+                println!("     {DIM}… {skipped} more changed lines{RESET}");
+            }
+            println!("{row}");
+        }
+        folded
     }
 
     pub(super) fn show(&self) {
         if styled() {
-            println!("\n{}", self.review(false));
+            println!();
+            self.review(View::Full);
+            println!();
         } else {
             print!("{}", self.preview());
         }
@@ -138,28 +178,7 @@ impl Proposal {
         let mut folded = false;
         println!();
         for file in self.changed() {
-            let diff = file.review(false);
-            let mut lines = diff.lines();
-            println!("{}", lines.next().unwrap_or_default());
-            if lines.clone().count() <= budget {
-                for line in lines {
-                    println!("{line}");
-                }
-                continue;
-            }
-            folded = true;
-            let changed: Vec<_> = lines.filter(|l| !l.starts_with("  \x1b[2m")).collect();
-            let head = budget.div_ceil(2).min(changed.len());
-            let tail = head.max(changed.len().saturating_sub(budget / 2));
-            for line in &changed[..head] {
-                println!("{line}");
-            }
-            if tail > head {
-                println!("     {DIM}… {} more changed lines{RESET}", tail - head);
-            }
-            for line in &changed[tail..] {
-                println!("{line}");
-            }
+            folded |= file.review(View::Preview(budget));
         }
         if folded {
             println!("  {DIM}Preview · say “show the diff” for all lines{RESET}");
@@ -176,7 +195,7 @@ impl Proposal {
     pub fn show_applied(&self) {
         if styled() {
             for file in self.changed() {
-                print!("{}", file.review(true));
+                file.review(View::Applied);
             }
         }
     }
