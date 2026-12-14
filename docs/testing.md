@@ -14,6 +14,16 @@ For the slow-response and hard-stop checks, use `TC_BUILD=release TC_SLOW_TESTS=
 
 The latency test measures startup, a saved session's `/status` command and a synthetic stream of 6,000 small events with and without session storage. It also creates a proposed edit to a 120 KiB file and verifies that `--resume --diff` returns an identical patch. Saving includes process startup, a loopback model response, validating the edit and writing the checkpoint. Resuming includes process startup, loading the checkpoint, checking the base and printing the diff. To compare two binaries, give the script both paths. It alternates the order and discards three warm-ups.
 
+## Connections, delegation and cancellation
+
+```sh
+TC_BUILD=debug python3 tests/terminal.py -v -k connect -k summon -k ctrl_c
+```
+
+The default suite uses local HTTP fixtures and temporary Codex and Claude executables. It checks the hidden paste prompt, rejected credentials, manual model selection, key isolation, two concurrent requests, partial failure, cancellation, draft preservation, and one-shot editing and repair. The HTTP concurrency test synchronizes the first two requests with a barrier so sequential calls cannot pass.
+
+On macOS, add `TC_TEST_KEYSTORE=1` to include a disposable login keychain under a temporary home directory. This checks save, relaunch, endpoint overrides and removal with a synthetic key. The optional test also works on Linux with an unlocked Secret Service and `/usr/bin/secret-tool`, where it creates and removes a temporary entry for a unique loopback URL.
+
 ## Desktop and image checks
 
 `python3 tests/desktop.py` is an optional macOS test for the debug build. Set `TC_BUILD=release` for the optimized binary. It compiles a disposable window with Swift and binds to its PID. A loopback worker and simulated Codex and Claude executables propose actions against that window. The test needs Accessibility and checks screenshots only if Screen Recording is already available. It covers scope, secure fields, stale snapshots, manual approval, single-use actions and blocking automatic handoff of desktop data. Normal CI tests the read-only MCP boundary without touching any real window.

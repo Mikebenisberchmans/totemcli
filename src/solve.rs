@@ -215,6 +215,27 @@ impl Session {
             self.state.team.is_empty() || pin.is_empty(),
             "Use either a pinned agent or a team"
         );
+        let group = if mentions {
+            crate::summon::parse(task)?
+        } else {
+            None
+        };
+        let task = group.as_ref().map_or(task, |g| g.task);
+        if let Some(group) = &group {
+            ensure!(
+                self.state.team.is_empty(),
+                "Choose /team solo before summoning a different team."
+            );
+            ensure!(
+                pin.is_empty() || group.names.is_empty(),
+                "Choose a pinned agent or named workers."
+            );
+            ensure!(
+                group.count == 2,
+                "Verified comparisons use exactly two agents."
+            );
+            ensure!(self.images.is_empty(), "Images stay with one worker.");
+        }
         let (files, tests) = self.sources()?;
         eprintln!("  baseline · {}", tests[0].path);
         let original =
@@ -238,9 +259,26 @@ impl Session {
             failure: original.output,
         };
         let mut turn = Turn::default();
-        let mut best = if let [one, two] = self.state.team.as_slice() {
-            let first = self.profile(one)?;
-            let second = self.profile(two)?;
+        let summoned;
+        let pair = if let Some(group) = group {
+            let target = if !group.names.is_empty() {
+                ""
+            } else if !pin.is_empty() {
+                pin
+            } else {
+                &self.state.settings.agent
+            };
+            let agent = self.select(target, task).await?;
+            job.validate()?;
+            summoned = group.workers(self, agent)?;
+            Some((&summoned[0], &summoned[1]))
+        } else if let [one, two] = self.state.team.as_slice() {
+            Some((self.profile(one)?, self.profile(two)?))
+        } else {
+            None
+        };
+        let mut best = if let Some((first, second)) = pair {
+            let (one, two) = (&first.id, &second.id);
             let (mut left, mut right) = (Turn::default(), Turn::default());
             let a = job.candidate(Some(first), &mut left);
             let b = job.candidate(Some(second), &mut right);

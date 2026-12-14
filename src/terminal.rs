@@ -1,5 +1,6 @@
 //! Interactive-only state. Scripts never see menus, prompts or history.
 mod composer;
+mod connect;
 mod motion;
 use crate::{HELP, Session, images, native::Adapter, provider::clean, split};
 use anyhow::{Result, ensure};
@@ -21,6 +22,7 @@ struct Shortcuts {
     picker: Option<composer::Picker>,
     status: String,
     just_selected: bool,
+    exit: composer::Exit,
     draft: images::Draft,
     logo: motion::Logo,
 }
@@ -46,7 +48,9 @@ impl Completer for Shortcuts {
                     crate::workspace::complete(&self.root, rest),
                 ));
             }
-            Some(("/edit" | "/solve" | "/plan" | "/fix", rest)) if rest.starts_with('@') => {
+            Some(("/edit" | "/solve" | "/plan" | "/fix" | "/summon", rest))
+                if rest.starts_with('@') =>
+            {
                 pos - rest.len()
             }
             _ => 0,
@@ -113,12 +117,16 @@ fn editor(
     ] {
         editor.bind_sequence(key, EventHandler::Conditional(Box::new(draft.clone())));
     }
+    let exit = composer::Exit::default();
+    editor.bind_sequence(
+        KeyEvent::ctrl('C'),
+        EventHandler::Conditional(Box::new(exit.clone())),
+    );
     // Stop drawing before clear, search, suspend or exit.
     for key in [
         KeyEvent::ctrl('L'),
         KeyEvent::ctrl('R'),
         KeyEvent::ctrl('Z'),
-        KeyEvent::ctrl('C'),
         KeyEvent::ctrl('D'),
     ] {
         editor.bind_sequence(key, EventHandler::Conditional(Box::new(logo.clone())));
@@ -132,6 +140,7 @@ fn editor(
         picker: None,
         status: String::new(),
         just_selected: false,
+        exit,
         draft: draft.clone(),
     }));
     Ok(editor)
@@ -177,12 +186,14 @@ impl Session {
 
     fn menu(&self, line: &str) -> Option<composer::Picker> {
         let mut menu = match line {
+            "/connect" => connect::picker(),
             "/model" if !Adapter::installed().is_empty() => {
                 let mut menu = composer::Picker::new("Choose a model");
                 for adapter in Adapter::installed() {
                     menu.add(adapter.label(), format!("/model {}", adapter.id()));
                 }
                 menu.add("Browse server models", "/models");
+                menu.add("Connect an API", "/connect");
                 menu
             }
             "/settings" => {
@@ -208,6 +219,10 @@ impl Session {
                     menu.add("Use automatic backup", "/backup auto");
                 }
                 menu.add("Save as default", "/default");
+                menu.add("Connect an API", "/connect");
+                if self.provider.connected() {
+                    menu.add("Disconnect API", "/disconnect");
+                }
                 menu
             }
             _ => return None,
@@ -232,7 +247,7 @@ impl Session {
         }
         if self.state.model.is_empty() {
             details.push(
-                "  No active model · use /model to browse or /model NAME to choose a model".into(),
+                "  No active model · /connect for an API key · /model to choose a model".into(),
             );
         } else if !decorated {
             details.push(format!("  {}", self.summary()));
@@ -253,7 +268,7 @@ impl Session {
         }
         details.extend(self.selection());
         if !decorated {
-            details.push("  /help  commands    Ctrl+C  exit".into());
+            details.push("  /help  commands    Ctrl+C twice  exit".into());
         }
         if crate::workspace::recovery::pending(&self.root) {
             details.push(
@@ -452,6 +467,7 @@ fn desktop_prompt(question: &str, initial: &str) -> Result<String> {
 
 async fn run_desktop(
     session: &Session,
+    exit: &composer::Exit,
     task: &str,
     model: &str,
     suggestion: Option<&crate::computer::task::Invocation>,
@@ -466,7 +482,10 @@ async fn run_desktop(
     );
     tokio::select! {
         biased;
-        _=tokio::signal::ctrl_c()=>eprintln!("  Desktop task stopped. Check the app for completed steps."),
+        _=tokio::signal::ctrl_c()=> {
+            exit.arm();
+            eprintln!("  Desktop task stopped. Check the app for completed steps.");
+        },
         result=work=>if let Err(e)=result {eprintln!("  ! {}",clean(&format!("{e:#}")));}
     }
 }
@@ -477,6 +496,7 @@ pub async fn run(mut session: Session, warning: Option<String>) -> Result<()> {
     let logo = session.welcome(decorated, warning);
     let draft = images::Draft::default();
     let mut editor = editor(&session, &draft, logo, decorated)?;
+    let exit = editor.helper().unwrap().exit.clone();
     let arrows = [KeyCode::Up, KeyCode::Down];
     let mut initial = String::new();
     let mut desktop = crate::computer::Desktop::default();
@@ -495,6 +515,7 @@ pub async fn run(mut session: Session, warning: Option<String>) -> Result<()> {
             Err(ReadlineError::Eof | ReadlineError::Interrupted) => break,
             Err(err) => return Err(err.into()),
         };
+        exit.disarm();
         let mut from_menu = false;
         let helper = editor.helper_mut().unwrap();
         // Very small terminals have no guide and skip the final editor repaint.
@@ -556,6 +577,29 @@ pub async fn run(mut session: Session, warning: Option<String>) -> Result<()> {
             editor.helper_mut().unwrap().picker = Some(picker);
             continue;
         }
+        if matches!(action, "/connect" | "/disconnect") {
+            if !attachments.is_empty() {
+                eprintln!("  Image discarded · connect without attachments.");
+                continue;
+            }
+            let outcome = if action == "/connect" {
+                tokio::select! {
+                    _=tokio::signal::ctrl_c()=>Err(anyhow::anyhow!("Connection cancelled.")),
+                    outcome=session.connect(arg)=>outcome,
+                }
+            } else {
+                session.disconnect(arg)
+            };
+            match outcome {
+                Ok(()) => {
+                    desktop = crate::computer::Desktop::default();
+                    editor.clear_history()?;
+                    session.checkpoint("idle")?;
+                }
+                Err(e) => eprintln!("  ! {}", clean(&format!("{e:#}"))),
+            }
+            continue;
+        }
         if let Some(task) = crate::computer::task::request(line) {
             if !attachments.is_empty() {
                 eprintln!("  Image discarded · start a computer task without attachments.");
@@ -563,12 +607,15 @@ pub async fn run(mut session: Session, warning: Option<String>) -> Result<()> {
             }
             desktop = crate::computer::Desktop::default();
             session.choices.clear();
-            run_desktop(&session, task, &session.state.model, None).await;
+            run_desktop(&session, &exit, task, &session.state.model, None).await;
             continue;
         }
         if action == "/computer" && attachments.is_empty() {
             tokio::select! {
-                _=tokio::signal::ctrl_c()=>eprintln!("  Desktop request interrupted."),
+                _=tokio::signal::ctrl_c()=> {
+                    exit.arm();
+                    eprintln!("  Desktop request interrupted.");
+                },
                 outcome=desktop.command(arg,&session.provider,&session.state.model,&draft)=>match outcome {
                     Ok(label)=>initial=label,
                     Err(e)=>eprintln!("  ! {}",clean(&format!("{e:#}"))),
@@ -645,7 +692,7 @@ pub async fn run(mut session: Session, warning: Option<String>) -> Result<()> {
         // Journal before a worker request or write. Local settings only need
         // one durable save, and read-only commands never touch the journal.
         let turn = !action.starts_with('/')
-            || matches!(action, "/edit" | "/solve" | "/apply" | "/fix")
+            || matches!(action, "/edit" | "/solve" | "/apply" | "/fix" | "/summon")
             || (action == "/trace" && !arg.is_empty());
         let settings = matches!(
             action,
@@ -683,6 +730,7 @@ pub async fn run(mut session: Session, warning: Option<String>) -> Result<()> {
             || matches!(
                 action,
                 "/edit"
+                    | "/summon"
                     | "/route"
                     | "/solve"
                     | "/check"
@@ -698,9 +746,11 @@ pub async fn run(mut session: Session, warning: Option<String>) -> Result<()> {
         let started = Instant::now();
         session.images = attachments;
         let desktop_model = desktop.attached().then(|| session.state.model.clone());
-        let departure = departure.filter(|_| !action.starts_with('/') || action == "/edit");
+        let departure =
+            departure.filter(|_| !action.starts_with('/') || matches!(action, "/edit" | "/summon"));
         let outcome = tokio::select! {
             _=tokio::signal::ctrl_c()=> {
+                exit.arm();
                 eprintln!("\n  Interrupted locally. Remote execution may continue.");
                 None
             },
@@ -719,7 +769,12 @@ pub async fn run(mut session: Session, warning: Option<String>) -> Result<()> {
         }
         if let Some(Ok(Some(call))) = &outcome {
             desktop = crate::computer::Desktop::default();
-            run_desktop(&session, &call.task, &call.model, Some(call)).await;
+            run_desktop(&session, &exit, &call.task, &call.model, Some(call)).await;
+            continue;
+        }
+        if matches!(&outcome, Some(Err(error)) if error.is::<crate::summon::MissingTask>()) {
+            println!("  What should the agents work on?");
+            initial = format!("{line} ");
             continue;
         }
         if remember {

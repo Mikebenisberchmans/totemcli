@@ -137,7 +137,7 @@ pub fn shortcuts(columns: usize) -> &'static str {
 
 pub fn placeholder(status: &str) -> &'static str {
     if status.is_empty() {
-        "/model to choose a model"
+        "/connect an API or /model to choose"
     } else {
         PLACEHOLDER
     }

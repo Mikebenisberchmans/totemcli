@@ -45,11 +45,20 @@ class Endpoint(BaseHTTPRequestHandler):
 
     def do_GET(self):
         self.server.calls.append((self.path, None))
-        self.reply(json.dumps({"data": [{"id": "local-model"}, {"id": "codex:skip"}]}))
+        if hasattr(self.server, "api_checks"):
+            self.server.api_checks.append((self.path, self.headers.get("Authorization") == "Bearer test-only-connection"))
+            if hasattr(self.server, "api_reject"):
+                self.send_response(self.server.api_reject)
+                self.end_headers()
+                self.wfile.write(b"test-only-connection")
+                return
+        self.reply(json.dumps({"data": getattr(self.server, "catalog", [{"id": "local-model"}, {"id": "codex:skip"}])}))
 
     def do_POST(self):
         body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
         self.server.calls.append((self.path, body))
+        if hasattr(self.server, "api_checks"):
+            self.server.api_checks.append((self.path, self.headers.get("Authorization") == "Bearer test-only-connection"))
         if body.get("model") in getattr(self.server, "streams", {}):
             self.reply(self.server.streams[body["model"]], "text/event-stream")
             return
@@ -316,6 +325,144 @@ else:
             )
             exe.chmod(0o700)
         return bin_dir
+
+    def test_summon_cli_pair_and_single_provider_workers(self):
+        bins = self.mock_native_pair()
+        master, proc, prompt = self.interactive("--session", "agents", "--file", "add.rs")
+        prompt()
+        prompt("keep this chat private")
+        response = prompt("summon agents in Claude and Codex to review this")
+        for name in ("codex", "claude"):
+            self.assertIn(name + " answered", response)
+        self.assertIn("Summoning 2", response)
+        for target in ("codex", "claude"):
+            pair = prompt(f"@{target} spawn two subagents to review")
+            self.assertEqual(pair.count(target + " answered"), 2)
+        (bins / "claude.mode").write_text("auth")
+        partial = prompt("/summon @codex @claude test partial")
+        self.assertIn("@claude · failed", partial)
+        self.assertIn("codex answered", partial)
+        self.assertIn("1 of 2 agents failed", partial)
+        prompt("solo again")
+        self.quit(master, proc)
+        calls = [json.loads(row) for row in (bins / "requests").read_text().splitlines()]
+        self.assertEqual(len(calls), 10)
+        self.assertCountEqual([name for name, _ in calls[1:3]], ["claude", "codex"])
+        for _, turns in calls[1:-1]:
+            self.assertNotIn("keep this chat private", str(turns))
+            self.assertNotIn("computer tool", str(turns))
+            self.assertIn("add.rs", str(turns))
+        self.assertEqual(calls[-1][0], "codex")
+        self.assertNotIn("claude answered", str(calls[-1]))
+        self.assertFalse(self.server.calls)
+
+    def test_summon_http_concurrency_roles_and_one_turn_memory(self):
+        self.server.pair = threading.Barrier(2)
+        master, proc, prompt = self.interactive()
+        prompt()
+        reply = prompt("Summon agents to check boundaries")
+        self.assertIn("@builder", reply)
+        self.assertIn("@reviewer", reply)
+        self.assertEqual(len(self.server.calls), 2)
+        system = set()
+        for _, body in self.server.calls:
+            self.assertEqual(body["model"], "personal")
+            roles = body["messages"]
+            system.add(roles[0]["content"])
+            self.assertEqual(json.loads(roles[-1]["content"])["task"], "check boundaries")
+        self.assertEqual(len(system), 2)
+        prompt("summarize")
+        self.assertEqual(len(self.server.calls), 3)
+        self.assertIn("@reviewer", str(self.server.calls[-1]))
+        self.assertIn("Unknown profile", prompt("/summon @rust @unavailable check this"))
+        self.assertIn("one and four", prompt("spawn 8 subagents to test"))
+        self.assertEqual(len(self.server.calls), 3)
+        self.quit(master, proc)
+
+    def test_summon_keeps_missing_task_as_an_unsent_draft(self):
+        self.env.pop("NO_COLOR")
+        master, proc, prompt = self.interactive(columns=99)
+        prompt()
+        self.wizard(master, b"summon agents\r", "What should the agents work on?")
+        self.assertFalse(self.server.calls)
+        result = prompt("review the parser")
+        self.assertIn("Summoning 2", result)
+        self.assertEqual(len(self.server.calls), 2)
+        for _, body in self.server.calls:
+            task = json.loads(body["messages"][-1]["content"])["task"]
+            self.assertEqual(task, "review the parser")
+        self.quit(master, proc)
+
+    def test_summon_interrupt_stops_all_native_workers(self):
+        bins = self.mock_native_pair()
+        for name in ("codex", "claude"):
+            (bins / name).write_text(f"#!{sys.executable}\n" + """
+import os,sys,time
+from pathlib import Path
+sys.stdin.read()
+Path(sys.argv[0]).with_suffix(".started").write_text(str(os.getpid()))
+time.sleep(12)
+""")
+        master, proc, prompt = self.interactive()
+        prompt()
+        os.write(master, b"ask codex and claude to check the project\r")
+        deadline = time.monotonic() + 4
+        while len(list(bins.glob("*.started"))) != 2:
+            self.assertLess(time.monotonic(), deadline)
+            if select.select([master], [], [], 0.01)[0]:
+                os.read(master, 8192)
+        proc.send_signal(signal.SIGINT)
+        self.assertIn("Interrupted locally", prompt(wait_for="Interrupted locally"))
+        for started in bins.glob("*.started"):
+            pid = int(started.read_text())
+            while True:
+                try:
+                    os.kill(pid, 0)
+                except ProcessLookupError:
+                    break
+                self.assertLess(time.monotonic(), deadline)
+                time.sleep(0.01)
+        self.quit(master, proc, b"\x03")
+
+    def test_summon_never_parses_a_pipe_file_or_quoted_request(self):
+        self.file.write_text("summon agents to review this")
+        self.run_cli("--file", "add.rs", "Explain the phrase summon agents")
+        result = subprocess.run([CLI], input=self.file.read_text(), text=True,
+                                capture_output=True, cwd=self.root, env=self.env, timeout=4)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(len(self.server.calls), 2)
+        self.assertTrue(all(body["stream"] for _, body in self.server.calls))
+
+    def test_summon_edit_disagreement_requires_pick_and_apply(self):
+        self.server.edits = [
+            [{"file": 1, "before": "left - right", "after": "left + right"}],
+            [{"file": 1, "before": "left - right", "after": "left * right"}],
+        ]
+        (self.root / "more.rs").write_text("fn more() {}\n")
+        master, proc, prompt = self.interactive("--file", "add.rs", "--add", "more.rs")
+        prompt()
+        choices = prompt("/edit summon agents to repair")
+        self.assertIn("/pick reviewer", choices)
+        self.assertIn("/pick builder", choices)
+        self.assertIn("No pending edit", prompt("/apply"))
+        self.assertIn("Selected @reviewer", prompt("/pick reviewer"))
+        self.assertEqual(self.file.read_text(), self.original)
+        self.assertEqual(len(self.server.calls), 2)
+        self.quit(master, proc)
+
+    @unittest.skipUnless(sys.platform == "darwin", "macOS verifier")
+    def test_summon_verified_repair_does_not_change_the_saved_team(self):
+        bins = self.mock_native_pair()
+        (self.root / "maths.py").write_text("def add(left, right): return left - right\n")
+        (self.root / "check.py").write_text("from maths import add\nassert add(1,2)==3\n")
+        master, proc, prompt = self.interactive("--file", "maths.py", "--test", "check.py")
+        prompt()
+        result = prompt("/solve summon agents in codex and claude to fix addition")
+        self.assertIn("both workers proposed the same passing diff", result)
+        self.assertIn("left + right", result)
+        self.assertNotIn("solve team", prompt("/status"))
+        self.assertEqual(len((bins / "requests").read_text().splitlines()), 2)
+        self.quit(master, proc)
 
     def test_auto_usage_switch_stays_on_backup_and_preserves_compact_context(self):
         bins = self.mock_native_pair()
@@ -1885,7 +2032,9 @@ else:
                 suffix = b"\r\x1b[4C"
             suffix += b"\x1b[?2026l"
             while (
-                not (output.endswith(suffix) or (
+                not (output.endswith(suffix) or output.endswith(
+                    b"again within 2s to exit\x1b[1A\r\x1b[4C\x1b[?2026l"
+                ) or (
                     output.endswith(b"\x1b8") and suffix + b"\x1b7" in output
                 ))
                 or wait_for.encode() not in output
@@ -2038,7 +2187,7 @@ else:
         self.assertNotIn(path.name, after)
         self.assertIn("\x1b[7m Image 1 · PNG · 1 KiB \x1b[0m", after)
         self.assertFalse(self.server.calls)
-        self.quit(master, proc, b"\x03")
+        self.quit(master, proc, b"\x03\x03")
 
     def test_native_image_formats_and_private_temporary_files(self):
         sample = SCREENSHOT
@@ -2290,7 +2439,7 @@ else:
         if select.select([master], [], [], 0.15)[0]:
             redrawn += os.read(master, 8192)
         self.assertNotIn(b"\x1b7", redrawn)
-        self.quit(master, proc, b"\x03")
+        self.quit(master, proc, b"\x03\x03")
 
     def test_motion_opt_out_keeps_the_monochrome_header(self):
         self.env.pop("NO_COLOR")
@@ -2304,7 +2453,7 @@ else:
         status = prompt("/status")
         self.assertNotIn("\x1b7", status)
         self.assertIn("Agent · solo", status.rpartition("\x1b[J")[2])
-        self.quit(master, proc, b"\x03")
+        self.quit(master, proc, b"\x03\x03")
         master, proc, prompt = self.interactive(columns=100)
         prompt()
         self.assertNotIn("\x1b7", prompt("send without motion"))
@@ -2320,7 +2469,7 @@ else:
                 self.assertIn(label, result)
                 self.assertIn(command, result.rpartition("\x1b[J")[2])
                 self.assertFalse(self.server.calls)
-                self.quit(master, proc, b"\x03")
+                self.quit(master, proc, b"\x03\x03")
 
     def test_welcome_preserves_saved_model_warnings(self):
         self.env.pop("NO_COLOR")
@@ -2331,7 +2480,7 @@ else:
         master, proc, prompt = self.interactive(columns=100)
         self.assertIn("Ignoring saved model", prompt().rpartition("\x1b[J")[2])
         self.assertFalse(self.server.calls)
-        self.quit(master, proc, b"\x03")
+        self.quit(master, proc, b"\x03\x03")
 
     def test_interactive_model_picker_and_saved_launch(self):
         self.env.pop("NO_COLOR")
@@ -2372,7 +2521,7 @@ else:
         self.assertIn("/default to save", chosen)
         self.assertNotIn("no file attached", chosen)
         self.assertIn("Saved cli:claude", prompt("/default"))
-        self.quit(master, proc, b"\x03")
+        self.quit(master, proc, b"\x03\x03")
         master, proc, prompt = self.interactive(columns=99)
         start = prompt()
         self.assertNotIn("Choose a model", start)
@@ -2408,14 +2557,202 @@ else:
         self.assertNotIn("balanced", str(payload))
         self.quit(master, proc)
 
-    def test_ctrl_c_quits_with_empty_or_nonempty_draft(self):
+    def wizard(self, master, send, marker):
+        os.write(master, send)
+        output = b""
+        deadline = time.monotonic() + 4
+        while marker.encode() not in output:
+            self.assertTrue(select.select([master], [], [], max(0, deadline - time.monotonic()))[0], output[-350:])
+            output += os.read(master, 8192)
+        self.assertNotIn(b"test-only-connection", output)
+        return output
+
+    def enter_endpoint(self, master):
+        self.wizard(master, b"/connect custom\r", "API root including")
+        url = self.env["TOTEMCODE_BASE_URL"]
+        self.wizard(master, (url + "/\r").encode(), "API key (hidden)")
+
+    def finish_connection(self, master, prompt, send, remember=False):
+        if sys.platform == "darwin" or Path("/usr/bin/secret-tool").is_file():
+            self.wizard(master, send, "[y/N]")
+            send = b"y\r" if remember else b"n\r"
+        os.write(master, send)
+        output = prompt(wait_for="Connected")
+        self.assertNotIn("test-only-connection", output)
+        return output
+
+    def test_connect_api_hidden_paste_and_provider_isolation(self):
+        self.env.update(HOME=str(self.root.parent), PATH=str(self.root.parent),
+                        TOTEMCODE_API_KEY="different-fixture", TOTEMCODE_ROUTER_KEY="local-fixture")
+        self.server.api_checks = []
+        self.server.catalog = [{"id": "unrelated"}, {"id": "new-model"}, {"id": "test-only-connection"}, {"id": "codex"}]
+        master, proc, prompt = self.interactive("--session", "private")
+        prompt()
+        prompt("private old chat")
+        self.server.api_checks.clear()
+        self.enter_endpoint(master)
+        self.wizard(master, b"\x1b[200~test-only-connection\n\x1b[201~\r", "Model number")
+        self.wizard(master, b"/new\r", "1  new-model")
+        out = self.finish_connection(master, prompt, b"1\r")
+        self.assertIn("session only", out)
+        self.assertIn("new-model", prompt("/status"))
+        self.assertIn("ok ✓", prompt("test model"))
+        self.assertEqual(self.server.calls[-1][1]["model"], "new-model")
+        self.assertNotIn("private old chat", str(self.server.calls[-1]))
+        prompt("/route test the router")
+        self.assertTrue(self.server.saw_fixture_auth)
+        self.assertEqual(self.server.api_checks, [
+            ("/v1/models", True), ("/v1/chat/completions", True), ("/v1/route", False)])
+        self.assertNotIn("test-only-connection", str(self.server.calls))
+        self.assertNotIn("test-only-connection", (self.root.parent / ".totemcode" / "private.json").read_text())
+        self.assertFalse((self.root.parent / ".totemcode" / "connections").exists())
+        self.quit(master, proc)
+
+    def test_connect_cancel_rejection_and_disconnect(self):
+        self.env.update(HOME=str(self.root.parent), PATH=str(self.root.parent))
+        self.server.api_checks = []
+        master, proc, prompt = self.interactive()
+        prompt()
+        self.enter_endpoint(master)
+        os.write(master, b"test-only-connection\x03")
+        self.assertNotIn("test-only-connection", prompt(wait_for="cancelled"))
+        self.assertFalse(self.server.calls)
+        self.wizard(master, b"/connect custom\r", "API root including")
+        os.write(master, b"http://example.com/v1\r")
+        self.assertIn("Use HTTPS", prompt(wait_for="Use HTTPS"))
+        self.assertFalse(self.server.calls)
+        self.server.api_reject = 401
+        self.enter_endpoint(master)
+        os.write(master, b"test-only-connection\r")
+        self.assertNotIn("test-only-connection", prompt(wait_for="Access denied"))
+        self.assertIn("personal", prompt("/status"))
+        del self.server.api_reject
+        self.enter_endpoint(master)
+        self.finish_connection(master, prompt, b"test-only-connection\r")
+        self.assertIn("local-model", prompt("/status"))
+        self.assertIn("Disconnected", prompt("/disconnect"))
+        prompt("/model previous")
+        self.assertIn("ok ✓", prompt("next"))
+        self.assertEqual(self.server.api_checks[-1], ("/v1/chat/completions", False))
+        self.quit(master, proc)
+
+    @unittest.skipUnless(os.environ.get("TC_TEST_KEYSTORE") == "1", "opt-in disposable OS credential")
+    def test_connect_saved_key_relaunch_override_and_removal(self):
+        # Use a unique URL and isolated HOME. The only credential is synthetic.
+        base = self.env.pop("TOTEMCODE_BASE_URL") + "/" + self.root.parent.name
+        self.env.pop("TOTEMCODE_MODEL")
+        self.env.update(HOME=str(self.root.parent), PATH=str(self.root.parent))
+        if sys.platform == "darwin":
+            # An empty HOME has no login keychain. Use a disposable one without
+            # changing the user's search list or primary login keychain.
+            path = self.root.parent / "Library" / "Keychains" / "login.keychain"
+            path.parent.mkdir(parents=True, mode=0o700)
+            def security(*args):
+                return subprocess.check_output(["/usr/bin/security", *args], env=self.env, timeout=5)
+            security("create-keychain", "-p", "", str(path))
+            self.addCleanup(security, "delete-keychain", str(path))
+            default = security("default-keychain", "-d", "user").decode().strip().strip('"')
+            self.assertEqual(Path(default).resolve().parent, path.parent.resolve())
+        self.server.api_checks = []
+        master, proc, prompt = self.interactive()
+        prompt()
+        self.wizard(master, b"/connect custom\r", "API root including")
+        self.wizard(master, (base + "\r").encode(), "API key (hidden)")
+        result = self.finish_connection(master, prompt, b"test-only-connection\r", remember=True)
+        self.assertIn("Saved", result)
+        self.quit(master, proc)
+        folder = self.root.parent / ".totemcode"
+        for item in folder.iterdir():
+            self.assertNotIn("test-only-connection", item.read_text())
+        self.assertEqual(json.loads((folder / "connections").read_text())["active"], base)
+        self.env["TOTEMCLI_BASE_URL"] = self.env["TOTEMCODE_ROUTER_URL"] + "/v1"
+        master, proc, prompt = self.interactive()
+        self.assertNotIn("local-model", prompt())
+        prompt("/model explicit")
+        self.assertIn("ok ✓", prompt("no stored key here"))
+        self.assertFalse(self.server.api_checks[-1][1])
+        self.quit(master, proc)
+        del self.env["TOTEMCLI_BASE_URL"]
+        master, proc, prompt = self.interactive()
+        self.assertIn("local-model", prompt())
+        self.assertEqual(len(self.server.api_checks), 2)
+        self.assertIn("ok ✓", prompt("remembered"))
+        self.assertTrue(self.server.api_checks[-1][1])
+        self.assertIn("Disconnected", prompt("/disconnect"))
+        self.assertEqual(json.loads((folder / "connections").read_text())["servers"], [])
+        self.quit(master, proc)
+        master, proc, prompt = self.interactive()
+        self.assertNotIn("local-model", prompt())
+        self.quit(master, proc)
+
+    def test_connect_picker_and_manual_model_without_catalog(self):
+        self.env.pop("NO_COLOR")
+        self.env.update(HOME=str(self.root.parent), PATH=str(self.root.parent))
+        self.server.api_checks = []
+        self.server.api_reject = 404
+        master, proc, prompt = self.interactive(columns=99)
+        prompt()
+        self.assertIn("Connect an API", prompt("/settings"))
+        menu = prompt("/connect")
+        for service in ["OpenAI", "Anthropic", "Gemini", "OpenRouter", "Custom"]:
+            self.assertIn(service, menu)
+        self.wizard(master, b"5\r", "API root including")
+        self.wizard(master, (self.env["TOTEMCODE_BASE_URL"] + "\r").encode(), "API key (hidden)")
+        self.wizard(master, b"test-only-connection\r", "Model ID")
+        self.finish_connection(master, prompt, b"manual\r")
+        prompt("summon agents to check this")
+        self.assertEqual(len(self.server.calls), 3)
+        self.assertTrue(all(a for _, a in self.server.api_checks))
+        self.assertTrue(all(body["model"] == "manual" for _, body in self.server.calls[1:]))
+        self.quit(master, proc)
+
+    def test_ctrl_c_confirms_exit_and_preserves_the_draft(self):
+        self.env.pop("NO_COLOR")
+        master, proc, prompt = self.interactive(columns=100)
+        prompt()
+
+        def confirm(keys):
+            os.write(master, keys + b"\x03")
+            heard = b""
+            while b"again within 2s" not in heard:
+                self.assertTrue(select.select([master], [], [], 2)[0], heard[-300:])
+                heard += os.read(master, 8192)
+            self.assertIsNone(proc.poll())
+
+        confirm(b"keep this")
+        confirm(b" draft")
+        time.sleep(2.1)
+        confirm(b"")
+        os.write(master, b"\r")
+        self.assertIn("ok ✓", prompt(wait_for="ok ✓"))
+        task = json.loads(self.server.calls[0][1]["messages"][-1]["content"])["task"]
+        self.assertEqual(task, "keep this draft")
+        confirm(b"")
+        self.quit(master, proc, b"\x03")
+
+    def test_ctrl_c_interrupt_then_exit(self):
+        self.env.pop("NO_COLOR")
+        master, proc, prompt = self.interactive(columns=100)
+        prompt()
+        os.write(master, b"slow call\r")
+        deadline = time.monotonic() + 3
+        while not self.server.waiting.is_set():
+            self.assertLess(time.monotonic(), deadline)
+            if select.select([master], [], [], 0.01)[0]:
+                os.read(master, 8192)
+        proc.send_signal(signal.SIGINT)
+        stopped = prompt(wait_for="Interrupted locally")
+        self.assertIn("again within 2s", stopped)
+        self.quit(master, proc, b"\x03")
+
+    def test_double_ctrl_c_quits_with_empty_or_nonempty_draft(self):
         for line in [b"", b"partly typed"]:
             master, proc, prompt = self.interactive()
             self.assertIn("Ctrl+C", prompt())
             if line:
                 os.write(master, line)
                 self.assertTrue(select.select([master], [], [], 1)[0])
-            self.quit(master, proc, b"\x03")
+            self.quit(master, proc, b"\x03\x03")
         self.assertFalse(self.server.calls)
 
     def test_double_escape_clears_multiline_draft_only(self):

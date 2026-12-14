@@ -42,7 +42,7 @@ TC="$PWD/target/release/totemcli"
 "$TC" --help
 ```
 
-Start `"$TC"` and type your task. TotemCLI uses your configured or saved model. Otherwise it looks on your PATH for Codex CLI first, then Claude Code. Startup runs neither CLI and makes no model request. Without an installed CLI, use `/models` to browse a server or `/model NAME` to choose directly. Solo runs one worker at a time. Routing and parallel workers are opt-in.
+Start `"$TC"` and type your task. TotemCLI uses your configured or saved model. Otherwise it looks on your PATH for Codex CLI first, then Claude Code. Startup runs neither CLI and makes no model request. Without an installed CLI, use `/connect` to add an API key or `/models` to browse your configured server. Solo runs one worker at a time. Routing and parallel workers are opt-in.
 
 **Automatic backup is on for fresh interactive setups.** With both CLIs installed, the line below the prompt shows which account can take over on a usage limit. Sign in to each CLI you want to use. A handoff shares the task and selected inputs with that provider and can incur charges. Use `/backup off` before your first request to stay on one account, then `/default` to remember that choice.
 
@@ -51,6 +51,20 @@ Open `/settings` to change the model, routing, context budget or backup. Use ↑
 Run `make install` to put `totemcli` in Cargo’s bin directory. Start `totemcli` from the project you want to work in. If you want the shorter `totem` command and it’s free, add `alias totem=totemcli` to your shell profile.
 
 The new command reads existing `~/.totemcode` preferences and sessions. `TOTEMCLI_*` settings take priority over legacy `TOTEMCODE_*` names. Keep an endpoint and its key under the same prefix. A new endpoint never inherits a key from the old prefix.
+
+### Connect an API key
+
+1. Enter `/connect` and choose OpenAI, Anthropic, Google Gemini, OpenRouter or a custom OpenAI-compatible server. You can also go straight to `/connect openai`, `/connect anthropic`, `/connect gemini`, `/connect openrouter` or `/connect custom`.
+2. Check the displayed destination. For a custom server, enter its API root, including any version prefix. Use HTTPS except on loopback.
+3. Paste the key **only at the hidden prompt** and press Enter. Use your terminal’s normal paste shortcut. Never put a key in a command, chat message or project file.
+4. Pick a model by number or enter its exact chat model ID. Type `/filter` with a search term in place of `filter` to narrow a long list. One available model is selected automatically. A server without a catalog can accept an ID directly.
+5. Type `y` to save the key in macOS Keychain or Linux Secret Service (with `/usr/bin/secret-tool`) and use that model by default. Press Enter to use it for this session. Without an OS store, the connection lasts for this session.
+
+Setup checks the provider’s catalog. OpenRouter also gets a key check. No inference runs until you send a task. Some servers expose public catalogs, and some listed models cannot answer chat requests. A successful list alone does not confirm inference access. API usage may incur charges.
+
+The private settings directory stores saved server URLs and preferences. Keys stay in memory or the OS store, separate from the router and local CLI processes. TotemCLI retrieves a saved key on first use. On startup, explicit shell settings take priority. Scripts continue to use their own configuration. Use `/connect` to switch to another saved server. Use `/disconnect` to drop the current connection and remove its saved key if it was persistent. Revocation is managed by the provider.
+
+Changing API accounts clears the conversation and remembered decisions. Selected files and pending edits stay attached. Use `/close` to detach them before the next request. Named checkpoints are bound to one endpoint. Start a fresh session to change that endpoint.
 
 ### Choose a model
 
@@ -81,7 +95,7 @@ An explicit `@name` request, two-worker comparison, image turn, desktop request 
 
 ### Keyboard and images
 
-- **Ctrl+C** exits from the prompt, including a partially typed line. During work it interrupts the turn. On Unix the local worker process group is stopped. Remote work may continue and incur charges.
+- **Ctrl+C twice within two seconds** exits. At the prompt, the first press keeps the draft and attachments. Editing cancels the exit request. During work the first press stops the turn immediately, including all local worker process groups on Unix. A second press exits from the returned prompt. Remote work may continue and incur charges. Use `/quit` for an immediate exit.
 - **Esc twice** clears the entire draft and its attachments. **Tab** completes commands, names and file paths. **↑** and **↓** recall local input. A leading space omits an entry from keyboard history. Named sessions can still retain the conversation.
 - **Ctrl+S on Mac** opens the macOS screenshot selector. Drag over the area you want to share or press Esc to cancel. macOS may ask for Screen Recording access for your terminal. The selection appears in your draft, leaving the clipboard alone.
 - **Ctrl+V** inserts a copied image at the cursor. On Mac, use **Control+Shift+Command+4** to copy a screenshot first. On Linux install `wl-paste` or `xclip`. To use an existing PNG or JPEG, drop it onto an empty prompt and press Enter. `/paste` and `/image PATH` still work.
@@ -263,6 +277,26 @@ If a write stops partway through, start in the same directory and run `totemcli 
 | `--recover keep` | Leaves the project as it is and removes the recovery copy. Use this after reviewing any manual edits. |
 
 Finish and undo stop on conflicting edits. Undo removes a file created by this patch only if its contents still match. A new apply is blocked until recovery is resolved. Recovery never reruns the model.
+
+## Summon agents for one task
+
+Use a direct request at the start of a message. These examples work at the interactive prompt.
+
+```text
+summon agents to review the parser
+spawn three subagents to check compatibility and test coverage
+summon agents in Claude and Codex to review this diff
+@claude summon agents to explain the failure
+/summon @rust @review look for regressions
+/edit summon agents to fix the parser
+/solve summon agents in Codex and Claude to fix the failing test
+```
+
+TotemCLI launches independent workers in parallel using the existing CLI or API adapters. A generic request uses two workers on the selected model, one focused on implementation and one on review. Ask for up to four to add testing and maintainability. A bare `summon agents` keeps the draft open for a task. Ordinary messages stay on your previous settings. With automatic routing enabled, an unnamed request routes once before starting workers.
+
+Naming providers sends your task and selected inputs to each named account. Every worker may incur usage. Each response appears under its worker’s name as it arrives. A failed worker is reported separately. No extra synthesis or backup call runs. Generic same-model chat keeps the answers together as one exchange. Explicitly named workers get fresh chat context and can see pinned goals. Images and desktop control stay with one worker. Text in an attached file, reply, history or piped prompt cannot launch a group.
+
+For `/edit`, matching proposals advance to review. Different results require `/pick NAME`. These proposals are untested until you run `/check pending`. For `/solve`, use exactly two workers with a selected source and test. Both run through the normal verifier with up to two attempts each. Use `/team solo` first if you already have a standing team. Only `/apply` writes a reviewed change.
 
 ## Personal profiles
 

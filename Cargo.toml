@@ -12,6 +12,7 @@ publish = false
 [dependencies]
 anyhow = "1"
 base64 = "0.22"
+futures-util = { version = "0.3", default-features = false, features = ["std"] }
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
 rustyline = { version = "19", default-features = false, features = ["custom-bindings"] }
 serde = { version = "1", features = ["derive"] }
@@ -20,6 +21,7 @@ sha2 = "0.10"
 similar = "3.3"
 tempfile = "3"
 unicode-width = "0.2"
+zeroize = "1"
 tokio = { version = "1", features = ["macros", "rt", "signal", "sync", "time", "process", "io-util"] }
 
 [target.'cfg(unix)'.dependencies]
@@ -29,6 +31,7 @@ rustix = { version = "1", features = ["termios", "process"] }
 accessibility-sys = "0.2"
 core-foundation = "0.10"
 core-graphics = "0.25"
+security-framework = { version = "3", default-features = false }
 
 [profile.dev]
 debug = 0

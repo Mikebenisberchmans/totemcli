@@ -10,11 +10,54 @@ use std::{
     borrow::Cow,
     fmt::Write,
     sync::{
-        Arc,
+        Arc, Mutex,
         atomic::{AtomicUsize, Ordering},
     },
+    time::{Duration, Instant},
 };
 use totemcli::{BAR, DOCK_HINT, DOCK_PROMPT, columns, dimensions, fit, footer, rule};
+
+// Stay inside readline on the first press. This preserves the cursor, pasted
+// images and draft, even when both keys arrive in a single terminal read.
+#[derive(Clone, Default)]
+pub(super) struct Exit(Arc<Mutex<Option<(Instant, bool)>>>);
+
+impl Exit {
+    pub fn arm(&self) {
+        *self.0.lock().unwrap() = Some((Instant::now(), true));
+    }
+
+    pub fn disarm(&self) {
+        *self.0.lock().unwrap() = None;
+    }
+
+    fn notice(&self) -> bool {
+        let mut state = self.0.lock().unwrap();
+        if let Some((_, fresh)) = &mut *state {
+            if std::mem::take(fresh) {
+                return true;
+            }
+            // A subsequent edit or navigation redraw cancels confirmation.
+            *state = None;
+        }
+        false
+    }
+}
+
+impl ConditionalEventHandler for Exit {
+    fn handle(&self, _: &Event, _: RepeatCount, _: bool, _: &EventContext) -> Option<Cmd> {
+        if self
+            .0
+            .lock()
+            .unwrap()
+            .is_some_and(|(at, _)| at.elapsed() < Duration::from_secs(2))
+        {
+            return Some(Cmd::Interrupt);
+        }
+        self.arm();
+        Some(Cmd::Repaint)
+    }
+}
 
 impl rustyline::highlight::Highlighter for Shortcuts {
     // Rustyline redraws the submitted line *before* validation. Collapse the
@@ -113,7 +156,7 @@ impl Picker {
             }
         }
         let keys = if width >= 49 {
-            "↑↓ move     Enter select     Ctrl+C exit"
+            "↑↓ move    Enter select    Ctrl+C ×2 exit"
         } else {
             "↑↓ move    Enter select"
         };
@@ -154,13 +197,18 @@ impl Hinter for Shortcuts {
     type Hint = Guide;
 
     fn hint(&self, line: &str, pos: usize, _: &Context<'_>) -> Option<Guide> {
-        let notice = self.draft.notice();
+        let notice = if self.exit.notice() {
+            Some("Press Ctrl+C again within 2s to exit".into())
+        } else {
+            self.draft.notice()
+        };
         if !self.decorated {
             return notice.map(|message| Guide(format!("\n    {message}")));
         }
         let size = dimensions();
         let width = size.0;
-        if let Some(picker) = &self.picker
+        if notice.is_none()
+            && let Some(picker) = &self.picker
             && let Some(menu) = picker.hint(line, width)
         {
             return Some(menu);
@@ -196,7 +244,7 @@ impl Hinter for Shortcuts {
                 "@       agents          /       commands",
                 "Tab     complete        ↑ ↓     history",
                 capture,
-                "Esc ×2  clear draft     Ctrl+C  exit",
+                "Esc ×2  clear draft     Ctrl+C ×2  exit",
             ] {
                 write!(text, "\n    \x1b[2m{}\x1b[0m", fit(row, width - 6)).unwrap();
             }

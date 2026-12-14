@@ -1,4 +1,5 @@
 use crate::{computer::task::Call, continuity::Limit, native::Adapter};
+pub mod connection;
 mod tunnel;
 use anyhow::{Context, Result, bail, ensure};
 use reqwest::{Client, Response, Url};
@@ -92,6 +93,7 @@ pub fn config(name: &str) -> Option<String> {
 pub struct Provider {
     http: LazyLock<reqwest::Result<Client>>,
     pub base: String,
+    connection: Option<connection::ApiKey>,
     pub router: Option<String>,
     tunnel: Option<tunnel::Tunnel>,
 }
@@ -137,6 +139,7 @@ impl Provider {
         Ok(Self {
             http,
             base,
+            connection: None,
             router,
             tunnel: None,
         })
@@ -165,7 +168,17 @@ impl Provider {
             Some(data) => http.post(url).json(&data),
             None => http.get(url),
         };
-        if let Some(token) = config(key)
+        if key == "TOTEMCLI_API_KEY" && self.connected() {
+            ensure!(
+                url.strip_prefix(&self.base)
+                    .is_some_and(|path| matches!(path, "/models" | "/chat/completions" | "/key")),
+                "Unexpected API destination"
+            );
+            req = req.bearer_auth(self.token()?);
+            if self.base == "https://api.anthropic.com/v1" && url.ends_with("/models") {
+                req = req.header("anthropic-version", "2023-06-01");
+            }
+        } else if let Some(token) = config(key)
             && !token.is_empty()
         {
             ensure!(
@@ -183,6 +196,9 @@ impl Provider {
             format!("Could not reach the {service}. Check /status and the server connection.")
         })?;
         if matches!(response.status().as_u16(), 401 | 403) {
+            if self.connected() && key == "TOTEMCLI_API_KEY" {
+                bail!("Access denied by the model server. Check your API key with /connect.");
+            }
             bail!("Access denied by the {service}. Check {key} in your environment.");
         }
         if response.status().as_u16() == 429 {
@@ -190,6 +206,13 @@ impl Provider {
                 return Err(Limit::Usage.into());
             }
             bail!("The {service} is rate limited. Wait before retrying.");
+        }
+        if self.connected()
+            && key == "TOTEMCLI_API_KEY"
+            && url.ends_with("/models")
+            && matches!(response.status().as_u16(), 404 | 405)
+        {
+            bail!(connection::NoCatalog);
         }
         if !response.status().is_success() {
             let status = response.status();
@@ -226,9 +249,12 @@ impl Provider {
             .await?;
         let data = read_json(r).await?;
         let list = data["data"].as_array().context("Expected a model list")?;
+        let token = self.connected().then(|| self.token()).transpose()?;
         Ok(list
             .iter()
-            .filter_map(|v| v["id"].as_str().map(str::to_owned))
+            .filter_map(|v| v["id"].as_str())
+            .filter(|id| token.is_none_or(|key| connection::valid_model(id) && !id.contains(key)))
+            .map(str::to_owned)
             .collect())
     }
 
@@ -338,7 +364,7 @@ impl Provider {
     }
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Agent {
     pub id: String,
@@ -353,6 +379,17 @@ pub struct Agent {
 }
 
 impl Agent {
+    pub fn on_model(model: &str) -> Self {
+        Self {
+            id: String::new(),
+            name: String::new(),
+            capabilities: Vec::new(),
+            shared_context: None,
+            model: model.into(),
+            instructions: String::new(),
+        }
+    }
+
     pub fn display_model<'a>(&'a self, active: &'a str) -> &'a str {
         match self.model(active) {
             "" => "selected model",

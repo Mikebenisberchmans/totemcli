@@ -7,6 +7,7 @@ mod native;
 use journal::{Journal, State};
 mod provider;
 mod solve;
+mod summon;
 mod terminal;
 mod verify;
 mod workspace;
@@ -51,6 +52,8 @@ TotemCLI    totemcli [--model NAME] [--file PATH] [--edit | --solve] [PROMPT]
 
   /settings        View or change model, agent, context and automatic backup
   /model [NAME]    Choose a local CLI or server model by name or list number
+  /connect         Choose an API provider and enter your key privately
+  /disconnect      Remove the active API connection and its saved key
   Ctrl+S           Select a screen area to attach on macOS · Esc cancels
   Ctrl+V           Paste a clipboard image in your draft · /paste also works
   /image PATH      Attach a PNG or JPEG · or drop the file and press Enter
@@ -71,6 +74,7 @@ TotemCLI    totemcli [--model NAME] [--file PATH] [--edit | --solve] [PROMPT]
   /create PATH     Plan a new file in an existing directory · writes only on /apply
   /close           Detach source and checks, clear conversation and proposal
   /agents          Show personal profiles
+  /summon TASK     Ask two agents once · /summon @codex @claude TASK
   /goal TEXT       Pin a goal across files · /goal clear to forget chat and goal
   /memory          Inspect the goal, decisions and recent instruction
   /decision TEXT   Keep a session rule alongside automatically captured decisions
@@ -90,14 +94,14 @@ TotemCLI    totemcli [--model NAME] [--file PATH] [--edit | --solve] [PROMPT]
   /race A,B        Prioritize early results on /solve · /team solo to reset
   /solve TASK      Reproduce, repair and retest in temporary copies
   /diff            Review the pending change
-  /pick NAME       Review a passing alternative after a tied comparison
+  /pick NAME       Review one proposal after a comparison
   /apply           Write the reviewed changes if all inputs still match
   /recover         Inspect interrupted writes · diff, finish, undo or keep
   /discard         Drop the proposal
   /clear           Clear context and reset the team to solo
   /status          Show the active model, provider and file
   /help            Show these commands
-  /quit            Exit · Ctrl+C at the prompt · Esc twice to clear the draft
+  /quit            Exit · Ctrl+C twice at the prompt · Esc twice to clear the draft
 
 Set TOTEMCLI_BASE_URL to an OpenAI-compatible API root, including /v1.
 Use --model codex or --model cli:claude for a local CLI. HTTP defaults to local Ollama.";
@@ -533,7 +537,9 @@ impl Session {
             "/help" => println!("{HELP}"),
             "/settings" => {
                 self.status();
-                println!("  /model    /agent    /context    /backup auto|off    /default to save");
+                println!(
+                    "  /model    /connect    /agent    /context    /backup auto|off    /default to save"
+                );
             }
             "/status" => self.status(),
             "/model" | "/models" if arg.is_empty() => self.list_models().await,
@@ -682,6 +688,7 @@ impl Session {
                     );
                 }
             }
+            "/summon" => return self.ask(line, false, true, false).await,
             "/trace" => return self.ask(arg, false, true, true).await,
             "/edit" => return self.ask(arg, true, true, false).await,
             "/team" | "/race" => {
@@ -760,7 +767,7 @@ impl Session {
                     .alternatives
                     .iter()
                     .position(|(id, _)| id == arg.trim_start_matches('@'))
-                    .context("No matching passing alternative. Use /team and /solve.")?;
+                    .context("No matching alternative. Choose an agent listed with /pick.")?;
                 self.alternatives[index].1.validate_base(&self.root)?;
                 let (id, patch) = self.alternatives.swap_remove(index);
                 self.alternatives.clear();
@@ -836,6 +843,10 @@ impl Session {
             "Supply a task"
         );
         ensure!(task.len() <= 32_000, "Task too long");
+        ensure!(
+            !matches!(split(task).0, "/connect" | "/disconnect"),
+            "Start TotemCLI interactively and enter /connect or /disconnect at the prompt."
+        );
         if edit {
             ensure!(
                 self.state.file.is_some(),
@@ -863,15 +874,31 @@ impl Session {
         } else {
             vec![]
         };
-        let ordinary = target.is_empty();
+        let group = if allow_mention {
+            summon::parse(task)?
+        } else {
+            None
+        };
+        let task = group.as_ref().map_or(task, |r| r.task);
+        let named = group.as_ref().is_some_and(|r| !r.names.is_empty());
+        ensure!(
+            !named || target.is_empty(),
+            "Choose a pinned agent or name the workers in the request."
+        );
+        ensure!(
+            group.is_none() || self.images.is_empty(),
+            "Images stay with one worker. Send a separate text task to the agents."
+        );
+        let ordinary = target.is_empty() && !named;
         let target = if ordinary {
             self.state.settings.agent.as_str()
         } else {
             target
         };
         let agent = self.select(target, task).await?;
-        let conversational = agent.is_none()
-            || ordinary && agent.is_some_and(|a| a.model(&self.state.model) == self.state.model);
+        let conversational = ordinary
+            && agent.is_none_or(|a| a.model(&self.state.model) == self.state.model)
+            || target == "@auto" && agent.is_none();
         if target == "@auto" || trace {
             Source::validate_inputs(&self.root, files.iter().chain(&related))?;
         }
@@ -897,7 +924,11 @@ impl Session {
             system.push('\n');
             system.push_str(&solve::edit_format(&files));
             Output::Silent
-        } else if cfg!(target_os = "macos") && self.interactive && !trace && self.images.is_empty()
+        } else if group.is_none()
+            && cfg!(target_os = "macos")
+            && self.interactive
+            && !trace
+            && self.images.is_empty()
         {
             system.push_str(computer::task::OFFER);
             Output::WithTools
@@ -926,6 +957,12 @@ impl Session {
             data["proposed_change"] = pending.preview().into();
         }
         messages.push(json!({"role":"user","content":data.to_string()}));
+        if let Some(request) = group {
+            let workers = request.workers(self, agent)?;
+            self.summon(workers, messages, &files, edit, conversational, task)
+                .await?;
+            return Ok(None);
+        }
         let mut turn = Turn::new(ordinary, target, agent);
         let answer = turn
             .send(self, model, agent, messages, output, || {
@@ -960,16 +997,20 @@ impl Session {
             change.show();
             self.state.proposal = Some(change);
         } else if conversational {
-            self.state.remember(task);
-            self.state
-                .history
-                .push(json!({"role":"user","content":task}));
-            self.state
-                .history
-                .push(json!({"role":"assistant","content":answer}));
-            self.state.trim_history(self.state.settings.window);
+            self.record_chat(task, answer);
         }
         Ok(None)
+    }
+
+    fn record_chat(&mut self, task: &str, answer: String) {
+        self.state.remember(task);
+        self.state
+            .history
+            .push(json!({"role":"user","content":task}));
+        self.state
+            .history
+            .push(json!({"role":"assistant","content":answer}));
+        self.state.trim_history(self.state.settings.window);
     }
 }
 
@@ -1297,6 +1338,14 @@ fn main() -> Result<()> {
         session.state.settings.auto_backup = !resuming;
     }
     let mut startup_warning = None;
+    if (interactive || resuming)
+        && !explicit_model
+        && session.state.model.is_empty()
+        && env::var_os("HOME").is_some()
+        && let Err(e) = session.provider.restore_connection()
+    {
+        startup_warning = Some(format!("  Ignoring saved API · {e}"));
+    }
     if interactive && !resuming && env::var_os("HOME").is_some() {
         let scope = journal::preference_scope(&session.provider, &session.profiles)?;
         match journal::default_model(&session.provider.base, &scope) {
