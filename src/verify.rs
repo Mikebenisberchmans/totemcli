@@ -57,13 +57,13 @@ const RULES: &str = r#"
 "#;
 const COMPILER: &str = r#"
 (allow process-fork process-exec)
-(allow file-read* file-map-executable (subpath "/Applications/Xcode.app")
+(allow file-read* file-map-executable (subpath (param "DEVELOPER"))
     (literal "/private/etc/ssl/openssl.cnf") (subpath "/Library/Developer") (subpath "/usr/bin") (subpath "/bin"))
 (allow file-write* (subpath (param "BUILD")) (literal (param "LOCKFILE")))
 (deny process-exec (subpath (param "WORK")))
 "#;
 
-fn isolated(work: &Path, program: &Path, runtime: &Path, compile: bool) -> Command {
+fn isolated(work: &Path, program: &Path, runtime: &Path, compiler: Option<&Path>) -> Command {
     let build = work.join(".build");
     let mut cmd = Command::new("/usr/bin/sandbox-exec");
     cmd.current_dir(work)
@@ -82,7 +82,16 @@ fn isolated(work: &Path, program: &Path, runtime: &Path, compile: bool) -> Comma
     ] {
         cmd.arg("-D").arg(format!("{key}={}", value.display()));
     }
-    let rules = if compile {
+    let rules = if let Some(clang) = compiler {
+        // Hosted macOS runners use versioned Xcode bundles. Scope compiler
+        // reads to the active developer directory, never all of Applications.
+        let developer = clang
+            .ancestors()
+            .find(|p| p.ends_with("Contents/Developer"))
+            .unwrap_or_else(|| Path::new("/Library/Developer/CommandLineTools"));
+        cmd.arg("-D")
+            .arg(format!("DEVELOPER={}", developer.display()))
+            .env("DEVELOPER_DIR", developer);
         format!("{RULES}{COMPILER}")
     } else {
         RULES.to_string()
@@ -291,7 +300,7 @@ async fn run(sources: &[Source], inputs: &[Source], probes: bool, pytest: bool) 
         );
         let framework = runtime.join("Resources/Python.app/Contents/MacOS/Python");
         let program = if framework.is_file() { &framework } else { &py };
-        let mut cmd = isolated(&work, program, runtime, false);
+        let mut cmd = isolated(&work, program, runtime, None);
         if probes {
             cmd.args(["-I", "-S", "-B", "-c", include_str!("probes.py")])
                 .arg(entry);
@@ -331,7 +340,7 @@ async fn run(sources: &[Source], inputs: &[Source], probes: bool, pytest: bool) 
             return cargo_check::run(&work, root, cc, sdk).await;
         }
         let bin = work.join(".build/check");
-        let mut rustc = isolated(&work, &root.join("bin/rustc"), root, true);
+        let mut rustc = isolated(&work, &root.join("bin/rustc"), root, Some(cc));
         rustc
             .env("SDKROOT", sdk)
             .args([
@@ -349,7 +358,7 @@ async fn run(sources: &[Source], inputs: &[Source], probes: bool, pytest: bool) 
         if !built.passed {
             return Ok(built);
         }
-        let mut runner = isolated(&work, &bin, &work, false);
+        let mut runner = isolated(&work, &bin, &work, None);
         return capture(runner.arg("--test-threads=1"), 101, Proof::Rust).await;
     }
     bail!("Use a Python or Rust test file or the root Cargo.toml")

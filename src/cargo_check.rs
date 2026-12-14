@@ -8,7 +8,7 @@ use std::{collections::BTreeSet, path::Path};
 pub(super) async fn run(work: &Path, root: &Path, cc: &Path, sdk: &Path) -> Result<Check> {
     let build = work.join(".build");
     let target = build.join("target");
-    let mut cargo = isolated(work, &root.join("bin/cargo"), root, true);
+    let mut cargo = isolated(work, &root.join("bin/cargo"), root, Some(cc));
     cargo
         .env("SDKROOT", sdk)
         .env("RUSTC", root.join("bin/rustc"))
@@ -64,7 +64,7 @@ pub(super) async fn run(work: &Path, root: &Path, cc: &Path, sdk: &Path) -> Resu
     );
     let mut total = 0;
     for bin in binaries {
-        let mut runner = isolated(work, &bin, work, false);
+        let mut runner = isolated(work, &bin, work, None);
         let outcome = capture(runner.arg("--test-threads=1"), 101, Proof::CargoTest).await?;
         if !outcome.passed {
             return Ok(outcome);
