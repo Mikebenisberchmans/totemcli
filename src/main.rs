@@ -28,6 +28,7 @@ TotemCode    totemcode [--model NAME] [--file PATH] [--edit | --solve] [PROMPT]
   --route TASK     Print a JSON routing decision and latency without starting a worker
   --session NAME   Create a private checkpoint for this run
   --resume NAME    Reopen a session. Add --diff to print a saved proposal
+  --recover        Inspect an interrupted multi-file apply in this directory
 
   /model [NAME]    Choose a local CLI or server model by name or list number
   /default         Remember this model for interactive use · /default clear
@@ -48,6 +49,7 @@ TotemCode    totemcode [--model NAME] [--file PATH] [--edit | --solve] [PROMPT]
   /solve TASK      Reproduce, repair and retest in temporary copies
   /diff            Review the pending change
   /apply           Write the reviewed changes if all inputs still match
+  /recover         Inspect interrupted writes · diff, finish, undo or keep
   /discard         Drop the proposal
   /clear           Clear context and reset the team to solo
   /status          Show the active model, provider and file
@@ -68,6 +70,12 @@ struct Session {
 }
 
 impl Session {
+    fn diff(&self) -> Result<()> {
+        let proposal = self.state.proposal.as_ref().context("No pending edit")?;
+        print!("{}", proposal.preview());
+        Ok(())
+    }
+
     fn checkpoint(&self, operation: &str) -> Result<()> {
         if let Some(journal) = &self.journal {
             journal.save(&self.state, operation)?;
@@ -231,7 +239,10 @@ impl Session {
                     );
                 } else {
                     ensure!(
-                        self.state.proposal.is_none(),
+                        self.state
+                            .proposal
+                            .as_ref()
+                            .is_none_or(|patch| action != "/add" && patch.checked.is_empty()),
                         "Use /apply or /discard before changing the selection."
                     );
                     if action == "/add" {
@@ -271,6 +282,9 @@ impl Session {
                         println!("  Supporting files are shared with the worker on /solve.");
                     }
                     self.status();
+                    if self.state.proposal.is_some() {
+                        println!("  Run /check pending to test the diff before applying.");
+                    }
                 }
             }
             "/agents" => {
@@ -309,8 +323,16 @@ impl Session {
             }
             "/solve" => self.solve(arg, true).await?,
             "/check" if arg == "pending" => {
+                // A setup error, interrupt or process crash must not leave an
+                // earlier green result attached to a new verification attempt.
+                self.state
+                    .proposal
+                    .as_mut()
+                    .context("No pending edit")?
+                    .check_failed = true;
+                self.checkpoint("check")?;
                 let (_, tests) = self.sources()?;
-                let patch = self.state.proposal.as_mut().context("No pending edit")?;
+                let patch = self.state.proposal.as_mut().unwrap();
                 patch.validate_base(&self.root)?;
                 let result = verify::check(&patch.revised(), &tests).await?;
                 patch.validate_base(&self.root)?;
@@ -343,14 +365,7 @@ impl Session {
                 );
                 println!("  Passed {}", tests[0].path);
             }
-            "/diff" => print!(
-                "{}",
-                self.state
-                    .proposal
-                    .as_ref()
-                    .context("No pending edit")?
-                    .preview()
-            ),
+            "/diff" => self.diff()?,
             "/apply" => {
                 ensure!(arg.is_empty(), "Use /apply on its own");
                 let change = self.state.proposal.as_ref().context("No pending edit")?;
@@ -362,6 +377,19 @@ impl Session {
                 }
                 self.state.proposal = None;
                 self.state.history.clear();
+            }
+            "/recover" => {
+                workspace::recovery::run(&self.root, arg)?;
+                if arg == "finish"
+                    && self
+                        .state
+                        .proposal
+                        .as_ref()
+                        .is_some_and(|p| p.already_applied(&self.root))
+                {
+                    self.state.proposal = None;
+                    self.state.history.clear();
+                }
             }
             "/discard" => {
                 self.state.proposal = None;
@@ -474,9 +502,31 @@ fn split(line: &str) -> (&str, &str) {
         .unwrap_or((line, ""))
 }
 
-#[tokio::main(flavor = "current_thread")]
-async fn main() -> Result<()> {
-    let mut args = env::args().skip(1);
+async fn interruptible<T>(task: impl Future<Output = Result<T>>) -> Result<T> {
+    tokio::select! {
+        _ = tokio::signal::ctrl_c() => bail!("Interrupted locally. Remote execution may continue."),
+        result = task => result,
+    }
+}
+
+// Help, version, saved diffs and recovery only need local synchronous work.
+fn run_async<T>(task: impl Future<Output = Result<T>>) -> Result<T> {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?
+        .block_on(task)
+}
+
+fn main() -> Result<()> {
+    let mut args = env::args().skip(1).peekable();
+    if args.next_if(|arg| arg == "--recover").is_some() {
+        let action = args.next().unwrap_or_default();
+        ensure!(
+            args.next().is_none(),
+            "Use --recover on its own with status, diff, finish, undo or keep."
+        );
+        return workspace::recovery::run(&env::current_dir()?.canonicalize()?, &action);
+    }
     let mut model = env::var("TOTEMCODE_MODEL").unwrap_or_default();
     let mut file = None;
     let mut added = Vec::new();
@@ -585,7 +635,7 @@ async fn main() -> Result<()> {
         choices: Vec::new(),
     };
     if route {
-        let (chosen, ms) = session.route(prompt.join(" ").trim()).await?;
+        let (chosen, ms) = run_async(interruptible(session.route(prompt.join(" ").trim())))?;
         println!(
             "{}",
             json!({"agentId": chosen.map(|a| &a.id), "abstained": chosen.is_none(), "route_ms": ms})
@@ -641,17 +691,17 @@ async fn main() -> Result<()> {
         }
     }
     if diff {
-        return session.command("/diff").await;
+        return session.diff();
     }
     if check {
         ensure!(
             !edit && !solve && prompt.is_empty(),
             "Use --check with --file and --test only"
         );
-        return session.command("/check").await;
+        return run_async(session.command("/check"));
     }
     if interactive {
-        return terminal::run(session).await;
+        return run_async(terminal::run(session));
     }
     let mut input = prompt.join(" ");
     let piped = input.is_empty() && !io::stdin().is_terminal();
@@ -665,9 +715,9 @@ async fn main() -> Result<()> {
     );
     session.checkpoint("turn")?;
     let outcome = if solve {
-        session.solve(input.trim(), !piped).await
+        run_async(interruptible(session.solve(input.trim(), !piped)))
     } else {
-        session.ask(input.trim(), edit, !piped).await
+        run_async(interruptible(session.ask(input.trim(), edit, !piped)))
     };
     session.checkpoint("idle")?;
     outcome

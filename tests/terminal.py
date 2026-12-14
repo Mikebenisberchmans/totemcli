@@ -1,5 +1,6 @@
 """Use only Python's standard library and loopback HTTP. Set TC_BUILD=release to test optimized code."""
 
+import hashlib
 import json
 import os
 import pty
@@ -12,8 +13,11 @@ import tempfile
 import threading
 import time
 import unittest
+from contextlib import closing
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+
+import project
 
 
 CLI = (
@@ -84,6 +88,18 @@ class Endpoint(BaseHTTPRequestHandler):
                 }
             )
         else:
+            if "hold stream" in body["messages"][-1]["content"]:
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream")
+                self.end_headers()
+                self.wfile.write(b': loading\n\ndata: {"choices":[]}\n\n')
+                self.server.waiting.set()
+                if self.server.first_token.wait(20):
+                    self.wfile.write(
+                        b'data: {"choices":[{"delta":{"content":"partial-text"}}]}\n\n'
+                    )
+                    self.server.release.wait(8)
+                return
             if "slow call" in body["messages"][-1]["content"]:
                 self.server.waiting.set()
                 self.server.release.wait(5)
@@ -209,6 +225,35 @@ class Terminal(unittest.TestCase):
         self.assertEqual(self.run_cli("--model", "fragmented", "answer"), "✓\n")
         for model in ["incomplete", "length"]:
             self.run_cli("--model", model, "answer", success=False)
+
+    def test_first_token_is_visible_before_completion_and_cancel_drops_history(self):
+        self.env["HOME"] = str(self.root.parent)
+        self.server.first_token = threading.Event()
+        master, proc, prompt = self.interactive("--session", "delayed")
+        prompt()
+        os.write(master, b"hold stream\r")
+
+        def read_until(marker, seconds=3):
+            output = bytearray()
+            deadline = time.monotonic() + seconds
+            while marker not in output:
+                remaining = max(0, deadline - time.monotonic())
+                self.assertTrue(select.select([master], [], [], remaining)[0], output)
+                output.extend(os.read(master, 8192))
+
+        read_until(b"working")
+        self.assertTrue(self.server.waiting.wait(2))
+        if os.environ.get("TC_SLOW_TESTS") == "1":
+            read_until(b"Waiting for first token", 15)
+        self.server.first_token.set()
+        read_until(b"partial-text")
+        proc.send_signal(signal.SIGINT)
+        self.assertIn("Interrupted locally", prompt())
+        self.assertEqual(len(self.server.calls), 1)
+        self.assertIn("ok ✓", prompt("fresh task"))
+        self.assertNotIn("partial-text", str(self.server.calls[-1]))
+        self.assertNotIn("hold stream", str(self.server.calls[-1]))
+        self.quit(master, proc)
 
     def test_rate_limit_and_aborted_stream_do_not_retry_or_save_partial_history(self):
         self.env["HOME"] = str(self.root.parent)
@@ -467,10 +512,11 @@ class Terminal(unittest.TestCase):
         )
         self.server.retry = True
         master, proc, prompt = self.interactive(
-            "--session", "pending", "--file", "maths.py", "--test", "checks.py"
+            "--session", "pending", "--file", "maths.py"
         )
         prompt()
         self.assertIn("left * right", prompt("/edit fix"))
+        self.assertIn("/check pending", prompt("/test checks.py"))
         self.assertIn("Pending diff failed", prompt("/check pending"))
         self.quit(master, proc)
         master, proc, prompt = self.interactive("--resume", "pending")
@@ -478,6 +524,12 @@ class Terminal(unittest.TestCase):
         self.assertIn("pending test failed", prompt("/apply"))
         prompt("/discard")
         self.assertIn("left + right", prompt("/edit fix"))
+        checks = self.root / "checks.py"
+        original = checks.read_text()
+        checks.write_text("import unittest\nunittest.main()\n")
+        self.assertIn("No active unittest", prompt("/check pending"))
+        self.assertIn("pending test failed", prompt("/apply"))
+        checks.write_text(original)
         self.assertIn("Pending diff passed", prompt("/check pending"))
         self.assertIn("Failed checks.py", prompt("/check"))
         self.assertIn("left - right", source.read_text())
@@ -540,6 +592,172 @@ class Terminal(unittest.TestCase):
         self.assertNotIn("editable ·", prompt("/add clear"))
         self.quit(master, proc)
         self.assertEqual(len(self.server.calls), 3)
+
+    @unittest.skipUnless(sys.platform == "darwin", "macOS verifier")
+    def test_nested_rust_project_with_held_out_checks(self):
+        self.server.edits = [
+            [
+                dict(
+                    file=1,
+                    before=project.PROJECT[project.PARSE],
+                    after="""use super::SECONDS_PER_MINUTE;
+pub fn parse(input: &str) -> Option<u32> {
+    let (m, s) = input.split_once(':')?;
+    if !m.bytes().chain(s.bytes()).all(|c| c.is_ascii_digit()) || s.len() != 2 { return None; }
+    let seconds = s.parse::<u32>().ok()?;
+    if seconds >= SECONDS_PER_MINUTE { return None; }
+    m.parse::<u32>().ok()?.checked_mul(SECONDS_PER_MINUTE)?.checked_add(seconds)
+}
+""",
+                ),
+                dict(file=2, before="{}:{}", after="{}:{:02}"),
+            ]
+        ]
+        row = project.exercise(CLI, self.root, self.env, "personal")
+        self.assertEqual(row["attempts"], 1)
+        self.assertEqual(len(self.server.calls), 1)
+        self.assertNotIn("round_trip", str(self.server.calls[0]))
+
+    def interrupted_apply(self):
+        """The first rename completed, the second copy is still staged."""
+        self.env["HOME"] = str(self.root.parent)
+        private = self.root.parent / ".totemcode"
+        private.mkdir(mode=0o700)
+        project = hashlib.sha256(os.fsencode(self.root.resolve())).hexdigest()
+        src = self.root / "src"
+        src.mkdir()
+        first, second = src / "a.py", src / "b.py"
+        check = self.root / "checks.py"
+        stage = src / ".totemcode-stage-fixture"
+        first.write_text("new\n")
+        second.write_text("old\n")
+        stage.write_text("new\n")
+        check.write_text("assert True\n")
+        record = private / f"apply-{project}.txn"
+        record.write_text(
+            json.dumps(
+                dict(
+                    project=project,
+                    files=[
+                        dict(
+                            source=dict(path=f"src/{name}.py", text="old\n"),
+                            revised="new\n",
+                        )
+                        for name in ("a", "b")
+                    ],
+                    guards=[
+                        [check.name, hashlib.sha256(check.read_bytes()).hexdigest()]
+                    ],
+                    staged=[
+                        [
+                            f"src/{stage.name}",
+                            hashlib.sha256(stage.read_bytes()).hexdigest(),
+                        ]
+                    ],
+                )
+            )
+        )
+        return first, second, check, stage, record
+
+    @unittest.skipUnless(
+        sys.platform == "darwin" and os.environ.get("TC_SLOW_TESTS") == "1",
+        "opt-in macOS crash test",
+    )
+    def test_kill_after_first_rename_and_recover_saved_group(self):
+        self.env["HOME"] = str(self.root.parent)
+        files = [self.root / f"source-{i}.rs" for i in range(4)]
+        original = "const OLD: usize=1;\n" + "// aaa\n" * 18300
+        updated = original.replace("OLD", "NEW")
+        for f in files:
+            f.write_text(original)
+        self.server.edits = [
+            [dict(file=i, before="const OLD", after="const NEW") for i in range(1, 5)]
+        ]
+        args = ["--session", "crash", "--file", files[0].name]
+        for f in files[1:]:
+            args.extend(["--add", f.name])
+        master, proc, prompt = self.interactive(*args)
+        prompt()
+        self.assertIn("const NEW", prompt("/edit rename"))
+        with closing(select.kqueue()) as queue, files[0].open() as old:
+            watch = select.kevent(
+                old.fileno(),
+                filter=select.KQ_FILTER_VNODE,
+                flags=select.KQ_EV_ADD | select.KQ_EV_ONESHOT,
+                fflags=select.KQ_NOTE_DELETE
+                | select.KQ_NOTE_RENAME
+                | select.KQ_NOTE_LINK,
+            )
+            queue.control([watch], 0, 0)
+            os.write(master, b"/apply\r")
+            while True:
+                ready = select.select([master, queue], [], [], 4)[0]
+                self.assertTrue(ready, "no replacement observed")
+                if queue in ready:
+                    proc.kill()
+                    proc.wait(timeout=2)
+                    break
+                os.read(master, 8192)
+        status = self.run_cli("--recover")
+        if "No interrupted" in status:
+            self.assertTrue(all(f.read_text() == updated for f in files))
+            self.skipTest("OS scheduled SIGKILL after the whole apply completed")
+        self.assertIn("applied · source-0.rs", status)
+        (record,) = (self.root.parent / ".totemcode").glob("*.txn")
+        self.assertEqual(record.stat().st_mode & 0o777, 0o600)
+        self.assertIn("+++ b/source-3.rs", self.run_cli("--recover", "diff"))
+        self.run_cli("--recover", "finish")
+        self.assertTrue(all(f.read_text() == updated for f in files))
+        self.assertFalse(list(self.root.glob(".totemcode-stage-*")))
+        self.assertFalse(record.exists())
+        master, proc, prompt = self.interactive("--resume", "crash")
+        self.assertIn("Nothing reapplied", prompt())
+        self.assertIn("No pending edit", prompt("/diff"))
+        self.quit(master, proc)
+        self.assertEqual(len(self.server.calls), 1)
+
+    def test_recover_partial_group_without_model_or_session(self):
+        first, second, _, stage, record = self.interrupted_apply()
+        master, proc, prompt = self.interactive()
+        self.assertIn("Interrupted multi-file write", prompt())
+        self.assertIn("applied · src/a.py", prompt("/recover"))
+        self.assertIn("original · src/b.py", self.run_cli("--recover"))
+        self.assertIn("+++ b/src/b.py", self.run_cli("--recover", "diff"))
+        self.assertEqual(second.read_text(), "old\n")
+        self.assertIn("1 file written", prompt("/recover finish"))
+        self.assertEqual(first.read_text(), second.read_text())
+        self.assertFalse(stage.exists() or record.exists())
+        self.assertIn("No interrupted", self.run_cli("--recover"))
+        self.run_cli("--recover", "finish", success=False)
+        self.assertFalse(self.server.calls)
+        self.quit(master, proc)
+
+    def test_changed_guard_blocks_finish_but_allows_undo_offline(self):
+        first, second, check, stage, record = self.interrupted_apply()
+        self.env["TOTEMCODE_BASE_URL"] = "invalid"
+        check.write_text("assert False\n")
+        self.assertIn("checks.py changed", self.run_cli("--recover"))
+        self.run_cli("--recover", "finish", success=False)
+        self.assertEqual(second.read_text(), "old\n")
+        self.assertIn("1 file written", self.run_cli("--recover", "undo"))
+        self.assertEqual(first.read_text(), "old\n")
+        self.assertEqual(check.read_text(), "assert False\n")
+        self.assertFalse(stage.exists() or record.exists())
+
+    def test_recovery_refuses_conflicts_and_never_removes_edited_stage(self):
+        first, second, _, stage, record = self.interrupted_apply()
+        second.write_text("my change\n")
+        for action in ("finish", "undo"):
+            self.run_cli("--recover", action, success=False)
+        stage.write_text("keep this\n")
+        self.run_cli("--recover", "keep", success=False)
+        self.assertTrue(record.exists())
+        self.assertEqual(stage.read_text(), "keep this\n")
+        stage.rename(self.root / "moved")
+        self.run_cli("--recover", "keep")
+        self.assertFalse(record.exists())
+        self.assertEqual(first.read_text(), "new\n")
+        self.assertEqual(second.read_text(), "my change\n")
 
     def test_added_files_are_explicit_and_read_only_inputs_are_excluded(self):
         other = self.root / "second.rs"
@@ -606,6 +824,44 @@ print("adapter OK")
         self.assertEqual(self.server.calls, [])
         self.assertEqual(self.run_cli("--model", "claude", "HTTP model"), "ok ✓\n")
         self.assertEqual(self.server.calls[-1][1]["model"], "claude")
+
+    @unittest.skipUnless(os.name == "posix", "Unix process groups")
+    def test_interrupt_stops_local_cli_and_its_worker(self):
+        self.env["PATH"] = str(self.root.parent)
+        exe = self.root.parent / "codex"
+        exe.write_text(
+            f"#!{sys.executable}\n"
+            + """
+import os,sys,subprocess
+from pathlib import Path
+sys.stdin.read()
+child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(8)"])
+Path(sys.argv[0]).with_suffix(".pids").write_text(f"{os.getpid()} {child.pid}\\n")
+child.wait()
+"""
+        )
+        exe.chmod(0o700)
+        master, proc, prompt = self.interactive("--model", "codex")
+        prompt()
+        os.write(master, b"slow native request\r")
+        deadline = time.monotonic() + 3
+        pids = exe.with_suffix(".pids")
+        while not (pids.is_file() and pids.read_text().endswith("\n")):
+            self.assertLess(time.monotonic(), deadline)
+            if select.select([master], [], [], 0.01)[0]:
+                os.read(master, 8192)
+        proc.send_signal(signal.SIGINT)
+        self.assertIn("Interrupted locally", prompt())
+        for pid in map(int, pids.read_text().split()):
+            while True:
+                try:
+                    os.kill(pid, 0)
+                except ProcessLookupError:
+                    break
+                self.assertLess(time.monotonic(), deadline)
+                time.sleep(0.01)
+        self.assertIn("Codex CLI", prompt("/status"))
+        self.quit(master, proc)
 
     @unittest.skipUnless(sys.platform == "darwin", "macOS verifier")
     def test_direct_cli_pair_is_opt_in_and_excluded_from_auto(self):
@@ -741,6 +997,18 @@ else:
         self.assertTrue(rows[0]["matched_role"])
         self.assertGreaterEqual(rows[0]["route_ms"], 0)
         self.assertEqual(rows[0]["attempts"], 1)
+        delegated = self.benchmark(
+            "--delegation", "--case", "median", "--model", "same-id"
+        )
+        self.assertEqual(
+            [row["harness"] for row in delegated[:4]],
+            ["totemcode", "specialist", "team", "race"],
+        )
+        self.assertTrue(all(row["passed"] for row in delegated), delegated)
+        self.assertEqual([row["attempts"] for row in delegated[4:]], [1, 1, 2, 2])
+        self.assertEqual(delegated[2]["selected"], "python")
+        self.assertIn(delegated[3]["selected"], ["python", "review"])
+        self.assertEqual(len(self.server.calls), 1)
         self.server.choice = dict(agentId="unknown", abstained=False)
         failed = self.benchmark("--router", "--case", "median", success=False)
         self.assertEqual(len(failed), 1)

@@ -183,14 +183,14 @@ impl Journal {
     }
 }
 
-fn private_dir() -> Result<PathBuf> {
+pub(crate) fn private_dir() -> Result<PathBuf> {
     let home = env::var_os("HOME").context("No private home directory")?;
     let home = PathBuf::from(home);
     ensure!(home.is_absolute(), "Expected an absolute HOME directory");
     Ok(home.canonicalize()?.join(".totemcode"))
 }
 
-fn ensure_private(dir: &Path, create: bool) -> Result<()> {
+pub(crate) fn ensure_private(dir: &Path, create: bool) -> Result<()> {
     if create && !dir.exists() {
         let mut builder = fs::DirBuilder::new();
         #[cfg(unix)]
@@ -215,7 +215,7 @@ fn ensure_private(dir: &Path, create: bool) -> Result<()> {
     Ok(())
 }
 
-fn read_bounded(path: &Path, limit: u64) -> Result<Vec<u8>> {
+pub(crate) fn read_bounded(path: &Path, limit: u64) -> Result<Vec<u8>> {
     let meta = path.symlink_metadata()?;
     ensure!(
         meta.is_file() && meta.len() <= limit,
@@ -230,7 +230,7 @@ fn read_bounded(path: &Path, limit: u64) -> Result<Vec<u8>> {
     Ok(data)
 }
 
-fn write_private(path: &Path, value: &impl Serialize) -> Result<()> {
+pub(crate) fn write_private(path: &Path, value: &impl Serialize) -> Result<()> {
     let dir = path.parent().unwrap();
     let mut tmp = tempfile::NamedTempFile::new_in(dir)?;
     {

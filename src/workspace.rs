@@ -1,4 +1,5 @@
 //! Only the operator can select a file. Model output never supplies a path or command.
+pub mod recovery;
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -58,7 +59,7 @@ pub fn complete(root: &Path, prefix: &str) -> Vec<String> {
             let name = entry.file_name().into_string().ok()?;
             if !name.starts_with(partial)
                 || !allowed(&name)
-                || super::provider::clean(&name) != name
+                || !name.chars().all(super::provider::visible)
             {
                 return None;
             }
@@ -95,7 +96,7 @@ pub async fn find(needle: &str) -> Result<Vec<String>> {
     while let Some(bytes) = paths.next_segment().await? {
         if let Ok(path) = std::str::from_utf8(&bytes)
             && allowed(path)
-            && super::provider::clean(path) == path
+            && path.chars().all(super::provider::visible)
         {
             if matches.len() == 30 {
                 // Stop Git when the user already has a full page to choose from.
@@ -161,7 +162,7 @@ impl Source {
             meta.is_file() && meta.len() <= MAX_FILE as u64,
             "Choose a regular text file up to 128 KiB"
         );
-        let mut text = String::new();
+        let mut text = String::with_capacity(meta.len() as usize);
         fs::File::open(path)?
             .take((MAX_FILE + 1) as u64)
             .read_to_string(&mut text)?;
@@ -190,7 +191,7 @@ struct Edits {
     edits: Vec<Edit>,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 struct Change {
     source: Source,
     revised: String,
@@ -238,13 +239,23 @@ impl Change {
         );
         let revised = source.text.replacen(&before, &after, 1);
         ensure!(
+            !revised.contains("PRIVATE KEY-----"),
+            "Refusing private key material"
+        );
+        ensure!(
             source.text != revised && !revised.is_empty(),
             "Refusing unchanged or empty output"
         );
         for s in [&source.text, &revised] {
-            let normalized = s.replace("\r\n", "\n");
+            let normalized;
+            let text = if s.contains('\r') {
+                normalized = s.replace("\r\n", "\n");
+                normalized.as_str()
+            } else {
+                s.as_str()
+            };
             ensure!(
-                super::provider::clean(&normalized) == normalized,
+                text.chars().all(super::provider::visible),
                 "Cannot safely display this edit"
             );
         }
@@ -303,7 +314,9 @@ impl Change {
             use std::os::unix::fs::MetadataExt;
             ensure!(metadata.nlink() == 1, "Cannot safely replace a hard link");
         }
-        let mut temp = tempfile::NamedTempFile::new_in(path.parent().unwrap())?;
+        let mut temp = tempfile::Builder::new()
+            .prefix(".totemcode-stage-")
+            .tempfile_in(path.parent().unwrap())?;
         temp.write_all(text.as_bytes())?;
         temp.as_file().set_permissions(mode)?;
         temp.as_file().sync_all()?;
@@ -406,7 +419,7 @@ impl Proposal {
     pub fn apply(&self, root: &Path) -> Result<()> {
         ensure!(
             !self.check_failed,
-            "The pending test failed. Retry /check pending or /discard this patch."
+            "The pending test failed or did not finish. Retry /check pending or /discard this patch."
         );
         self.validate_base(root)?;
         // Prepare every replacement before changing any file. Each rename is
@@ -415,17 +428,14 @@ impl Proposal {
             .changed()
             .map(|f| Ok((f, f.stage(root, &f.revised)?)))
             .collect::<Result<Vec<_>>>()?;
-        self.validate_base(root)?;
-        Self::commit_staged(root, staged)
+        recovery::commit(root, self, staged)
     }
 
     fn commit_staged(root: &Path, staged: Vec<(&Change, tempfile::NamedTempFile)>) -> Result<()> {
         let mut written: Vec<&Change> = vec![];
         for (file, temp) in staged {
             let result = (|| -> Result<()> {
-                if !written.is_empty() {
-                    Source::validate_inputs(root, [&file.source])?;
-                }
+                Source::validate_inputs(root, [&file.source])?;
                 temp.persist(root.join(&file.source.path))?;
                 Ok(())
             })();

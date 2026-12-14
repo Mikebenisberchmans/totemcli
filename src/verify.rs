@@ -94,7 +94,7 @@ async fn capture(cmd: &mut Command, fail_code: i32, completion: Option<&str>) ->
         let mut buf = Vec::new();
         pipe.take(65_537).read_to_end(&mut buf).await?;
         ensure!(buf.len() <= 65_536, "Test output exceeded limit");
-        Ok(clean(&String::from_utf8_lossy(&buf)))
+        Ok(clean(&String::from_utf8_lossy(&buf)).into_owned())
     }
     let (stdout, stderr) = tokio::try_join!(
         read(child.stdout.take().unwrap()),
@@ -164,40 +164,9 @@ async fn run(sources: &[Source], inputs: &[Source]) -> Result<Check> {
         let program = if framework.is_file() { &framework } else { &py };
         let mut cmd = isolated(&work, program, runtime, false);
         let marker = format!("completed-{}", work.file_name().unwrap().to_string_lossy());
-        cmd.args([
-            "-I",
-            "-S",
-            "-B",
-            "-c",
-            r#"
-import os, sys, runpy
-marker = sys.argv.pop()
-sys.argv = sys.argv[1:]
-sys.path[:0] = [os.getcwd(), os.path.dirname(sys.argv[0])]
-entry = sys.argv[0]
-try:
-    runpy.run_path(entry, run_name="__main__")
-except ModuleNotFoundError as error:
-    frame = error.__traceback__
-    while frame.tb_next:
-        frame = frame.tb_next
-    # Keep import failures inside the source eligible for repair.
-    if frame.tb_frame.f_code.co_filename != entry:
-        raise
-    print(f"{error}. Attach a local dependency with /with PATH or --with PATH. "
-          "The isolated Python runner excludes site packages.", file=sys.stderr)
-    raise SystemExit(78)
-except SyntaxError as error:
-    if error.filename != entry:
-        raise
-    print(f"Fix the test syntax on line {error.lineno} before retrying.", file=sys.stderr)
-    raise SystemExit(78)
-sys.stdout.flush()
-os.write(1, marker.encode())
-"#,
-        ])
-        .arg(entry)
-        .arg(&marker);
+        cmd.args(["-I", "-S", "-B", "-c", include_str!("check.py")])
+            .arg(entry)
+            .arg(&marker);
         return capture(&mut cmd, 1, Some(&marker)).await;
     }
     if test.path.ends_with(".rs") {
@@ -281,6 +250,41 @@ mod tests {
             assert_eq!(result.passed, expected, "{}", result.output);
         }
         Ok(())
+    }
+    #[tokio::test]
+    async fn python_runs_unittest_once_with_or_without_main() -> Result<()> {
+        for suffix in ["", "if __name__ == '__main__': unittest.main()\n"] {
+            let checks = [file(
+                "tests/check.py",
+                &format!(
+                    r#"import unittest, demo
+class Check(unittest.TestCase):
+    def test_value(self):
+        print("ran case")
+        self.assertEqual(demo.value, 42)
+{suffix}"#
+                ),
+            )];
+            for (input, passed) in [("value = 41", false), ("value = 42", true)] {
+                let result = check(&[file("demo.py", input)], &checks).await?;
+                assert_eq!(result.passed, passed, "{}", result.output);
+                assert_eq!(result.output.matches("ran case").count(), 1);
+            }
+        }
+        Ok(())
+    }
+    #[tokio::test]
+    async fn inactive_python_checks_do_not_pass() {
+        for code in [
+            "",
+            "# assert this",
+            "import unittest\nunittest.main()",
+            "import unittest\n@unittest.skip('inactive')\nclass Case(unittest.TestCase):\n def test_it(self): pass",
+            "def test_example(): assert False",
+        ] {
+            let result = check(&[file("demo.py", "")], &[file("checks.py", code)]).await;
+            assert!(matches!(result, Err(e) if e.to_string().contains("Check setup failed")));
+        }
     }
     #[tokio::test]
     async fn source_errors_remain_repairable() -> Result<()> {

@@ -10,7 +10,19 @@ TC_BUILD=release python3 tests/terminal.py -v
 python3 tests/latency.py -n 50 target/release/totemcode
 ```
 
+For the slow-response and hard-stop checks, use `TC_BUILD=release TC_SLOW_TESTS=1 python3 tests/terminal.py -v` on macOS. This holds a local stream open until the waiting notice appears, then interrupts it mid-answer. A separate test kills only its own temporary CLI process after observing the first file replacement, recovers the group and reopens the session. If the OS schedules the signal after the entire apply, that test reports a skip. The regular tests also construct a partially written group so finish, undo, changed inputs and conflicts are deterministic.
+
 The latency test measures startup, a saved session's `/status` command and a synthetic stream of 6,000 small events with and without session storage. It also creates a proposed edit to a 120 KiB file and verifies that `--resume --diff` returns an identical patch. Saving includes process startup, a loopback model response, validating the edit and writing the checkpoint. Resuming includes process startup, loading the checkpoint, checking the base and printing the diff. To compare two binaries, give the script both paths. It alternates the order and discards three warm-ups.
+
+## Live multi-module repair without a router
+
+Use `python3 tests/project.py --live` on macOS with a signed-in Codex CLI. This can incur up to two worker requests. It creates a disposable Rust project and asks for changes in the parser and formatter. The timer covers the failing baseline, worker attempts and verification. The runner then checks that the project is untouched, applies the reviewed patch to the fixture and grades boundary cases and 10,003 round trips in the isolated verifier. The worker never receives the held-out checks. No Cargo build script runs.
+
+## Decide when to use two workers
+
+Use `python3 tests/compare.py --live --delegation --case median` for one case or omit `--case median` to run all six. This uses the same Codex model for solo, a pinned Python specialist, a Python and review pair, and a race between those profiles. It skips the external router and direct native baseline. The same 90-second limit applies per workflow. Each candidate can try twice, so budget up to 12 worker requests per case or 72 for all six.
+
+The summaries include worker attempts and held-out regressions. Attempts count launches, including losing racers. They do not measure billed tokens. Compare passing runs and latency alongside the extra attempts. The automated terminal fixture rehearses the four paths offline with a fake adapter.
 
 ## Live router evaluation
 

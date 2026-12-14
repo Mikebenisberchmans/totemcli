@@ -41,7 +41,7 @@ To install the command for use in other projects, run `cargo install --path . --
 - For an OpenAI-compatible server, set `TOTEMCODE_BASE_URL` to the API root including `/v1` and `TOTEMCODE_MODEL` to its model ID. The default endpoint is local Ollama at `http://127.0.0.1:11434/v1`. Use `/model` to list HTTP models and `/model NAME` to switch. Supply `TOTEMCODE_API_KEY` through a secret manager if needed and explicitly set the base URL. Use HTTPS outside loopback. HTTP chat supports streaming, with a five-minute read timeout and a 30-minute request limit.
 - Type `/default` to remember the current model on this computer. TotemCode stores the model ID and a hash of the server URL in `~/.totemcode/default-model`. The preference only applies to new interactive sessions on the same endpoint. Explicit model flags, environment settings and resumed sessions take precedence. Use `/default clear` to forget it.
 - Tab completes commands, agent names and local paths for `/open`, `/add`, `/test` and `/with`. Up and down recall prompts from this process only. A leading space omits an entry from keyboard history. Named checkpoints can still retain the conversation.
-- Use `/help` for commands, `/status` to check your settings, Ctrl+C to interrupt a turn and `/quit` to exit. A remote request may keep running after a local interruption. No model is downloaded or started.
+- Use `/help` for commands, `/status` to check your settings, Ctrl+C to interrupt a turn and `/quit` to exit. On Unix, interrupting a native worker stops its local process group. Remote requests can keep running and incur charges. An interrupted stream stays out of chat history. No model is downloaded or started.
 
 ## Repair a bug
 
@@ -77,7 +77,10 @@ If the check imports a local helper, use `/with helpers.py` after `/test`. You c
 3. Each attempt uses a fresh temporary copy. TotemCode checks whether the source or test inputs changed after routing and before retrying. Only a passing proposal appears for review. Inspect the change for correctness beyond the supplied tests.
 4. Use `/apply` to write or `/discard` to drop it. TotemCode rechecks the source, test and supporting files for changes before writing. Resolve a pending change before switching files. Switching to a different file clears the current checks.
 
-**Check scope.** The verifier uses macOS `sandbox-exec` with a clean environment, restricted file access, network disabled, a 30-second deadline and a 64 KiB limit per output stream. Use trusted projects and toolchains. It supports standalone Python scripts that execute their assertions at top level and return normally, or Rust test files compiled with `rustc --test` that import the source with e.g. `mod maths;`. Python uses isolated mode without site packages. There is no pytest discovery, Cargo dependency resolution or general project command runner. The model cannot select a shell command. The verifier runs proposed code, so use normal review precautions.
+**Check scope.** The verifier uses macOS `sandbox-exec` with a clean environment, restricted file access, network disabled, a 30-second deadline and a 64 KiB limit per output stream. Use trusted projects and toolchains. The verifier runs proposed code, so review changes carefully.
+
+- Python supports top-level assertion scripts and standard-library `unittest.TestCase` modules with or without `unittest.main()`. Empty or entirely skipped suites stop the run. Python runs in isolated mode with no site packages or pytest discovery.
+- Rust uses `rustc --test`. Select the crate root as the test entry and include the modules it imports with `--file`, `--add` or `--with`. There is no Cargo dependency resolution or general project command runner. The model cannot choose a shell command.
 
 ## Change multiple files together
 
@@ -95,7 +98,7 @@ Start with `/open` and add up to three other editable files. All selected source
 
 For scripts, use `--file parser.py --add formatter.py --test checks.py --solve "Preserve quoted fields"`. A worker receives a numbered list of editable files. Each candidate is tested as a complete set in one isolated copy. Review the entire diff before applying. The CLI rechecks even the selected files the worker left unchanged.
 
-For a change that has no failing regression, use `/edit`. Set `/test` first, then use `/check pending` to test the proposal before writing anything. This check runs locally without a model call. A failed check blocks `/apply` until the proposal passes or you discard it. Plain `/check` always tests the current files on disk.
+For a change that has no failing regression, use `/edit`. You can attach `/test` and `/with` before or after requesting an untested edit. Use `/check pending` to test it locally without a model call. A failed or interrupted check blocks `/apply` until the proposal passes or you discard it. Plain `/check` always tests the current files on disk.
 
 ## Explore and edit
 
@@ -126,6 +129,18 @@ Explain how the compact logo is selected.
 Use the first command once. After exiting, the second prints a pending patch, if any. The third restores the session in the same working directory with the same provider endpoints and agent profiles. A lock prevents concurrent use. After a crash, TotemCode restores the last checkpoint without replaying a request or reapplying a change. There is no background worker or mid-response continuation.
 
 Session storage is opt-in. The private `~/.totemcode/NAME.json` checkpoint contains local plaintext, including chat, selected paths, model, team and any pending proposal with its original source and verification inputs. Keep it private. `/close` clears the conversation, attachment, tests and proposal. `/clear` also resets the team to solo.
+
+### Interrupted multi-file writes
+
+If a write stops partway through, start in the same directory and run `totemcode --recover` to see each file's state. Review the original proposal with `totemcode --recover diff`. These commands work offline without a model or named session. Inside the CLI, use `/recover` and `/recover diff`.
+
+| Action | Result |
+| --- | --- |
+| `--recover finish` | Writes the remaining changes if the original checks, helpers and untouched inputs still match. |
+| `--recover undo` | Restores only files that still match the applied version. |
+| `--recover keep` | Leaves the project as it is and removes the recovery copy. Use this after reviewing any manual edits. |
+
+Finish and undo both stop if a target is missing or has other edits. A new apply is blocked until recovery is resolved. Recovery never reruns the model.
 
 ## Personal profiles
 
@@ -182,7 +197,9 @@ Opening a file selects it for future requests. Your provider receives the task, 
 
 Each proposal can replace one unambiguous span per selected file. Choose up to four existing UTF-8 files, each up to 128 KiB. Applying stages every replacement first and preserves permission bits. Symbolic links and hard-linked write targets are excluded. Keep backups for special metadata.
 
-**Multi-file writes have a crash window.** Each file replacement is atomic. A group of replacements can be interrupted partway through. If a later replacement fails, TotemCode tries to roll back earlier files whose contents still match its own edits. It reports conflicts for manual review. After a hard stop, inspect every affected file and the saved `/diff` before continuing. Concurrent edits during the final rename can still race.
+**Multi-file writes have a crash window.** Each file replacement is atomic. If a later replacement fails, TotemCode tries to roll back earlier files whose contents still match its own edits. Concurrent edits during the final rename can still race.
+
+When two or more files change, TotemCode saves a temporary plaintext record in `~/.totemcode/apply-*.txn`, including original and proposed contents, paths and hashes of unchanged inputs. This also applies to unnamed runs. The private directory must be outside your project. The record is removed on success, complete rollback or explicit recovery. An empty lock file can remain. After a hard stop, follow [the recovery steps](#interrupted-multi-file-writes).
 
 ## Development
 

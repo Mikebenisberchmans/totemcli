@@ -94,7 +94,14 @@ def call(args, root, env, text="", limit=90):
             out, err = proc.communicate(text, timeout=limit)
         except (subprocess.TimeoutExpired, KeyboardInterrupt):
             try:
-                os.killpg(proc.pid, signal.SIGKILL)
+                # Let TotemCode cancel its native workers in their own groups.
+                os.killpg(proc.pid, signal.SIGINT)
+                proc.communicate(timeout=2)
+            except subprocess.TimeoutExpired:
+                try:
+                    os.killpg(proc.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
             except ProcessLookupError:
                 pass
             proc.communicate()
@@ -209,11 +216,19 @@ def run(case, kind, cli, model):
                     "Use only these two files. Do not use network, git or other agents.",
                 )
             else:
-                prompt = ("@auto " if routed else "") + task
+                prefix = {"routed": "@auto ", "specialist": "@python "}.get(kind, "")
+                team = (
+                    [f"--{kind}", "python,review"] if kind in ("team", "race") else []
+                )
                 result = call(
-                    [cli, "--model", worker, "--solve", *flags, prompt], root, env
+                    [cli, "--model", worker, *team, "--solve", *flags, prefix + task],
+                    root,
+                    env,
                 )
                 row["attempts"] = result.stderr.count(" · attempt ")
+                if team:
+                    winner = re.search(r"^  selected @(\w+) · ", result.stderr, re.M)
+                    row["selected"] = winner[1] if winner else None
                 if routed:
                     route = re.search(
                         r"^  route · ([a-zA-Z0-9_-]+) · ([0-9.]+) ms$",
@@ -286,6 +301,11 @@ def main():
     )
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument(
+        "--delegation",
+        action="store_true",
+        help="Compare solo, pinned Python, team and race modes without a router",
+    )
+    mode.add_argument(
         "--router",
         action="store_true",
         help="Add a third arm with the configured external router",
@@ -318,7 +338,11 @@ def main():
     if sys.platform != "darwin":
         parser.error("End-to-end grading requires the macOS verifier.")
     # Exercise the router before incurring any control runs, then rotate order.
-    arms = (["routed"] if opts.router else []) + ["totemcode", "codex"]
+    arms = (
+        ["totemcode", "specialist", "team", "race"]
+        if opts.delegation
+        else (["routed"] if opts.router else []) + ["totemcode", "codex"]
+    )
     results = {arm: [] for arm in arms}
     cases = [case for case in CASES if not opts.case or case[0] == opts.case]
     for rep in range(opts.rounds):
@@ -343,6 +367,13 @@ def main():
                 median_seconds=middle(rows, "seconds"),
                 median_pass_seconds=middle(passed, "seconds"),
                 median_route_ms=middle(rows, "route_ms"),
+                attempts=(
+                    sum(r["attempts"] for r in rows)
+                    if all("attempts" in r for r in rows)
+                    else None
+                ),
+                regressions=sum(r.get("error") == "regression" for r in rows),
+                wrong_role=sum(r.get("matched_role") is False for r in rows),
             )
         )
 

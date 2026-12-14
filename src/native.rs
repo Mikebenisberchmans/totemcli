@@ -7,6 +7,26 @@ use tokio::{
     process::Command,
 };
 
+// An installed CLI may be a launcher which starts another process. Stop
+// the worker's group on cancellation while the leader is still ours to reap.
+struct Worker(tokio::process::Child);
+
+#[cfg(unix)]
+impl Drop for Worker {
+    fn drop(&mut self) {
+        use rustix::process::{Pid, Signal, kill_process_group};
+        if let Some(id) = self.0.id().and_then(|id| Pid::from_raw(id as i32)) {
+            let _ = kill_process_group(id, Signal::KILL);
+            // The current-thread runtime stops polling while readline waits.
+            // Reap now, allowing Tokio to take over if the OS is slow.
+            let deadline = std::time::Instant::now() + std::time::Duration::from_millis(20);
+            while matches!(self.0.try_wait(), Ok(None)) && std::time::Instant::now() < deadline {
+                std::thread::sleep(std::time::Duration::from_micros(250));
+            }
+        }
+    }
+}
+
 #[derive(Clone, Copy)]
 pub enum Adapter {
     Codex,
@@ -116,14 +136,18 @@ impl Adapter {
             }
         }
         let dir = tempfile::tempdir()?;
-        let mut child = cmd
-            .current_dir(dir.path())
-            .kill_on_drop(true)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .spawn()
-            .with_context(|| format!("Could not start {label}"))?;
+        #[cfg(unix)]
+        cmd.process_group(0);
+        let mut worker = Worker(
+            cmd.current_dir(dir.path())
+                .kill_on_drop(true)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null())
+                .spawn()
+                .with_context(|| format!("Could not start {label}"))?,
+        );
+        let child = &mut worker.0;
         let input = format!(
             "Respond to the final user turn of the following conversation. Follow the system turn. No tools. Return only the requested response.\n{}",
             serde_json::to_string(messages)?

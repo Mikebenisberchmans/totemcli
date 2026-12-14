@@ -128,7 +128,7 @@ impl Session {
         }
         if let Some(patch) = &self.state.proposal {
             let status = if patch.check_failed {
-                "test failed"
+                "test failed or incomplete"
             } else if patch.checked.is_empty() {
                 "untested"
             } else {
@@ -222,6 +222,9 @@ pub async fn run(mut session: Session) -> Result<()> {
         print!("{}", totemcode::banner(totemcode::columns()));
     }
     session.status();
+    if crate::workspace::recovery::pending(&session.root) {
+        println!("  Interrupted multi-file write · /recover to inspect · no changes replayed");
+    }
     if session.state.model.is_empty() {
         println!();
         session.local_choices();
@@ -269,7 +272,7 @@ pub async fn run(mut session: Session) -> Result<()> {
         let (action, arg) = split(line);
         if matches!(action, "/clear" | "/close") {
             editor.clear_history()?;
-        } else if !matches!(action, "/apply" | "/discard" | "/default")
+        } else if !matches!(action, "/apply" | "/discard" | "/default" | "/recover")
             && raw.len() <= 32_000
             && !menu_choice
         {
@@ -289,7 +292,8 @@ pub async fn run(mut session: Session) -> Result<()> {
                 | "/clear"
                 | "/close"
                 | "/discard"
-        ) || (action == "/model" && !arg.is_empty());
+        ) || (action == "/model" && !arg.is_empty())
+            || (action == "/recover" && arg == "finish");
         if turn {
             session.checkpoint(if action == "/apply" { "apply" } else { "turn" })?;
         }

@@ -2,12 +2,31 @@
 
 A routine task should use a single model. Extra calls should answer a specific question or improve a patch in a way that a check can demonstrate. See the [README](../README.md) for commands available now.
 
-## Next milestones
+## Current scope
 
-1. **Reproduce more bugs.** Extend the standalone macOS verifier to additional sandboxed environments and project test runners. Keep a clean copy of the original tests. Distinguish a code failure from a missing toolchain, an interrupted run and an empty test suite.
-2. **Recover from interrupted writes.** Combined verification, stale input checks and rollback on write errors cover groups of up to four selected source files. Add explicit per-file recovery options after power loss during a group of replacements.
-3. **Keep long requests responsive.** Extend coverage for delayed first tokens and long-running native workers. Keep tests for interrupted streams and recovery after a file replacement. Show what finished, what was interrupted and whether the provider may still be running. Require a deliberate retry for any action that could repeat a write or incur a charge.
-4. **Measure when delegation helps.** Compare the solo model, one specialist and two independent proposals on the same tasks and budget. Report extra calls, elapsed time, wrong assignments and regression failures. Keep delegation opt-in.
+- The macOS verifier covers standalone scripts, Python `unittest` and Rust test roots with explicitly selected modules. The [project fixture](../tests/project.py) exercises a two-module repair. Full package-manager builds and additional operating systems still need separate isolation and compatibility tests.
+- [Recovery](../README.md#interrupted-multi-file-writes) records the state of a multi-file apply. A macOS test interrupts a disposable CLI during replacement. This tests a process crash. A power loss or storage failure can have different effects.
+- The [terminal suite](../tests/terminal.py) checks delayed first tokens, cancellation of native launchers and their workers, unfinished streams and named session recovery.
+- The [comparison runner](testing.md) can measure solo work, one specialist, two proposals and a race. Keep extra workers opt-in. Live performance across real repositories and model combinations still needs independent measurement.
+
+## Multi-module smoke test
+
+On 13 December 2026 a single live Codex run without a router repaired the parser and formatter in the synthetic Rust project in 10.28 seconds on the first attempt. It passed held-out invalid input, overflow and formatting checks and 10,003 round trips. The time includes the baseline and candidate verification, excluding external patch application and held-out grading. One fixture does not measure comparative quality.
+
+## Recovery build latency
+
+On 13 December 2026, the [latency test](../tests/latency.py) alternated two release binaries copied into the same temporary directory on the same Mac. Each had three warm-ups and 80 measured runs. The control was `0287b1a`. These are local timings without inference.
+
+| Local task | Control median | Recovery median | Control p95 | Recovery p95 |
+| --- | ---: | ---: | ---: | ---: |
+| First prompt | 3.54 ms | 3.50 ms | 4.74 ms | 4.94 ms |
+| Saved session `/status` | 0.07 ms | 0.07 ms | 0.13 ms | 0.13 ms |
+| 6,000 events without session storage | 2.35 ms | 2.28 ms | 3.06 ms | 3.03 ms |
+| 6,000 events with session storage | 12.98 ms | 13.71 ms | 15.85 ms | 16.84 ms |
+| Propose and save a 120 KiB edit | 18.59 ms | 18.67 ms | 24.73 ms | 22.93 ms |
+| Resume and print that diff | 4.40 ms | 4.26 ms | 6.41 ms | 6.02 ms |
+
+The biggest median difference was a 0.73 ms slowdown for the saved stream. This run keeps both durable checkpoints. The benchmark does not measure the additional disk writes during a multi-file apply.
 
 ## Streaming and session recovery
 

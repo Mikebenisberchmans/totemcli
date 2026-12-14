@@ -4,6 +4,7 @@ use reqwest::{Client, Response, Url};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
+    borrow::Cow,
     env,
     io::{IsTerminal, Write},
     sync::LazyLock,
@@ -12,15 +13,19 @@ use std::{
 
 pub const DEFAULT_BASE: &str = "http://127.0.0.1:11434/v1";
 const LIMIT: usize = 2_000_000;
+const WAIT_NOTICE: Duration = Duration::from_secs(12);
 
-pub fn clean(text: &str) -> String {
-    text.chars()
-        .filter(|&c| {
-            matches!(c, '\n' | '\t')
-                || !(c.is_control()
-                    || matches!(c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}'))
-        })
-        .collect()
+pub fn visible(c: char) -> bool {
+    matches!(c, '\n' | '\t')
+        || !(c.is_control() || matches!(c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}'))
+}
+
+pub fn clean(text: &str) -> Cow<'_, str> {
+    if text.chars().all(visible) {
+        Cow::Borrowed(text)
+    } else {
+        Cow::Owned(text.chars().filter(|&c| visible(c)).collect())
+    }
 }
 
 fn endpoint(url: &str) -> Result<Url> {
@@ -47,7 +52,7 @@ pub struct Provider {
 async fn wait_for<T>(service: &str, request: impl Future<Output = T>) -> T {
     if std::io::stderr().is_terminal() {
         tokio::pin!(request);
-        if let Ok(reply) = tokio::time::timeout(Duration::from_secs(12), &mut request).await {
+        if let Ok(reply) = tokio::time::timeout(WAIT_NOTICE, &mut request).await {
             return reply;
         }
         eprintln!("  Waiting for {service} · 12s elapsed · Ctrl+C to stop");
@@ -329,12 +334,15 @@ fn decision<'a>(agents: &'a [Agent], value: &Value, native: bool) -> Result<Opti
 }
 
 async fn read_json(mut response: Response) -> Result<Value> {
-    let mut buf = Vec::new();
-    while let Some(bytes) = response.chunk().await? {
-        ensure!(buf.len() + bytes.len() <= LIMIT, "Response too large");
-        buf.extend_from_slice(&bytes);
-    }
-    serde_json::from_slice(&buf).context("Expected JSON from endpoint")
+    wait_for("response body", async {
+        let mut buf = Vec::new();
+        while let Some(bytes) = response.chunk().await? {
+            ensure!(buf.len() + bytes.len() <= LIMIT, "Response too large");
+            buf.extend_from_slice(&bytes);
+        }
+        serde_json::from_slice(&buf).context("Expected JSON from endpoint")
+    })
+    .await
 }
 
 fn content(value: &Value) -> Result<&str> {
@@ -356,7 +364,25 @@ async fn stream_text(mut response: Response, display: bool) -> Result<String> {
     let mut text = String::new();
     let mut total = 0;
     let mut stopped = false;
-    while let Some(bytes) = response.chunk().await? {
+    // Some servers send headers and heartbeat events while loading a model.
+    // Keep one timer until the first content arrives, then take the fast path.
+    let notice = tokio::time::sleep(WAIT_NOTICE);
+    tokio::pin!(notice);
+    let mut waiting = std::io::stderr().is_terminal();
+    loop {
+        let next = if waiting {
+            tokio::select! {
+                _ = &mut notice => {
+                    eprintln!("  Waiting for first token · 12s elapsed · Ctrl+C to stop");
+                    waiting = false;
+                    continue;
+                }
+                part = response.chunk() => part?,
+            }
+        } else {
+            response.chunk().await?
+        };
+        let Some(bytes) = next else { break };
         total += bytes.len();
         ensure!(total <= LIMIT, "Stream too large");
         let start = text.len();
@@ -377,6 +403,7 @@ async fn stream_text(mut response: Response, display: bool) -> Result<String> {
                 break;
             }
         }
+        waiting &= text.is_empty();
         if display && text.len() != start {
             let mut out = std::io::stdout().lock();
             out.write_all(clean(&text[start..]).as_bytes())?;
@@ -450,6 +477,12 @@ fn stream_line(line: &[u8], text: &mut String) -> Result<bool> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn plain_output_is_borrowed_and_terminal_controls_are_filtered() {
+        assert!(matches!(clean("✓\n\tok"), Cow::Borrowed(_)));
+        assert_eq!(clean("a\u{1b}\u{202e}b\u{2066}"), "ab");
+    }
 
     #[test]
     fn stream_handles_metadata_null_and_escaped_content() -> Result<()> {
