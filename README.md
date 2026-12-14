@@ -75,8 +75,12 @@ An explicit `@name` request, two-worker comparison, image turn, desktop request 
 
 - **Ctrl+C** exits from the prompt, including a partially typed line. During work it interrupts the turn. On Unix the local worker process group is stopped. Remote work may continue and incur charges.
 - **Esc twice** clears the entire draft and its attachments. **Tab** completes commands, names and file paths. **↑** and **↓** recall local input. A leading space omits an entry from keyboard history. Named sessions can still retain the conversation.
-- **Ctrl+V** pastes an image inline. Use `/paste` to start a draft with a screenshot, or `/image PATH` to attach a PNG or JPEG. Add a message and press Enter. A label such as `[Image 1 · PNG · 84 KiB]` stands in for each image. The limit is four images and 8 MiB combined. On Linux, clipboard paste uses `wl-paste` or `xclip`.
+- **Ctrl+S on Mac** opens the macOS screenshot selector. Drag over the area you want to share or press Esc to cancel. macOS may ask for Screen Recording access for your terminal. The selection appears in your draft, leaving the clipboard alone.
+- **Ctrl+V** inserts a copied image at the cursor. On Mac, use **Control+Shift+Command+4** to copy a screenshot first. On Linux install `wl-paste` or `xclip`. To use an existing PNG or JPEG, drop it onto an empty prompt and press Enter. `/paste` and `/image PATH` still work.
+- Type your question and press **Enter** to send. Enter on an image alone keeps the draft open. **Backspace** just after a label removes that image. You can attach four images totaling up to 8 MiB.
 - Images go to a single selected worker for this task, including any repair retry. Choose a vision-capable model. The Codex adapter uses temporary files, Claude Code receives a structured input message and HTTP workers receive image URLs containing the image data. Attachments are omitted from history, checkpoints, router requests and automatic handoffs. The model’s text response can still describe the image.
+
+The Totem mark spins once when you launch in a wide terminal or expand the welcome screen to 120 columns or more. You can type during the animation. Run `TOTEMCLI_MOTION=off totemcli` to keep the logo still.
 
 ### Desktop on macOS
 

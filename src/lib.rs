@@ -33,7 +33,7 @@ pub fn start_page() {
     }
 }
 
-const MARK: [&str; 7] = [
+pub const MARK: [&str; 7] = [
     "       ⢀⣿",
     "       ⣾⡇",
     "      ⣸⣿⠁",
@@ -115,6 +115,15 @@ pub fn rule(columns: usize) -> String {
 
 pub const PLACEHOLDER: &str = "What should we build?";
 
+pub fn empty_prompt(columns: usize, placeholder: &str) -> String {
+    let keys = if cfg!(target_os = "macos") {
+        "Ctrl+S screenshot   Ctrl+V paste"
+    } else {
+        "Ctrl+V paste image"
+    };
+    footer(columns, placeholder, keys).trim_start().to_owned()
+}
+
 pub fn footer(columns: usize, status: &str, hint: &str) -> String {
     let room = columns.saturating_sub(7).min(101);
     let label = fit(status, room);
@@ -130,13 +139,14 @@ pub fn welcome(columns: usize) -> String {
     let mut text = header(columns, "~/workspace", rich);
     if rich {
         let line = rule(columns);
+        let placeholder = empty_prompt(columns, PLACEHOLDER);
         let status = footer(
             columns,
             "Codex CLI  ·  solo  ·  balanced  ·  auto backup → Claude Code",
             "/settings",
         );
         text.push_str(&format!(
-            "\n\x1b[2m{line}\x1b[0m\n  ❯ \x1b[2m{PLACEHOLDER}\n{line}\n{status}\x1b[0m\n"
+            "\n\x1b[2m{line}\x1b[0m\n  ❯ \x1b[2m{placeholder}\n{line}\n{status}\x1b[0m\n"
         ));
     }
     text

@@ -1,5 +1,6 @@
 //! Interactive-only state. Scripts never see menus, prompts or history.
 mod composer;
+mod motion;
 use crate::{HELP, Session, images, native::Adapter, provider::clean, split};
 use anyhow::{Result, ensure};
 use rustyline::{
@@ -18,10 +19,19 @@ struct Shortcuts {
     picker: Option<composer::Picker>,
     status: String,
     just_selected: bool,
+    draft: images::Draft,
+    logo: motion::Logo,
 }
 impl Helper for Shortcuts {}
-impl rustyline::highlight::Highlighter for Shortcuts {}
-impl Validator for Shortcuts {}
+impl Validator for Shortcuts {
+    fn validate(
+        &self,
+        _: &mut rustyline::validate::ValidationContext,
+    ) -> rustyline::Result<rustyline::validate::ValidationResult> {
+        self.logo.finish();
+        Ok(rustyline::validate::ValidationResult::Valid(None))
+    }
+}
 
 impl Completer for Shortcuts {
     type Candidate = String;
@@ -69,6 +79,7 @@ impl Completer for Shortcuts {
 fn editor(
     session: &Session,
     draft: &images::Draft,
+    logo: motion::Logo,
     decorated: bool,
 ) -> Result<Editor<Shortcuts, MemHistory>> {
     let mut words: Vec<_> = HELP
@@ -91,21 +102,38 @@ fn editor(
         .build();
     let mut editor = Editor::with_config(config)?;
     // In Unix Emacs mode rustyline decodes ESC ESC as a single Esc event.
-    editor.bind_sequence(
+    for key in [
         KeyEvent(KeyCode::Esc, Modifiers::NONE),
-        EventHandler::Conditional(Box::new(images::Key::Clear(draft.clone()))),
-    );
-    editor.bind_sequence(
+        KeyEvent(KeyCode::Backspace, Modifiers::NONE),
+        KeyEvent(KeyCode::Enter, Modifiers::NONE),
+        KeyEvent::ctrl('J'),
+        KeyEvent::ctrl('M'),
         KeyEvent::ctrl('V'),
-        EventHandler::Conditional(Box::new(images::Key::Paste(draft.clone()))),
-    );
+        #[cfg(target_os = "macos")]
+        KeyEvent::ctrl('S'),
+    ] {
+        editor.bind_sequence(key, EventHandler::Conditional(Box::new(draft.clone())));
+    }
+    // Stop drawing before clear, search, completion, suspend or exit.
+    for key in [
+        KeyEvent(KeyCode::Tab, Modifiers::NONE),
+        KeyEvent::ctrl('L'),
+        KeyEvent::ctrl('R'),
+        KeyEvent::ctrl('Z'),
+        KeyEvent::ctrl('C'),
+        KeyEvent::ctrl('D'),
+    ] {
+        editor.bind_sequence(key, EventHandler::Conditional(Box::new(logo.clone())));
+    }
     editor.set_helper(Some(Shortcuts {
+        logo,
         words,
         root: session.root.clone(),
         decorated,
         picker: None,
         status: String::new(),
         just_selected: false,
+        draft: draft.clone(),
     }));
     Ok(editor)
 }
@@ -189,7 +217,7 @@ impl Session {
         Some(menu)
     }
 
-    fn welcome(&self, decorated: bool) {
+    fn welcome(&self, decorated: bool) -> motion::Logo {
         let columns = totemcli::columns();
         let project = env::var_os("HOME")
             .and_then(|home| self.root.strip_prefix(home).ok())
@@ -200,34 +228,43 @@ impl Session {
                     .unwrap_or(self.root.as_os_str())
                     .into()
             });
-        print!(
-            "{}",
-            totemcli::header(columns, &clean(&project.to_string_lossy()), decorated)
-        );
+        let mut details = Vec::new();
         if self.state.model.is_empty() {
-            println!("  No active model · use /model to browse or /model NAME to choose a model");
+            details.push(
+                "  No active model · use /model to browse or /model NAME to choose a model".into(),
+            );
         } else if !decorated {
-            println!("  {}", self.summary());
+            details.push(format!("  {}", self.summary()));
         }
         if self.provider.uses_tunnel() {
-            println!("  AWS router on demand");
+            details.push("  AWS router on demand".into());
         } else if self.provider.router.is_some() {
-            println!("  External router configured");
+            details.push("  External router configured".into());
         }
         if !self.state.history.is_empty() {
-            println!(
+            details.push(format!(
                 "  Resumed · {} turns in context",
                 self.state.history.len() / 2
-            );
+            ));
         }
         if let Some(file) = &self.state.file {
-            println!("  file · {}", clean(file));
+            details.push(format!("  file · {}", clean(file)));
         }
-        self.selection();
+        details.extend(self.selection());
         if !decorated {
-            println!("  /help  commands    Ctrl+C  exit");
+            details.push("  /help  commands    Ctrl+C  exit".into());
         }
-        println!();
+        if crate::workspace::recovery::pending(&self.root) {
+            details.push(
+                "  Interrupted multi-file write · /recover to inspect · no changes replayed".into(),
+            );
+        }
+        let header = totemcli::header(columns, &clean(&project.to_string_lossy()), decorated);
+        println!("{header}");
+        for detail in &details {
+            println!("{detail}");
+        }
+        motion::Logo::new(decorated, columns, &details)
     }
 
     pub fn status(&self) {
@@ -273,33 +310,38 @@ impl Session {
             println!("  External router configured for @auto");
         }
         println!("  Backup {}", self.backup_label());
-        self.selection();
+        for detail in self.selection() {
+            println!("{detail}");
+        }
     }
-    fn selection(&self) {
+    fn selection(&self) -> Vec<String> {
+        let mut lines = Vec::new();
         for path in &self.state.added {
-            println!("  editable · {}", clean(path));
+            lines.push(format!("  editable · {}", clean(path)));
         }
         for path in &self.state.created {
-            println!("  new file · {} · not yet written", clean(path));
+            lines.push(format!("  new file · {} · not yet written", clean(path)));
         }
         if let Some((test, extra)) = self.state.inputs.split_first() {
             let runner = if self.state.pytest { "pytest" } else { "test" };
-            println!("  {runner} · {}", clean(test));
+            lines.push(format!("  {runner} · {}", clean(test)));
             for path in extra {
-                println!("  with · {}", clean(path));
+                lines.push(format!("  with · {}", clean(path)));
             }
         }
         if !self.state.team.is_empty() {
-            println!("  solve team · {}", self.state.team.join(", "));
+            lines.push(format!("  solve team · {}", self.state.team.join(", ")));
         }
         if !self.state.goal.is_empty() {
-            println!("  Session goal retained · /memory to inspect · /goal clear to forget");
+            lines.push(
+                "  Session goal retained · /memory to inspect · /goal clear to forget".to_owned(),
+            );
         }
         if self.state.fallback_solo {
-            println!("  @auto abstention · direct solo fallback enabled");
+            lines.push("  @auto abstention · direct solo fallback enabled".to_owned());
         }
         for path in &self.state.guards {
-            println!("  local guard · {}", clean(path));
+            lines.push(format!("  local guard · {}", clean(path)));
         }
         if let Some(patch) = &self.state.proposal {
             let status = if patch.check_failed {
@@ -309,8 +351,11 @@ impl Session {
             } else {
                 "test passed"
             };
-            println!("  Pending edit · {status} · /diff to review · /discard to drop");
+            lines.push(format!(
+                "  Pending edit · {status} · /diff to review · /discard to drop"
+            ));
         }
+        lines
     }
 
     // Listing local commands must not execute them or contact a provider.
@@ -429,24 +474,23 @@ async fn run_desktop(
 pub async fn run(mut session: Session) -> Result<()> {
     session.interactive = true;
     let decorated = totemcli::styled() && totemcli::columns() >= 32;
-    session.welcome(decorated);
-    if crate::workspace::recovery::pending(&session.root) {
-        println!("  Interrupted multi-file write · /recover to inspect · no changes replayed");
-    }
+    let logo = session.welcome(decorated);
     let draft = images::Draft::default();
-    let mut editor = editor(&session, &draft, decorated)?;
+    let mut editor = editor(&session, &draft, logo, decorated)?;
     let arrows = [KeyCode::Up, KeyCode::Down];
     let mut initial = String::new();
     let mut desktop = crate::computer::Desktop::default();
     loop {
-        if decorated {
-            let status = session.summary();
-            if !status.is_empty() {
-                println!("\x1b[2m{}\x1b[0m", totemcli::rule(totemcli::columns()));
-            }
-            editor.helper_mut().unwrap().status = status;
-        }
-        let mut raw = match editor.readline_with_initial("  ❯ ", (&initial, "")) {
+        let prompt = if decorated {
+            editor.helper_mut().unwrap().status = session.summary();
+            // Menu and file-drop erasures must reach the terminal before
+            // rustyline paints the next prompt through its own writer.
+            std::io::Write::flush(&mut std::io::stdout())?;
+            "\n  ❯ "
+        } else {
+            "  ❯ "
+        };
+        let mut raw = match editor.readline_with_initial(prompt, (&initial, "")) {
             Ok(line) => line,
             Err(ReadlineError::Eof | ReadlineError::Interrupted) => break,
             Err(err) => return Err(err.into()),
@@ -524,9 +568,19 @@ pub async fn run(mut session: Session) -> Result<()> {
         ) {
             desktop = crate::computer::Desktop::default();
         }
-        if matches!(action, "/image" | "/paste") && attachments.is_empty() {
-            let path = arg.trim_matches(['\'', '"']).replace("\\ ", " ");
-            match draft.attach((action == "/image").then(|| std::path::Path::new(&path))) {
+        let dropped = images::dropped(line);
+        if attachments.is_empty() && (dropped.is_some() || matches!(action, "/image" | "/paste")) {
+            if decorated && dropped.is_some() {
+                // Replace the whole dropped path (including wrapped rows) in place.
+                use unicode_width::UnicodeWidthStr;
+                let rows = 2 + (4 + raw.width()) / totemcli::columns().max(1);
+                print!("\x1b[{rows}A\r\x1b[J");
+            }
+            let path = dropped.or_else(|| {
+                (action == "/image")
+                    .then(|| arg.trim_matches(['\'', '"']).replace("\\ ", " ").into())
+            });
+            match draft.attach(path.as_deref()) {
                 Ok(label) => initial = label,
                 Err(e) => eprintln!("  ! {e}"),
             }

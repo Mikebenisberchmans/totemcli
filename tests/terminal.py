@@ -30,6 +30,9 @@ CLI = (
 )
 
 
+SCREENSHOT = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="
+
+
 class Endpoint(BaseHTTPRequestHandler):
     def log_message(self, *_):
         pass
@@ -1874,7 +1877,7 @@ else:
             output = b""
             deadline = time.monotonic() + 4
             if image:
-                suffix = b"KiB] \r\x1b[28C"
+                suffix = b"\r\x1b[28C"
             elif "NO_COLOR" in self.env:
                 suffix = "❯ ".encode() + b"\r\x1b[4C"
             else:
@@ -1959,7 +1962,7 @@ else:
 
     def test_images_are_single_turn_and_excluded_from_router_backup_and_session(self):
         self.env["HOME"] = str(self.root.parent)
-        sample = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="
+        sample = SCREENSHOT
         (self.root / "sample image.png").write_bytes(base64.b64decode(sample))
         master, proc, prompt = self.interactive(
             "--session", "images", "--backup", "spare"
@@ -1995,8 +1998,48 @@ else:
         self.assertEqual(len(self.server.calls), 5)
         self.quit(master, proc)
 
+    def test_screenshot_drop_stays_in_the_draft_until_a_message_is_sent(self):
+        sample = SCREENSHOT
+        image = self.root / "Screenshot 2026-12-13 at 9.02.34 PM.png"
+        image.write_bytes(base64.b64decode(sample))
+        master, proc, prompt = self.interactive(columns=99)
+        prompt()
+        path = str(image).replace(" ", "\\ ")
+        pasted = "\x1b[200~" + path + " \x1b[201~"
+        self.assertIn("[Image 1 · PNG", prompt(pasted, image=True))
+        os.write(master, b"\r")
+        self.assertIn("[Image 1 · PNG", prompt(image=True))
+        self.assertFalse(self.server.calls)
+        prompt("describe it")
+        self.assertEqual(len(self.server.calls), 1)
+        parts = self.server.calls[0][1]["messages"][-1]["content"]
+        self.assertEqual(json.loads(parts[0]["text"])["task"], "describe it")
+        self.assertEqual(parts[1]["image_url"]["url"], "data:image/png;base64," + sample)
+        self.assertNotIn(image.name, str(self.server.calls))
+        prompt(image.as_uri(), image=True)
+        prompt("\x7fjust text")
+        self.assertEqual(len(self.server.calls), 2)
+        self.assertNotIn(sample, str(self.server.calls[-1]))
+        self.assertNotIn("[Image", str(self.server.calls[-1]))
+        self.quit(master, proc)
+
+    def test_styled_screenshot_replaces_the_path_before_the_next_prompt(self):
+        self.env.pop("NO_COLOR")
+        path = self.root / "A screen capture.png"
+        path.write_bytes(base64.b64decode(SCREENSHOT))
+        master, proc, prompt = self.interactive(columns=80)
+        prompt()
+        output = prompt(f"\x1b[200~'{path}'\x1b[201~", image=True)
+        before, cleared, after = output.partition("\x1b[J")
+        self.assertTrue(cleared)
+        self.assertIn(path.name, before)
+        self.assertNotIn(path.name, after)
+        self.assertIn("\x1b[7m Image 1 · PNG · 1 KiB \x1b[0m", after)
+        self.assertFalse(self.server.calls)
+        self.quit(master, proc, b"\x03")
+
     def test_native_image_formats_and_private_temporary_files(self):
-        sample = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="
+        sample = SCREENSHOT
         (self.root / "image.png").write_bytes(base64.b64decode(sample))
         self.env["PATH"] = str(self.root.parent)
         self.env.pop("TOTEMCODE_AGENTS")
@@ -2077,7 +2120,7 @@ else:
         self.env.update(WAYLAND_DISPLAY="fixture", PATH=str(self.root.parent))
         stub = self.root.parent / "wl-paste"
         stub.write_text(
-            "#!/bin/sh\n/usr/bin/base64 -d <<'DATA'\niVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=\nDATA\n"
+            f"#!/bin/sh\n/usr/bin/base64 -d <<'DATA'\n{SCREENSHOT}\nDATA\n"
         )
         stub.chmod(0o700)
         master, proc, prompt = self.interactive()
@@ -2144,6 +2187,60 @@ else:
             text=True,
             check=True,
         )
+
+    def test_welcome_spin_on_resize_preserves_draft_and_stops_after_submit(self):
+        self.env.pop("NO_COLOR")
+        master, proc, prompt = self.interactive(columns=99)
+        start = prompt()
+        self.assertIn("Ctrl+V", start)
+        if sys.platform == "darwin":
+            self.assertIn("Ctrl+S screenshot", start)
+        self.assertNotIn("\x1b7", start)
+
+        def read_until(marker, count=1):
+            output = b""
+            deadline = time.monotonic() + 4
+            while output.count(marker) < count:
+                remaining = max(0, deadline - time.monotonic())
+                self.assertTrue(select.select([master], [], [], remaining)[0], output[-160:])
+                output += os.read(master, 8192)
+            return output
+
+        def resize(width):
+            termios.tcsetwinsize(master, (44, width))
+            proc.send_signal(signal.SIGWINCH)
+
+        os.write(master, b"Keep my draft")
+        read_until(b"Keep my draft")
+        resize(148)
+        first = read_until(b"\x1b8")
+        os.write(master, b" while spinning")
+        output = first + read_until(b"\x1b8", 24 - first.count(b"\x1b8"))
+        self.assertEqual(output.count(b"\x1b7"), 24)
+        self.assertGreaterEqual(output.count(("─" * 104).encode()), 2)
+        self.assertNotIn(b"\x1b[2J", output)
+        self.assertFalse(self.server.calls)
+        resize(94)
+        self.assertIn("⢀⣿", read_until(b"\x1b8").decode())
+        prompt(" please")
+        task = self.server.calls[0][1]["messages"][-1]["content"]
+        self.assertEqual(json.loads(task)["task"], "Keep my draft while spinning please")
+        resize(158)
+        os.write(master, b"next")
+        redrawn = read_until(b"next")
+        self.assertIn(("─" * 104).encode(), redrawn)
+        if select.select([master], [], [], 0.15)[0]:
+            redrawn += os.read(master, 8192)
+        self.assertNotIn(b"\x1b7", redrawn)
+        self.quit(master, proc, b"\x03")
+
+    def test_motion_opt_out_keeps_the_monochrome_header(self):
+        self.env.pop("NO_COLOR")
+        self.env["TOTEMCLI_MOTION"] = "off"
+        master, proc, prompt = self.interactive(columns=160)
+        self.assertIn("⢀⣿", prompt())
+        self.assertNotIn("\x1b7", prompt("/status"))
+        self.quit(master, proc, b"\x03")
 
     def test_interactive_model_picker_and_saved_launch(self):
         self.env.pop("NO_COLOR")

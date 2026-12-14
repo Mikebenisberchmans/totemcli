@@ -51,8 +51,9 @@ TotemCLI    totemcli [--model NAME] [--file PATH] [--edit | --solve] [PROMPT]
 
   /settings        View or change model, agent, context and automatic backup
   /model [NAME]    Choose a local CLI or server model by name or list number
-  /image PATH      Attach a PNG or JPEG to the next message
-  /paste           Paste an image from the clipboard · Ctrl+V in a draft
+  Ctrl+S           Select a screen area to attach on macOS · Esc cancels
+  Ctrl+V           Paste a clipboard image in your draft · /paste also works
+  /image PATH      Attach a PNG or JPEG · or drop the file and press Enter
   /computer        Ask for an app task in plain language or inspect one app
   /agent [NAME]    Select solo, auto or a profile for ordinary requests
   /default [NAME]  Save the active setup or select and save an agent · clear resets

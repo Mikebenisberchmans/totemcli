@@ -340,18 +340,13 @@ pub fn shot(app: &App) -> Result<Vec<u8>> {
         apps()?.contains(app),
         "Window changed. Select the app again."
     );
-    let mut directory = tempfile::Builder::new();
-    directory.permissions(std::os::unix::fs::PermissionsExt::from_mode(0o700));
-    let dir = directory.tempdir()?;
-    let path = dir.path().join("window.png");
-    let result = std::process::Command::new("/usr/sbin/screencapture")
-        .args(["-x", "-o", "-t", "png", "-l", &app.window.to_string()])
-        .arg(&path)
-        .stdin(std::process::Stdio::null())
-        .output()?;
+    let bytes = crate::images::capture(
+        std::process::Command::new("/usr/sbin/screencapture").args(["-l", &app.window.to_string()]),
+    )?
+    .context("Could not capture this window.")?;
     ensure!(
-        result.status.success() && apps()?.contains(app),
-        "Could not capture this window."
+        apps()?.contains(app),
+        "Window changed. Select the app again."
     );
-    crate::journal::read_bounded(&path, 8 * 1024 * 1024).context("Window capture exceeded 8 MiB.")
+    Ok(bytes)
 }

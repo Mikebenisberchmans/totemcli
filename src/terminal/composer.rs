@@ -6,6 +6,7 @@ use rustyline::{
     hint::{Hint, Hinter},
 };
 use std::{
+    borrow::Cow,
     fmt::Write,
     sync::{
         Arc,
@@ -13,6 +14,26 @@ use std::{
     },
 };
 use totemcli::{PLACEHOLDER, columns, fit, footer, rule};
+
+impl rustyline::highlight::Highlighter for Shortcuts {
+    fn highlight<'a>(&self, line: &'a str, _: usize) -> Cow<'a, str> {
+        self.draft.highlight(line)
+    }
+
+    fn highlight_prompt<'b, 's: 'b, 'p: 'b>(
+        &'s self,
+        prompt: &'p str,
+        default: bool,
+    ) -> Cow<'b, str> {
+        // Rustyline reserves the first row. Keep both rules the same width
+        // on resize, without moving the start of the editable line.
+        if default && prompt.starts_with('\n') {
+            Cow::Owned(format!("\x1b[2m{}\x1b[0m{prompt}", rule(columns())))
+        } else {
+            Cow::Borrowed(prompt)
+        }
+    }
+}
 
 #[derive(Default)]
 pub(super) struct Picker {
@@ -108,10 +129,14 @@ impl Hinter for Shortcuts {
     type Hint = Guide;
 
     fn hint(&self, line: &str, pos: usize, _: &Context<'_>) -> Option<Guide> {
+        if let Some(notice) = self.draft.notice() {
+            return Some(Guide(format!("\n    {notice}")));
+        }
         if !self.decorated {
             return None;
         }
         let width = columns();
+        self.logo.refresh(width, line);
         if let Some(picker) = &self.picker
             && let Some(menu) = picker.hint(line, width)
         {
@@ -132,10 +157,16 @@ impl Hinter for Shortcuts {
             } else {
                 PLACEHOLDER
             };
-            write!(text, "\x1b[2m{placeholder}\x1b[0m").unwrap();
+            let label = totemcli::empty_prompt(width, placeholder);
+            write!(text, "\x1b[2m{label}\x1b[0m").unwrap();
             if self.just_selected {
                 action = "/default to save";
             }
+        } else if self.draft.images_only(line) {
+            write!(text, "\x1b[2mAsk about this image…\x1b[0m").unwrap();
+            action = "⌫ remove";
+        } else if super::images::dropped(line).is_some() {
+            action = "Enter attach";
         } else if line.starts_with('/') && pos == line.len() && !line.contains(char::is_whitespace)
         {
             let entries = HELP
