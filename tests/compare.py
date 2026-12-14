@@ -226,6 +226,8 @@ def run(case, kind, cli, model):
                     env,
                 )
                 row["attempts"] = result.stderr.count(" · attempt ")
+                if "Model unavailable for this account" in result.stderr:
+                    row["error"] = "unsupported model"
                 if team:
                     winner = re.search(r"^  selected @(\w+) · ", result.stderr, re.M)
                     row["selected"] = winner[1] if winner else None
@@ -353,6 +355,10 @@ def main():
                 row["round"] = rep + 1
                 results[arm].append(row)
                 emit(row)
+                if row.get("error") == "unsupported model":
+                    raise SystemExit(
+                        "Unsupported worker model. Pin an available ID with --model before repeating this comparison."
+                    )
                 if arm == "routed" and "selected" not in row:
                     raise SystemExit(
                         "Missing router decision. Check --route before spending more worker calls."
@@ -376,6 +382,8 @@ def main():
                 wrong_role=sum(r.get("matched_role") is False for r in rows),
             )
         )
+    if any(not row["passed"] for rows in results.values() for row in rows):
+        raise SystemExit("One or more workflows failed. See the JSON results above.")
 
 
 if __name__ == "__main__":

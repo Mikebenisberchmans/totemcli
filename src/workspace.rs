@@ -1,4 +1,5 @@
-//! Only the operator can select a file. Model output never supplies a path or command.
+//! File scope comes from the operator or explicit local discovery. A worker never supplies a path.
+pub mod plan;
 pub mod recovery;
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
@@ -127,14 +128,42 @@ pub async fn find(needle: &str) -> Result<Vec<String>> {
 pub struct Source {
     pub path: String,
     pub text: String,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub create: bool,
 }
 
 impl Source {
+    pub fn vacant(root: &Path, name: &str) -> Result<Self> {
+        let name = name.strip_prefix("./").unwrap_or(name);
+        ensure!(
+            allowed(name) && name.chars().all(crate::provider::visible) && !name.ends_with('/'),
+            "Choose a new project-relative source path."
+        );
+        let path = root.join(name);
+        let parent = path.parent().context("Missing parent")?;
+        ensure!(
+            parent.is_dir() && parent.canonicalize()? == parent,
+            "New files require an existing project directory without symlinks."
+        );
+        ensure!(
+            matches!(path.symlink_metadata(),Err(e) if e.kind()==std::io::ErrorKind::NotFound),
+            "{name} already exists. Refusing to overwrite it."
+        );
+        Ok(Self {
+            path: name.to_owned(),
+            text: String::new(),
+            create: true,
+        })
+    }
     pub fn validate_inputs<'a>(
         root: &Path,
         inputs: impl IntoIterator<Item = &'a Source>,
     ) -> Result<()> {
         for input in inputs {
+            if input.create {
+                Self::vacant(root, &input.path)?;
+                continue;
+            }
             ensure!(
                 Self::read(root, &input.path)?.text == input.text,
                 "{} changed during this run. Review the latest file and try again.",
@@ -173,6 +202,7 @@ impl Source {
         Ok(Self {
             path: name.into(),
             text,
+            create: false,
         })
     }
 }
@@ -218,7 +248,7 @@ impl Change {
             ..
         } = edit;
         ensure!(
-            !before.is_empty() && before != after,
+            (source.create || !before.is_empty()) && before != after,
             "Empty or unchanged proposal"
         );
         if source.text.contains("\r\n") && !source.text.replace("\r\n", "").contains('\n') {
@@ -263,6 +293,21 @@ impl Change {
     }
 
     fn preview(&self) -> String {
+        if self.source.create {
+            let path = &self.source.path;
+            let mut patch = format!(
+                "diff --git a/{path} b/{path}\nnew file mode 100644\n--- /dev/null\n+++ b/{path}\n@@ -0,0 +1,{} @@\n",
+                self.revised.lines().count()
+            );
+            for line in self.revised.split_inclusive('\n') {
+                patch.push('+');
+                patch.push_str(line);
+            }
+            if !self.revised.ends_with('\n') {
+                patch.push_str("\n\\ No newline at end of file\n");
+            }
+            return patch;
+        }
         let old: Vec<_> = self.source.text.split_inclusive('\n').collect();
         let new: Vec<_> = self.revised.split_inclusive('\n').collect();
         let prefix = old.iter().zip(&new).take_while(|(a, b)| a == b).count();
@@ -302,28 +347,41 @@ impl Change {
 
     fn stage(&self, root: &Path, text: &str) -> Result<tempfile::NamedTempFile> {
         let path = root.join(&self.source.path);
-        let metadata = path.symlink_metadata()?;
-        let mode = metadata.permissions();
-        ensure!(
-            metadata.is_file() && !mode.readonly(),
-            "Cannot replace {}",
-            self.source.path
-        );
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::MetadataExt;
-            ensure!(metadata.nlink() == 1, "Cannot safely replace a hard link");
+        if self.source.create {
+            Source::vacant(root, &self.source.path)?;
         }
         let mut temp = tempfile::Builder::new()
             .prefix(".totemcode-stage-")
             .tempfile_in(path.parent().unwrap())?;
         temp.write_all(text.as_bytes())?;
-        temp.as_file().set_permissions(mode)?;
+        if !self.source.create {
+            let metadata = path.symlink_metadata()?;
+            let mode = metadata.permissions();
+            ensure!(
+                metadata.is_file() && !mode.readonly(),
+                "Cannot replace {}",
+                self.source.path
+            );
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::MetadataExt;
+                ensure!(metadata.nlink() == 1, "Cannot safely replace a hard link");
+            }
+            temp.as_file().set_permissions(mode)?;
+        }
         temp.as_file().sync_all()?;
         Ok(temp)
     }
 
     fn restore(&self, root: &Path) -> Result<()> {
+        if self.source.create {
+            ensure!(
+                Source::read(root, &self.source.path)?.text == self.revised,
+                "Concurrent edit"
+            );
+            fs::remove_file(root.join(&self.source.path))?;
+            return Ok(());
+        }
         let original = self.stage(root, &self.source.text)?;
         ensure!(
             Source::read(root, &self.source.path)?.text == self.revised,
@@ -370,6 +428,13 @@ impl Proposal {
                     .with_context(|| format!("Invalid replacement for file {number}"))?,
             );
         }
+        ensure!(
+            files
+                .iter()
+                .zip(&replacements)
+                .all(|(file, change)| !file.create || change.is_some()),
+            "Provide contents for every requested new file."
+        );
         let mut changes = files
             .iter()
             .zip(replacements)
@@ -398,6 +463,7 @@ impl Proposal {
             .map(|f| Source {
                 path: f.source.path.clone(),
                 text: f.revised.clone(),
+                create: false,
             })
             .collect()
     }
@@ -436,7 +502,12 @@ impl Proposal {
         for (file, temp) in staged {
             let result = (|| -> Result<()> {
                 Source::validate_inputs(root, [&file.source])?;
-                temp.persist(root.join(&file.source.path))?;
+                let path = root.join(&file.source.path);
+                if file.source.create {
+                    temp.persist_noclobber(path)?;
+                } else {
+                    temp.persist(path)?;
+                }
                 Ok(())
             })();
             if let Err(error) = result {
@@ -467,6 +538,7 @@ mod tests {
         let files = ["a.rs", "b.rs"].map(|p| Source {
             path: p.into(),
             text: "before".into(),
+            create: false,
         });
         for edits in [
             r#"[]"#,
@@ -487,6 +559,7 @@ mod tests {
         let files = ["a.rs", "b.rs"].map(|p| Source {
             path: p.into(),
             text: "old".into(),
+            create: false,
         });
         for f in &files {
             fs::write(root.join(&f.path), &f.text)?;

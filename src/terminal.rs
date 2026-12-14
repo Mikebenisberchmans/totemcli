@@ -31,13 +31,17 @@ impl Completer for Shortcuts {
     ) -> rustyline::Result<(usize, Vec<String>)> {
         let prefix = &line[..pos];
         let start = match prefix.split_once(' ') {
-            Some(("/open" | "/add" | "/test" | "/with", rest)) if pos == line.len() => {
+            Some(("/open" | "/add" | "/test" | "/pytest" | "/with" | "/guard", rest))
+                if pos == line.len() =>
+            {
                 return Ok((
                     pos - rest.len(),
                     crate::workspace::complete(&self.root, rest),
                 ));
             }
-            Some(("/edit" | "/solve", rest)) if rest.starts_with('@') => pos - rest.len(),
+            Some(("/edit" | "/solve" | "/plan" | "/fix", rest)) if rest.starts_with('@') => {
+                pos - rest.len()
+            }
             _ => 0,
         };
         let word = &prefix[start..];
@@ -106,7 +110,11 @@ impl Session {
         } else {
             model
         };
-        println!("  {}  ·  {}  ·  {mode}", clean(name), clean(model));
+        println!(
+            "  {}  ·  {}  ·  {mode}",
+            clean(name),
+            crate::native::describe(model)
+        );
         println!(
             "  {provider}  ·  {}",
             clean(self.state.file.as_deref().unwrap_or("no file attached"))
@@ -114,17 +122,32 @@ impl Session {
         for path in &self.state.added {
             println!("  editable · {}", clean(path));
         }
-        if self.provider.router.is_some() {
+        for path in &self.state.created {
+            println!("  new file · {} · not yet written", clean(path));
+        }
+        if self.provider.uses_tunnel() {
+            println!("  AWS router on demand · /route or @auto connects · solo works offline");
+        } else if self.provider.router.is_some() {
             println!("  External router configured for @auto · regular prompts stay solo");
         }
         if let Some((test, extra)) = self.state.inputs.split_first() {
-            println!("  test · {}", clean(test));
+            let runner = if self.state.pytest { "pytest" } else { "test" };
+            println!("  {runner} · {}", clean(test));
             for path in extra {
                 println!("  with · {}", clean(path));
             }
         }
         if !self.state.team.is_empty() {
             println!("  solve team · {}", self.state.team.join(", "));
+        }
+        if !self.state.goal.is_empty() {
+            println!("  Session goal retained · /memory to inspect · /goal clear to forget");
+        }
+        if self.state.fallback_solo {
+            println!("  @auto abstention · direct solo fallback enabled");
+        }
+        for path in &self.state.guards {
+            println!("  local guard · {}", clean(path));
         }
         if let Some(patch) = &self.state.proposal {
             let status = if patch.check_failed {
@@ -206,7 +229,10 @@ impl Session {
             "Use /model NAME"
         );
         if self.state.model != name {
-            self.state.history.clear();
+            if !self.state.history.is_empty() {
+                println!("  Model changed · cleared earlier chat.");
+            }
+            self.state.forget();
             self.state.model = name.to_owned();
         }
         self.choices.clear();
@@ -270,7 +296,7 @@ pub async fn run(mut session: Session) -> Result<()> {
             line
         };
         let (action, arg) = split(line);
-        if matches!(action, "/clear" | "/close") {
+        if matches!(action, "/clear" | "/close") || action == "/goal" && arg == "clear" {
             editor.clear_history()?;
         } else if !matches!(action, "/apply" | "/discard" | "/default" | "/recover")
             && raw.len() <= 32_000
@@ -280,13 +306,22 @@ pub async fn run(mut session: Session) -> Result<()> {
         }
         // Journal before a worker request or write. Local settings only need
         // one durable save, and read-only commands never touch the journal.
-        let turn = !action.starts_with('/') || matches!(action, "/edit" | "/solve" | "/apply");
+        let turn = !action.starts_with('/')
+            || matches!(action, "/edit" | "/solve" | "/apply" | "/fix")
+            || (action == "/trace" && !arg.is_empty());
         let settings = matches!(
             action,
             "/open"
                 | "/add"
+                | "/project"
+                | "/create"
+                | "/pytest"
                 | "/test"
                 | "/with"
+                | "/guard"
+                | "/pick"
+                | "/goal"
+                | "/fallback"
                 | "/team"
                 | "/race"
                 | "/clear"
@@ -298,7 +333,18 @@ pub async fn run(mut session: Session) -> Result<()> {
             session.checkpoint(if action == "/apply" { "apply" } else { "turn" })?;
         }
         let waiting = !line.starts_with('/')
-            || matches!(action, "/edit" | "/route" | "/solve" | "/check" | "/find");
+            || matches!(
+                action,
+                "/edit"
+                    | "/route"
+                    | "/solve"
+                    | "/check"
+                    | "/find"
+                    | "/fix"
+                    | "/plan"
+                    | "/project"
+                    | "/trace"
+            );
         if waiting {
             eprintln!("  · working   Ctrl+C to stop");
         }
@@ -318,7 +364,7 @@ pub async fn run(mut session: Session) -> Result<()> {
         }
         match outcome {
             Some(Err(err)) => eprintln!("  ! {}", clean(&format!("{err:#}"))),
-            Some(Ok(())) if matches!(action, "/edit" | "/solve") => {
+            Some(Ok(())) if matches!(action, "/edit" | "/solve" | "/fix") => {
                 if action == "/edit" && !session.state.inputs.is_empty() {
                     println!("  /check pending to test the proposed diff in isolation");
                 }

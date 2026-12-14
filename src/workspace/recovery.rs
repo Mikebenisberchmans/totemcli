@@ -156,8 +156,11 @@ enum State {
 }
 
 fn current(root: &Path, f: &Change) -> State {
+    if f.source.create && Source::vacant(root, &f.source.path).is_ok() {
+        return State::Original;
+    }
     match Source::read(root, &f.source.path) {
-        Ok(s) if s.text == f.source.text => State::Original,
+        Ok(s) if !f.source.create && s.text == f.source.text => State::Original,
         Ok(s) if s.text == f.revised => State::Applied,
         _ => State::Conflict,
     }
@@ -205,13 +208,16 @@ impl Transaction {
             self.verify_guards(root)?;
         }
         let mut todo = Vec::new();
+        let mut remove = Vec::new();
         for f in &self.files {
             match (current(root, f), undo) {
                 (State::Original, false) => todo.push(f.clone()),
+                (State::Applied, true) if f.source.create => remove.push(f),
                 (State::Applied, true) => todo.push(Change {
                     source: Source {
                         path: f.source.path.clone(),
                         text: f.revised.clone(),
+                        create: false,
                     },
                     revised: f.source.text.clone(),
                 }),
@@ -234,6 +240,9 @@ impl Transaction {
         }
         Source::validate_inputs(root, todo.iter().map(|f| &f.source))?;
         Proposal::commit_staged(root, staged)?;
+        for file in &remove {
+            file.restore(root)?;
+        }
         sync_dirs(root, &self.files)?;
         let target = if undo {
             State::Original
@@ -252,8 +261,12 @@ impl Transaction {
             } else {
                 "Finished apply"
             },
-            todo.len(),
-            if todo.len() == 1 { "file" } else { "files" }
+            todo.len() + remove.len(),
+            if todo.len() + remove.len() == 1 {
+                "file"
+            } else {
+                "files"
+            }
         );
         Ok(())
     }
@@ -277,7 +290,7 @@ pub fn run(root: &Path, action: &str) -> Result<()> {
     let mut txn: Transaction = serde_json::from_slice(&read_bounded(&lock.path, 12_000_000)?)?;
     ensure!(
         txn.project == hash(root.as_os_str().as_encoded_bytes())
-            && (2..=4).contains(&txn.files.len()),
+            && (2..=8).contains(&txn.files.len()),
         "Wrong recovery record"
     );
     match action {

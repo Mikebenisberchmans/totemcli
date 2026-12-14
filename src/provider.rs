@@ -1,4 +1,5 @@
 use crate::native::Adapter;
+mod tunnel;
 use anyhow::{Context, Result, bail, ensure};
 use reqwest::{Client, Response, Url};
 use serde::{Deserialize, Serialize};
@@ -10,6 +11,7 @@ use std::{
     sync::LazyLock,
     time::Duration,
 };
+pub use tunnel::serve;
 
 pub const DEFAULT_BASE: &str = "http://127.0.0.1:11434/v1";
 const LIMIT: usize = 2_000_000;
@@ -46,6 +48,7 @@ pub struct Provider {
     http: LazyLock<reqwest::Result<Client>>,
     pub base: String,
     pub router: Option<String>,
+    tunnel: Option<tunnel::Tunnel>,
 }
 
 // Keep the same in-flight request. A slow response never triggers a new call.
@@ -87,7 +90,26 @@ impl Provider {
                 .timeout(Duration::from_secs(1800))
                 .build()
         });
-        Ok(Self { http, base, router })
+        Ok(Self {
+            http,
+            base,
+            router,
+            tunnel: None,
+        })
+    }
+
+    pub fn lazy_aws(&mut self) -> Result<()> {
+        ensure!(
+            self.router.is_none(),
+            "Choose --aws or TOTEMCODE_ROUTER_URL, not both."
+        );
+        self.router = Some("aws-on-demand".into());
+        self.tunnel = Some(tunnel::Tunnel::default());
+        Ok(())
+    }
+
+    pub fn uses_tunnel(&self) -> bool {
+        self.tunnel.is_some()
     }
 
     async fn request(&self, url: &str, key: &str, body: Option<Value>) -> Result<Response> {
@@ -122,11 +144,25 @@ impl Provider {
         if response.status().as_u16() == 429 {
             bail!("The {service} is rate limited. Wait before retrying.");
         }
-        ensure!(
-            response.status().is_success(),
-            "Endpoint returned HTTP {}",
-            response.status()
-        );
+        if !response.status().is_success() {
+            let status = response.status();
+            let mut error = response;
+            let hint = tokio::time::timeout(Duration::from_secs(1), async {
+                let mut bytes = Vec::new();
+                while let Ok(Some(chunk)) = error.chunk().await {
+                    bytes.extend_from_slice(&chunk[..chunk.len().min(8192 - bytes.len())]);
+                    if bytes.len() == 8192 {
+                        break;
+                    }
+                }
+                crate::native::diagnostic(&bytes)
+            })
+            .await
+            .ok()
+            .flatten()
+            .unwrap_or("Check the service address, model ID and provider status.");
+            bail!("{service} returned HTTP {status}. {hint}");
+        }
         Ok(response)
     }
 
@@ -190,7 +226,9 @@ impl Provider {
     ) -> Result<Option<&'a Agent>> {
         ensure!(!agents.is_empty(), "No agents configured. See /agents");
         let payload = json!({"kind":"specialist","task":task,"candidates":agents});
-        let (reply, native) = if let Some(url) = &self.router {
+        let (reply, native) = if let Some(tunnel) = &self.tunnel {
+            (tunnel.route(&payload).await?, true)
+        } else if let Some(url) = &self.router {
             let chat = url.ends_with("/v1/chat/completions");
             ensure!(
                 chat || url.ends_with("/v1/route"),

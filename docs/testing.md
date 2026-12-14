@@ -18,6 +18,23 @@ The latency test measures startup, a saved session's `/status` command and a syn
 
 Use `python3 tests/project.py --live` on macOS with a signed-in Codex CLI. This can incur up to two worker requests. It creates a disposable Rust project and asks for changes in the parser and formatter. The timer covers the failing baseline, worker attempts and verification. The runner then checks that the project is untouched, applies the reviewed patch to the fixture and grades boundary cases and 10,003 round trips in the isolated verifier. The worker never receives the held-out checks. No Cargo build script runs.
 
+## Check project workflows
+
+Use the [terminal suite](../tests/terminal.py) to exercise planning, import tracing, coordinated file creation, stale reviews, goals across restarts, missing dependencies and isolated comparison checks. The pytest case requires an installed pytest command and a matching Python installation. It skips if pytest is absent. The Cargo case uses a disposable package with an integration test and an empty Cargo home.
+
+For an independent comparison, keep prompts, initial files, model ID, visible checks and hidden grading identical. Record each change to the invocation. Use an empty directory per trial and a different directory for the independent grader. Before calling a worker, confirm that the check fails for the intended reason. Keep missing-dependency results separate from failed assertions.
+
+| Workflow | Invocation or measurement |
+| --- | --- |
+| Trace imports | Add `--trace` to the question with the same starting file. Require the exact answer and zero file changes. |
+| Guided feature | Keep helper modules under `--with`. Select the document with `--add README.md` and the new module with `--create threshold.py`. Check all review paths and grade the combined diff. |
+| Whole project | Start again from the broken files. Combine the requirements, use `--project --test checks.py` and add any document and new paths. Report this separately from guided stages. |
+| Continuity | Send 100 messages. After every 25, inspect a fixture worker's repair input for the first goal and latest instruction. Kill the temporary CLI after a proposal and confirm that resume makes zero new requests. |
+| Routing | Record abstention separately from worker quality. Compare the default with an explicit `--fallback-solo` run and count fallback requests separately. |
+| AWS startup | Time the prompt, first route including connection, and warm route separately. The offline connector fixture checks that Solo never starts the tunnel. |
+
+Use `--guard` to reject weak candidates during development. Keep independent evaluation cases out of all worker and guard inputs. An unsupported worker model or a failed workflow makes the comparison command exit unsuccessfully.
+
 ## Decide when to use two workers
 
 Use `python3 tests/compare.py --live --delegation --case median` for one case or omit `--case median` to run all six. This uses the same Codex model for solo, a pinned Python specialist, a Python and review pair, and a race between those profiles. It skips the external router and direct native baseline. The same 90-second limit applies per workflow. Each candidate can try twice, so budget up to 12 worker requests per case or 72 for all six.

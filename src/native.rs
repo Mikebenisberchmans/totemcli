@@ -7,9 +7,91 @@ use tokio::{
     process::Command,
 };
 
+pub fn describe(model: &str) -> String {
+    let suffix = match Adapter::from_model(model) {
+        Some(Adapter::Codex) if model == "codex" => " (CLI default, low effort)",
+        Some(Adapter::Codex) => " (low effort)",
+        Some(Adapter::Claude) if model == "cli:claude" => " (CLI default)",
+        _ => "",
+    };
+    format!("{}{suffix}", crate::provider::clean(model))
+}
+
+// Classify bounded diagnostics locally. Stderr can contain prompts, keys
+// and project data, so only predefined guidance may reach the terminal.
+pub fn diagnostic(data: &[u8]) -> Option<&'static str> {
+    let text = String::from_utf8_lossy(data).to_lowercase();
+    let has = |terms: &[&str]| terms.iter().any(|s| text.contains(s));
+    if has(&["model_not_found", "unsupported_model", "unknown model"])
+        || text.contains("model")
+            && has(&[
+                "not supported",
+                "not available",
+                "unsupported",
+                "does not exist",
+                "no access",
+                "not found",
+            ])
+    {
+        Some(
+            "Model unavailable for this account. Choose a supported ID with /model or --model, or use the CLI default. Check pinned profiles in /agents.",
+        )
+    } else if has(&[
+        "unauthorized",
+        "authentication",
+        "invalid_api_key",
+        "invalid api key",
+        "not logged in",
+        "sign in",
+        "please log in",
+        "token expired",
+    ]) {
+        Some("Authentication failed. Sign in to the selected CLI or check the provider credential.")
+    } else if has(&[
+        "quota",
+        "usage limit",
+        "rate limit",
+        "rate_limit",
+        "too many requests",
+    ]) {
+        Some("Usage or rate limit reached. Check the provider limit before retrying.")
+    } else if has(&[
+        "connection refused",
+        "connection failed",
+        "timed out",
+        "network error",
+        "dns error",
+    ]) {
+        Some("Connection failed. Check the provider address and network access.")
+    } else if has(&[
+        "unexpected argument",
+        "unknown option",
+        "unrecognized option",
+    ]) {
+        Some("Unsupported CLI option. Check the installed CLI version.")
+    } else {
+        None
+    }
+}
+
+async fn diagnostic_tail(mut pipe: tokio::process::ChildStderr) -> std::io::Result<Vec<u8>> {
+    let mut tail = Vec::new();
+    let mut buf = [0; 8192];
+    loop {
+        let n = pipe.read(&mut buf).await?;
+        if n == 0 {
+            return Ok(tail);
+        }
+        tail.extend_from_slice(&buf[..n]);
+        if tail.len() > 32768 {
+            tail.drain(..tail.len() - 16384);
+        }
+    }
+}
+
 // An installed CLI may be a launcher which starts another process. Stop
 // the worker's group on cancellation while the leader is still ours to reap.
-struct Worker(tokio::process::Child);
+pub(crate) struct Worker(pub(crate) tokio::process::Child);
 
 #[cfg(unix)]
 impl Drop for Worker {
@@ -143,7 +225,7 @@ impl Adapter {
                 .kill_on_drop(true)
                 .stdin(Stdio::piped())
                 .stdout(Stdio::piped())
-                .stderr(Stdio::null())
+                .stderr(Stdio::piped())
                 .spawn()
                 .with_context(|| format!("Could not start {label}"))?,
         );
@@ -156,16 +238,21 @@ impl Adapter {
         let mut stdout = child.stdout.take().unwrap().take((limit + 1) as u64);
         let mut text = String::new();
         // Some CLIs write output before consuming a large stdin payload.
-        tokio::try_join!(
-            async move { stdin.write_all(input.as_bytes()).await },
-            stdout.read_to_string(&mut text)
-        )
-        .with_context(|| format!("{label} input or output failed"))?;
-        ensure!(text.len() <= limit, "{label} output exceeded limit");
-        ensure!(
-            child.wait().await?.success() && !text.trim().is_empty(),
-            "{label} returned no usable reply. Check the installed version, login and model availability."
-        );
+        let (written, _, stderr) = tokio::try_join!(
+            async move { Ok::<_, anyhow::Error>(stdin.write_all(input.as_bytes()).await) },
+            async {
+                stdout.read_to_string(&mut text).await?;
+                ensure!(text.len() <= limit, "{label} output exceeded limit");
+                Ok(())
+            },
+            async { Ok(diagnostic_tail(child.stderr.take().unwrap()).await?) }
+        )?;
+        let status = child.wait().await?;
+        if !status.success() || text.trim().is_empty() || written.is_err() {
+            let help = diagnostic(&stderr).or_else(|| diagnostic(text.as_bytes())).unwrap_or(
+                "No usable reply. Check the installed CLI version, login and model availability.");
+            anyhow::bail!("{label} · {} · {status} · {help}", describe(model));
+        }
         Ok(text.trim().to_owned())
     }
 }

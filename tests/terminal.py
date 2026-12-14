@@ -51,10 +51,20 @@ class Endpoint(BaseHTTPRequestHandler):
             self.send_error(self.server.reject)
             return
         if self.path == "/v1/route":
+            self.server.saw_fixture_auth = (
+                self.headers.get("Authorization") == "Bearer local-fixture"
+            )
             choice = self.server.choice
             if choice is None:
                 choice = dict(agentId=body["candidates"][0]["id"], abstained=False)
             self.reply(json.dumps(choice))
+            return
+        if hasattr(self.server, "candidates"):
+            delay, answer = self.server.candidates[body["model"]]
+            time.sleep(delay)
+            self.reply(
+                json.dumps({"choices": [{"message": {"content": json.dumps(answer)}}]})
+            )
             return
         if hasattr(self.server, "edits"):
             result = json.dumps({"edits": self.server.edits.pop(0)})
@@ -205,6 +215,376 @@ class Terminal(unittest.TestCase):
         self.assertEqual(
             [call[1]["model"] for call in self.server.calls], ["personal", "coder"]
         )
+
+    def test_aws_connects_only_on_route_reuses_and_closes(self):
+        self.env["HOME"] = str(self.root.parent)
+        url = self.env.pop("TOTEMCODE_ROUTER_URL")
+        self.env.pop("TOTEMCODE_AGENTS")
+        connector = self.root.parent / ".local/share/totemcode/connect.sh"
+        connector.parent.mkdir(parents=True)
+        connector.write_text(
+            "#!/bin/bash\n"
+            'echo started >> "$HOME/starts"\n'
+            "trap 'echo done > \"$HOME/closed\"' EXIT\n"
+            f'export TOTEMCODE_ROUTER_URL="{url}"\n'
+            "export TOTEMCODE_ROUTER_KEY=local-fixture\n"
+            '"$@"\n'
+        )
+        connector.chmod(0o700)
+        master, proc, prompt = self.interactive("--aws")
+        self.assertIn("on demand", prompt())
+        self.assertIn("ok ✓", prompt("solo"))
+        self.assertFalse((self.root.parent / "starts").exists())
+        self.assertIn("Opening private AWS", prompt("/route rust"))
+        self.assertIn("@rust", prompt("/route rust again"))
+        self.assertEqual(
+            (self.root.parent / "starts").read_text().splitlines(), ["started"]
+        )
+        self.assertTrue(self.server.saw_fixture_auth)
+        self.quit(master, proc)
+        self.assertTrue((self.root.parent / "closed").exists())
+        connector.write_text("#!/bin/bash\necho private-diagnostic >&2\nexit 1\n")
+        master, proc, prompt = self.interactive("--aws")
+        prompt()
+        out = prompt("@auto fix")
+        self.assertIn("AWS router unavailable", out)
+        self.assertNotIn("private-diagnostic", out)
+        self.assertIn("ok ✓", prompt("solo after outage"))
+        self.quit(master, proc)
+        self.assertEqual(
+            [p for p, _ in self.server.calls],
+            ["/v1/chat/completions", "/v1/route", "/v1/route", "/v1/chat/completions"],
+        )
+
+    def test_same_file_reopen_keeps_chat_and_extra_files(self):
+        (self.root / "other.rs").write_text("pub const N: i32 = 1;")
+        (self.root / "checks.rs").write_text("mod add;")
+        master, proc, prompt = self.interactive(
+            "--file", "add.rs", "--add", "other.rs", "--test", "checks.rs"
+        )
+        prompt()
+        prompt("remember this")
+        self.assertIn("kept conversation", prompt("/open ./add.rs"))
+        self.assertIn("test · checks.rs", prompt("/status"))
+        self.assertIn("editable · other.rs", prompt("/status"))
+        prompt("next task")
+        self.assertIn("remember this", str(self.server.calls[-1]))
+        self.assertIn("cleared earlier chat", prompt("/open other.rs"))
+        prompt("new context")
+        messages = self.server.calls[-1][1]["messages"]
+        self.assertEqual(len(messages), 2)
+        self.assertEqual(
+            json.loads(messages[-1]["content"])["session_goal"], "remember this"
+        )
+        prompt("/goal clear")
+        prompt("fresh")
+        self.assertNotIn("remember this", str(self.server.calls[-1]))
+        self.quit(master, proc)
+
+    def test_auto_fallback_is_opt_in_and_only_for_abstentions(self):
+        self.server.choice = dict(agentId=None, abstained=True)
+        self.run_cli("--fallback-solo", "--route", "preview")
+        self.assertEqual(len(self.server.calls), 1)
+        self.run_cli("--fallback-solo", "@auto solve this")
+        self.assertEqual(self.server.calls[-1][1]["model"], "personal")
+        self.server.choice = dict(agentId="missing", abstained=False)
+        self.run_cli("--fallback-solo", "@auto stop", success=False)
+        self.server.reject = 503
+        self.run_cli("--fallback-solo", "@auto stop", success=False)
+        self.assertEqual(
+            [path for path, _ in self.server.calls].count("/v1/chat/completions"), 1
+        )
+
+    def test_rolling_history_and_durable_instructions(self):
+        self.env["HOME"] = str(self.root.parent)
+        master, proc, prompt = self.interactive(
+            "--session", "memory", "--file", "add.rs"
+        )
+        prompt()
+        prompt("Keep the public signature")
+        for i in range(98):
+            prompt(f"checkpoint {i}")
+        prompt("Prefer addition")
+        self.quit(master, proc)
+        master, proc, prompt = self.interactive("--resume", "memory")
+        prompt()
+        self.assertIn("Prefer addition", prompt("/memory"))
+        self.assertIn("+++ b/add.rs", prompt("/edit follow through"))
+        data = json.loads(self.server.calls[-1][1]["messages"][-1]["content"])
+        self.assertEqual(data["session_goal"], "Keep the public signature")
+        self.assertEqual(data["recent_instruction"], "Prefer addition")
+        prompt("/discard")
+        prompt("@rust check")
+        self.assertNotIn("Keep the public signature", str(self.server.calls[-1]))
+        prompt("/goal No other edits")
+        prompt("@rust check")
+        self.assertIn("No other edits", str(self.server.calls[-1]))
+        prompt("/model alternate")
+        prompt("new worker")
+        self.assertNotIn("No other edits", str(self.server.calls[-1]))
+        self.quit(master, proc)
+
+    @unittest.skipUnless(sys.platform == "darwin", "macOS verifier")
+    def test_local_plan_trace_and_revalidated_fix(self):
+        (self.root / "test_calc.py").write_text(
+            "from calc import add\nassert add(2,3)==5\n"
+        )
+        (self.root / "calc.py").write_text(
+            "from scale import FACTOR\ndef add(left,right): return (left - right)*FACTOR\n"
+        )
+        helper = self.root / "scale.py"
+        helper.write_text("from config import FACTOR\n")
+        (self.root / "config.py").write_text("FACTOR=1\n")
+        subprocess.run(["git", "init", "-q"], cwd=self.root, env=self.env, check=True)
+        subprocess.run(
+            ["git", "add", "--", "test_calc.py", "calc.py", "scale.py", "config.py"],
+            cwd=self.root,
+            env=self.env,
+            check=True,
+        )
+        plan = json.loads(self.run_cli("--plan", "repair calc"))
+        self.assertEqual((plan["editable"], plan["test"]), ("calc.py", "test_calc.py"))
+        self.assertEqual(plan["supporting"], ["scale.py", "config.py"])
+        self.assertIn("config.py", self.run_cli("--file", "calc.py", "--trace"))
+        master, proc, prompt = self.interactive()
+        prompt()
+        self.assertIn("Proposed scope", prompt("/plan repair calc"))
+        helper.write_text(helper.read_text() + "# external change\n")
+        self.assertIn("scale.py changed", prompt("/fix"))
+        self.quit(master, proc)
+        self.assertFalse(self.server.calls)
+        self.run_cli("--file", "calc.py", "--trace", "what does add do?")
+        trace = json.loads(self.server.calls[-1][1]["messages"][-1]["content"])
+        self.assertEqual(
+            [f["path"] for f in trace["related_files"]], ["scale.py", "config.py"]
+        )
+        self.assertIn("+++ b/calc.py", self.run_cli("--fix", "repair calc"))
+        self.assertEqual(len(self.server.calls), 2)
+        self.assertIn("left - right", (self.root / "calc.py").read_text())
+
+    @unittest.skipUnless(sys.platform == "darwin", "macOS verifier")
+    def test_project_creation_checks_and_no_clobber(self):
+        self.env["HOME"] = str(self.root.parent)
+        for name, text in {
+            "app.py": "from calc import add\n",
+            "calc.py": "from helper import unit\ndef add(left,right): return left - right\n",
+            "helper.py": "unit=1\n",
+            "checks.py": "from app import add\nfrom scale import factor\nassert add(2,3)*factor==10\n",
+            "guard.py": "from app import add\nassert add(51,49)==100\n",
+            "README.md": "Project\n",
+        }.items():
+            (self.root / name).write_text(text)
+        created = self.root / "scale.py"
+        self.server.edits = [
+            [
+                dict(file=2, before="left - right", after="left + right"),
+                dict(file=3, before="Project", after="Addition"),
+                dict(file=4, before="", after="factor=2\n"),
+            ]
+        ]
+        flags = [
+            "--project",
+            "--test",
+            "checks.py",
+            "--with",
+            "helper.py",
+            "--guard",
+            "guard.py",
+            "--add",
+            "README.md",
+            "--create",
+            created.name,
+        ]
+        patch = self.run_cli("--session", "feature", *flags, "fix and document")
+        self.assertIn("--- /dev/null", patch)
+        self.assertFalse(created.exists())
+        self.assertNotIn("guard.py", str(self.server.calls))
+        self.assertEqual(self.run_cli("--resume", "feature", "--diff"), patch)
+        master, proc, prompt = self.interactive("--resume", "feature")
+        prompt()
+        created.write_text("user content\n")
+        self.assertIn("already exists", prompt("/apply"))
+        self.assertEqual(created.read_text(), "user content\n")
+        self.assertEqual((self.root / "README.md").read_text(), "Project\n")
+        created.unlink()
+        self.assertIn("Applied", prompt("/apply"))
+        self.assertEqual(created.read_text(), "factor=2\n")
+        self.assertIn("passed", prompt("/check").lower())
+        self.assertEqual(len(self.server.calls), 1)
+        self.quit(master, proc)
+
+    @unittest.skipUnless(sys.platform == "darwin", "macOS verifier")
+    def test_scoped_cargo_project_and_unrunnable_manifests(self):
+        (self.root / "src").mkdir()
+        (self.root / "tests").mkdir()
+        manifest = self.root / "Cargo.toml"
+        manifest.write_text(
+            '[package]\nname="fixture"\nversion="0.1.0"\nedition="2021"\n'
+        )
+        source = self.root / "src/lib.rs"
+        wrong = "pub fn add(left:i32,right:i32)->i32 { left - right }\n"
+        source.write_text(wrong)
+        tests = self.root / "tests/public.rs"
+        tests.write_text("#[test] fn adds(){assert_eq!(fixture::add(2,3),5);}\n")
+        flags = ["--test", "Cargo.toml", "--project", "--with", "tests/public.rs"]
+        self.assertIn("+++ b/src/lib.rs", self.run_cli(*flags, "repair add"))
+        self.assertEqual(source.read_text(), wrong)
+        source.write_text(wrong.replace(" - ", " + "))
+        self.assertIn("Cargo tests 1", self.run_cli(*flags, "--check"))
+        tests.write_text("")
+        self.run_cli(*flags, "@auto stop", success=False)
+        source.write_text("mod absent;")
+        self.run_cli(
+            "--test",
+            "Cargo.toml",
+            "--file",
+            "src/lib.rs",
+            "--solve",
+            "@auto stop",
+            success=False,
+        )
+        source.write_text(wrong)
+        (self.root / "build.rs").write_text('fn main() { panic!("must never run"); }')
+        self.run_cli(*flags, "--with", "build.rs", "@auto stop", success=False)
+        manifest.write_text(
+            manifest.read_text() + '[dependencies]\nmissing_fixture_dependency="1"\n'
+        )
+        self.run_cli(*flags, "@auto stop", success=False)
+        self.assertEqual(len(self.server.calls), 1)
+        self.assertFalse((self.root / "Cargo.lock").exists())
+        self.assertFalse((self.root / "target").exists())
+
+    @unittest.skipUnless(
+        sys.platform == "darwin" and shutil.which("pytest"), "macOS and pytest"
+    )
+    def test_explicit_pytest_parametrization_and_setup_errors(self):
+        self.env["PATH"] = (
+            str(Path(shutil.which("pytest")).parent) + os.pathsep + self.env["PATH"]
+        )
+        source = self.root / "calc.py"
+        source.write_text("def add(left,right):return left - right\n")
+        tests = self.root / "test_calc.py"
+        tests.write_text(
+            'import pytest\nfrom calc import add\n@pytest.mark.parametrize("n",[2,5])\ndef test_add(n): assert add(2,n)==2+n\n'
+        )
+        flags = ["--pytest", tests.name, "--project"]
+        self.assertIn("+++ b/calc.py", self.run_cli(*flags, "fix calc"))
+        source.write_text("def add(left,right):return left + right\n")
+        self.assertIn("pytest cases 2", self.run_cli(*flags, "--check"))
+        for code in [
+            "",
+            "import pytest\n@pytest.mark.skip\ndef test_skip(): pass",
+            "def test_x(): import missing_fixture_dependency",
+            "def test_x(unknown_fixture): pass",
+        ]:
+            tests.write_text("import calc\n" + code)
+            self.run_cli(*flags, "@auto stop", success=False)
+        self.assertEqual(len(self.server.calls), 1)
+
+    def test_native_diagnostic_is_bounded_and_actionable(self):
+        adapter = self.root.parent / "codex"
+        self.env["PATH"] = str(self.root.parent)
+        adapter.write_text(
+            f"#!{sys.executable}\n"
+            "import sys\n"
+            "sys.stderr.write('x'*120000+'PRIVATE TEXT The requested model is not supported when using Codex with this account.\\n')\n"
+            "sys.exit(17)\n"
+        )
+        adapter.chmod(0o700)
+        failed = subprocess.run(
+            [CLI, "--model", "codex:fixture-unavailable", "short task"],
+            env=self.env,
+            cwd=self.root,
+            text=True,
+            capture_output=True,
+            timeout=4,
+        )
+        self.assertNotEqual(failed.returncode, 0)
+        self.assertIn("Model unavailable for this account", failed.stderr)
+        self.assertIn("codex:fixture-unavailable", failed.stderr)
+        self.assertIn("--model", failed.stderr)
+        self.assertNotIn("PRIVATE TEXT", failed.stderr)
+        self.assertLess(len(failed.stderr), 600)
+        self.assertFalse(self.server.calls)
+
+    @unittest.skipUnless(sys.platform == "darwin", "macOS verifier")
+    def test_unrunnable_dependencies_do_not_dispatch(self):
+        flags = [
+            "--file",
+            "calc.py",
+            "--test",
+            "checks.py",
+            "--with",
+            "helper.py",
+            "--solve",
+            "@auto repair",
+        ]
+        cases = [
+            ("import missing_fixture_dependency", "pass", "import calc\nassert True"),
+            ("pass", "import missing_fixture_dependency", "import helper\nassert True"),
+            (
+                "pass",
+                "pass",
+                "import unittest\nclass Case(unittest.TestCase):\n def test_one(self): import missing_fixture_dependency",
+            ),
+            ("pass", "pass", "if False: assert True"),
+        ]
+        for code, helper, checks in cases:
+            (self.root / "calc.py").write_text(code)
+            (self.root / "helper.py").write_text(helper)
+            (self.root / "checks.py").write_text(checks)
+            self.run_cli(*flags, success=False)
+        self.assertFalse(self.server.calls)
+
+    @unittest.skipUnless(sys.platform == "darwin", "macOS verifier")
+    def test_candidate_evidence_guards_and_ambiguous_choices(self):
+        self.server.candidates = {
+            "early": (0, dict(before="x - y", after="y - x")),
+            "later": (0.15, dict(before="x - y", after="abs(x - y)")),
+        }
+        Path(self.env["TOTEMCODE_AGENTS"]).write_text(
+            json.dumps(
+                [
+                    dict(id=m, model=m, name=m, capabilities=["Python"])
+                    for m in self.server.candidates
+                ]
+            )
+        )
+        calc = self.root / "calc.py"
+        calc.write_text("def gap(x,y): return x - y\n")
+        entry = self.root / "checks.py"
+        entry.write_text("from calc import gap\nassert gap(6,9)==3\n")
+        flags = ["--file", calc.name, "--test", entry.name]
+        for mode in ("--team", "--race"):
+            diff = self.run_cli(*flags, mode, "later,early", "--solve", "fix the gap")
+            self.assertIn("abs(x - y)", diff)
+        # No supported numeric probe can separate these two on a dynamic input.
+        entry.write_text("from calc import gap\na = 6\nassert gap(a,9)==3\n")
+        self.assertEqual(
+            self.run_cli(
+                *flags, "--team", "early,later", "--solve", "fix", success=False
+            ),
+            "",
+        )
+        master, proc, prompt = self.interactive(*flags, "--team", "early,later")
+        prompt()
+        self.assertIn("No winner", prompt("/solve fix"))
+        self.assertIn("No pending edit", prompt("/apply"))
+        self.assertIn("abs(x - y)", prompt("/pick later"))
+        prompt("/discard")
+        guard = self.root / "holdout.py"
+        guard.write_text("from calc import gap\nassert gap(4242,1)==4241\n")
+        prompt("/guard holdout.py")
+        for mode in ("/team", "/race"):
+            prompt(mode + " early,later")
+            self.assertIn("abs(x - y)", prompt("/solve choose"))
+            self.assertNotIn("4242", str(self.server.calls))
+            self.assertNotIn("holdout.py", str(self.server.calls))
+            guard.write_text(guard.read_text() + "# external change\n")
+            self.assertIn("holdout.py changed", prompt("/apply"))
+            prompt("/discard")
+        self.assertEqual(calc.read_text(), "def gap(x,y): return x - y\n")
+        self.quit(master, proc)
 
     def test_route_only_and_builtin_profiles(self):
         del self.env["TOTEMCODE_AGENTS"]

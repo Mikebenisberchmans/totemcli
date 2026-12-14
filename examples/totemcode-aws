@@ -1,0 +1,8 @@
+#!/bin/bash
+set -eu
+export PATH="$HOME/.local/bin:$PATH"
+export TOTEMCODE_MODEL="${TOTEMCODE_MODEL:-codex}"
+if [[ -x "$HOME/.local/bin/totemcode-next" ]]; then
+  exec "$HOME/.local/bin/totemcode-next" --aws "$@"
+fi
+exec totemcode --aws "$@"

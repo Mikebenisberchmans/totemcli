@@ -10,9 +10,14 @@ use std::{
 };
 use tokio::{io::AsyncReadExt, process::Command};
 
+#[path = "cargo_check.rs"]
+mod cargo_check;
+
 pub struct Check {
     pub passed: bool,
     pub output: String,
+    pub evidence: String,
+    pub guard_failed: bool,
 }
 
 fn executable(name: &str) -> Result<PathBuf> {
@@ -53,8 +58,9 @@ const RULES: &str = r#"
 const COMPILER: &str = r#"
 (allow process-fork process-exec)
 (allow file-read* file-map-executable (subpath "/Applications/Xcode.app")
-    (subpath "/Library/Developer") (subpath "/usr/bin") (subpath "/bin"))
-(allow file-write* (subpath (param "BUILD")))
+    (literal "/private/etc/ssl/openssl.cnf") (subpath "/Library/Developer") (subpath "/usr/bin") (subpath "/bin"))
+(allow file-write* (subpath (param "BUILD")) (literal (param "LOCKFILE")))
+(deny process-exec (subpath (param "WORK")))
 "#;
 
 fn isolated(work: &Path, program: &Path, runtime: &Path, compile: bool) -> Command {
@@ -72,6 +78,7 @@ fn isolated(work: &Path, program: &Path, runtime: &Path, compile: bool) -> Comma
         ("WORK", work),
         ("RUNTIME", runtime),
         ("BUILD", &build),
+        ("LOCKFILE", &work.join("Cargo.lock")),
     ] {
         cmd.arg("-D").arg(format!("{key}={}", value.display()));
     }
@@ -84,12 +91,35 @@ fn isolated(work: &Path, program: &Path, runtime: &Path, compile: bool) -> Comma
     cmd
 }
 
-async fn capture(cmd: &mut Command, fail_code: i32, completion: Option<&str>) -> Result<Check> {
-    let mut child = cmd
+enum Proof<'a> {
+    Process,
+    Python(&'a str, bool),
+    Rust,
+    Compiler,
+    Cargo,
+    CargoTest,
+}
+
+fn rust_count(output: &str) -> Option<usize> {
+    output.lines().rev().find_map(|line| {
+        line.strip_prefix("test result: ok. ")?
+            .split_whitespace()
+            .next()?
+            .parse()
+            .ok()
+    })
+}
+
+async fn capture(cmd: &mut Command, fail_code: i32, proof: Proof<'_>) -> Result<Check> {
+    #[cfg(unix)]
+    cmd.process_group(0);
+    let child = cmd
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
         .context("Sandbox unavailable. Refusing unsandboxed verification.")?;
+    let mut worker = crate::native::Worker(child);
+    let child = &mut worker.0;
     async fn read(pipe: impl tokio::io::AsyncRead + Unpin) -> Result<String> {
         let mut buf = Vec::new();
         pipe.take(65_537).read_to_end(&mut buf).await?;
@@ -102,42 +132,141 @@ async fn capture(cmd: &mut Command, fail_code: i32, completion: Option<&str>) ->
     )?;
     let status = child.wait().await?;
     // An imported module can terminate Python successfully before the checks run.
-    let stdout = match completion {
-        Some(marker) if status.success() => stdout
-            .strip_suffix(marker)
-            .context("Python exited before the check script completed")?,
+    let mut evidence = String::new();
+    let stdout = match proof {
+        Proof::Python(marker, pytest) if status.success() => {
+            let (text, counts) = stdout
+                .rsplit_once(marker)
+                .context("Python exited before the check script completed")?;
+            let counts = counts
+                .split_whitespace()
+                .map(str::parse::<usize>)
+                .collect::<Result<Vec<_>, _>>()?;
+            let [assertions, cases, functions] = counts[..] else {
+                bail!("Invalid verification counts")
+            };
+            ensure!(assertions > 0 || cases > 0, "No Python checks executed");
+            evidence = if pytest {
+                format!("pytest cases {cases}")
+            } else {
+                format!(
+                    "assertions {assertions} · unittest cases {cases} · test functions {functions}"
+                )
+            };
+            text
+        }
         _ => &stdout,
     };
-    if completion.is_some() && status.code() == Some(78) {
+    if matches!(proof, Proof::Python(..)) && status.code() == Some(78) {
         bail!(
             "Check setup failed. {}",
             stderr.chars().take(600).collect::<String>()
         );
     }
-    let output = format!("{stdout}{stderr}");
+    let output = if matches!(proof, Proof::Cargo) {
+        if status.success() {
+            stdout.to_owned()
+        } else {
+            stderr
+        }
+    } else {
+        format!("{stdout}{stderr}")
+    };
     ensure!(
         !output.starts_with("sandbox-exec:")
             && (status.success() || status.code() == Some(fail_code)),
         "Test runner failed ({status}): {}",
         output.chars().take(300).collect::<String>()
     );
+    if !status.success()
+        && matches!(proof, Proof::Cargo | Proof::Compiler)
+        && let Some(line) = output
+            .lines()
+            .find(|line| line.starts_with("error[E0583]") || line.starts_with("error[E0463]"))
+    {
+        bail!("Check setup failed. {line}. Attach local modules with /with PATH or --with PATH.");
+    }
+    if status.success() && matches!(proof, Proof::Rust) {
+        let count = rust_count(&output).unwrap_or(0);
+        ensure!(count > 0, "No passing Rust tests were reported");
+        evidence = format!("Rust tests {count}");
+    }
     Ok(Check {
         passed: status.success(),
-        output: output.chars().take(4000).collect(),
+        output: if matches!(proof, Proof::Cargo | Proof::CargoTest) && status.success() {
+            output
+        } else {
+            output.chars().take(4000).collect()
+        },
+        evidence,
+        guard_failed: false,
     })
 }
 
-pub async fn check(sources: &[Source], inputs: &[Source]) -> Result<Check> {
+pub async fn suite(
+    sources: &[Source],
+    inputs: &[Source],
+    visible: usize,
+    pytest: bool,
+) -> Result<Check> {
+    let (shared, guards) = inputs.split_at(visible);
+    let mut primary = verify(sources, shared, pytest).await?;
+    for (i, guard) in guards.iter().enumerate() {
+        // Do not place guard files in the primary test sandbox or include
+        // their output in diagnostics that might reach a worker.
+        let mut separate = vec![guard.clone()];
+        separate.extend_from_slice(&shared[1..]);
+        let local = check(sources, &separate)
+            .await
+            .with_context(|| format!("Local guard {} could not run", i + 1))?;
+        if primary.passed && !local.passed {
+            primary.passed = false;
+            primary.guard_failed = true;
+            primary.output = format!("Local guard {} failed", i + 1);
+        } else if primary.passed {
+            primary
+                .evidence
+                .push_str(&format!(" · guard {} passed ({})", i + 1, local.evidence));
+        }
+    }
+    Ok(primary)
+}
+
+async fn check(sources: &[Source], inputs: &[Source]) -> Result<Check> {
+    verify(sources, inputs, false).await
+}
+
+async fn verify(sources: &[Source], inputs: &[Source], pytest: bool) -> Result<Check> {
     ensure!(
         cfg!(target_os = "macos"),
         "Isolated test execution currently requires macOS"
     );
-    tokio::time::timeout(Duration::from_secs(30), run(sources, inputs))
+    tokio::time::timeout(Duration::from_secs(30), run(sources, inputs, false, pytest))
         .await
         .context("Test exceeded 30 seconds")?
 }
 
-async fn run(sources: &[Source], inputs: &[Source]) -> Result<Check> {
+pub async fn observations(sources: &[Source], inputs: &[Source]) -> Option<u32> {
+    if !cfg!(target_os = "macos") || !inputs.first()?.path.ends_with(".py") {
+        return None;
+    }
+    let result = tokio::time::timeout(Duration::from_secs(2), run(sources, inputs, true, false))
+        .await
+        .ok()?
+        .ok()?;
+    if !result.passed {
+        return None;
+    }
+    result
+        .output
+        .lines()
+        .last()?
+        .strip_prefix("observations=")?
+        .parse()
+        .ok()
+}
+
+async fn run(sources: &[Source], inputs: &[Source], probes: bool, pytest: bool) -> Result<Check> {
     let test = inputs.first().context("Specify a test entry point")?;
     let dir = tempfile::tempdir()?;
     let work = dir.path().canonicalize()?;
@@ -163,13 +292,30 @@ async fn run(sources: &[Source], inputs: &[Source]) -> Result<Check> {
         let framework = runtime.join("Resources/Python.app/Contents/MacOS/Python");
         let program = if framework.is_file() { &framework } else { &py };
         let mut cmd = isolated(&work, program, runtime, false);
+        if probes {
+            cmd.args(["-I", "-S", "-B", "-c", include_str!("probes.py")])
+                .arg(entry);
+            for f in sources {
+                if let Some(name) = f.path.strip_suffix(".py") {
+                    cmd.arg(name.replace('/', "."));
+                }
+            }
+            return capture(&mut cmd, 1, Proof::Process).await;
+        }
         let marker = format!("completed-{}", work.file_name().unwrap().to_string_lossy());
-        cmd.args(["-I", "-S", "-B", "-c", include_str!("check.py")])
+        let script = if pytest {
+            fs::write(work.join(".build/empty.ini"), "[pytest]\n")?;
+            cmd.env("PYTEST_DISABLE_PLUGIN_AUTOLOAD", "1");
+            include_str!("pytest_runner.py")
+        } else {
+            include_str!("check.py")
+        };
+        cmd.args(["-I", "-S", "-B", "-c", script])
             .arg(entry)
             .arg(&marker);
-        return capture(&mut cmd, 1, Some(&marker)).await;
+        return capture(&mut cmd, 1, Proof::Python(&marker, pytest)).await;
     }
-    if test.path.ends_with(".rs") {
+    if test.path.ends_with(".rs") || test.path == "Cargo.toml" {
         static TOOLS: tokio::sync::OnceCell<(PathBuf, PathBuf, PathBuf)> =
             tokio::sync::OnceCell::const_new();
         let (root, cc, sdk) = TOOLS
@@ -181,6 +327,9 @@ async fn run(sources: &[Source], inputs: &[Source]) -> Result<Check> {
                 )
             })
             .await?;
+        if test.path == "Cargo.toml" {
+            return cargo_check::run(&work, root, cc, sdk).await;
+        }
         let bin = work.join(".build/check");
         let mut rustc = isolated(&work, &root.join("bin/rustc"), root, true);
         rustc
@@ -196,35 +345,14 @@ async fn run(sources: &[Source], inputs: &[Source]) -> Result<Check> {
             .arg(&entry)
             .arg("-o")
             .arg(&bin);
-        let built = capture(&mut rustc, 1, None).await?;
+        let built = capture(&mut rustc, 1, Proof::Compiler).await?;
         if !built.passed {
-            let mut lines = built.output.lines();
-            while let Some(line) = lines.next() {
-                if line.starts_with("error[E0583]")
-                    && lines.next().is_some_and(|location| {
-                        location
-                            .trim_start()
-                            .starts_with(&format!("--> {}:", entry.display()))
-                    })
-                {
-                    bail!(
-                        "Check setup failed. {line}. Attach the missing module with /with PATH or --with PATH."
-                    );
-                }
-            }
             return Ok(built);
         }
         let mut runner = isolated(&work, &bin, &work, false);
-        let result = capture(runner.arg("--test-threads=1"), 101, None).await?;
-        ensure!(
-            !result.passed
-                || result.output.contains("test result: ok.")
-                    && !result.output.contains("test result: ok. 0 passed"),
-            "No passing Rust tests were reported"
-        );
-        return Ok(result);
+        return capture(runner.arg("--test-threads=1"), 101, Proof::Rust).await;
     }
-    bail!("Use a standalone Python or Rust test file")
+    bail!("Use a Python or Rust test file or the root Cargo.toml")
 }
 
 #[cfg(all(test, target_os = "macos"))]
@@ -234,6 +362,7 @@ mod tests {
         Source {
             path: path.into(),
             text: text.into(),
+            create: false,
         }
     }
     #[tokio::test]
@@ -280,18 +409,42 @@ class Check(unittest.TestCase):
             "# assert this",
             "import unittest\nunittest.main()",
             "import unittest\n@unittest.skip('inactive')\nclass Case(unittest.TestCase):\n def test_it(self): pass",
-            "def test_example(): assert False",
+            "if False: assert False",
+            "print('passed')",
+            "def test_example(fixture): assert False",
+            "import unittest\nclass Case(unittest.TestCase):\n def test_it(self): import missing_xyz_dependency",
+            "import demo\nassert True",
         ] {
-            let result = check(&[file("demo.py", "")], &[file("checks.py", code)]).await;
+            let result = check(
+                &[file("demo.py", "import missing_xyz_dependency")],
+                &[file("checks.py", code)],
+            )
+            .await;
             assert!(matches!(result, Err(e) if e.to_string().contains("Check setup failed")));
         }
     }
     #[tokio::test]
     async fn source_errors_remain_repairable() -> Result<()> {
         let checks = [file("checks.py", "import demo\nassert demo.value == 3")];
-        for code in ["value = ", "import missing_dependency\nvalue = 3"] {
+        for code in ["value = ", "value = 4"] {
             let result = check(&[file("demo.py", code)], &checks).await?;
             assert!(!result.passed);
+        }
+        Ok(())
+    }
+    #[tokio::test]
+    async fn python_counts_executed_assertions_and_discovers_plain_tests() -> Result<()> {
+        for (text, passes) in [
+            ("def test_bad(): assert False", false),
+            ("assert True\ndef test_bad(): assert False", false),
+            ("def test_ok(): assert True\ntest_ok()", true),
+            ("def test_ok(): assert True", true),
+        ] {
+            let outcome = check(&[], &[file("checks.py", text)]).await?;
+            assert_eq!(outcome.passed, passes);
+            if passes {
+                assert!(outcome.evidence.contains("assertions 1 ·"));
+            }
         }
         Ok(())
     }

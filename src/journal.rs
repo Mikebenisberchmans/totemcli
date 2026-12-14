@@ -20,15 +20,49 @@ pub struct State {
     pub file: Option<String>,
     #[serde(default)]
     pub added: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub created: Vec<String>,
     pub proposal: Option<Proposal>,
     pub history: Vec<Value>,
+    #[serde(default)]
+    pub goal: String,
+    #[serde(default)]
+    pub latest: String,
+    #[serde(default)]
+    pub pinned: bool,
+    #[serde(default)]
+    pub fallback_solo: bool,
+    #[serde(default)]
+    pub pytest: bool,
     pub inputs: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub guards: Vec<String>,
     pub team: Vec<String>,
     #[serde(default)]
     pub race: bool,
 }
 
 impl State {
+    pub fn forget(&mut self) {
+        self.goal.clear();
+        self.latest.clear();
+        self.pinned = false;
+        self.history.clear();
+    }
+    pub fn remember(&mut self, task: &str) {
+        self.latest = task.chars().take(4096).collect();
+        if self.goal.is_empty() {
+            self.goal.clone_from(&self.latest);
+        }
+    }
+    pub fn context(&self, data: &mut Value, same_worker: bool, repair: bool) {
+        if !self.goal.is_empty() && (same_worker || self.pinned) {
+            data["session_goal"] = Value::String(self.goal.clone());
+        }
+        if repair && same_worker && !self.latest.is_empty() && self.latest != self.goal {
+            data["recent_instruction"] = Value::String(self.latest.clone());
+        }
+    }
     pub fn editable(&self, path: &str) -> bool {
         self.file
             .iter()
@@ -37,11 +71,23 @@ impl State {
     }
 
     pub fn input(&self, path: &str) -> bool {
-        self.inputs.iter().any(|p| Path::new(p) == Path::new(path))
+        self.inputs
+            .iter()
+            .chain(&self.guards)
+            .any(|p| Path::new(p) == Path::new(path))
     }
 
     // Older clients must never restore just the first file of a pending group.
     fn bound_to(&self, binding: &str) -> String {
+        if self.pytest
+            || self.added.len() > 3
+            || !self.guards.is_empty()
+            || !self.created.is_empty()
+            || self.pinned
+            || self.fallback_solo
+        {
+            return format!("v3-{binding}");
+        }
         if self.added.is_empty()
             && !self.model.starts_with("cli:")
             && !self.proposal.as_ref().is_some_and(|p| p.check_failed)
@@ -137,6 +183,7 @@ impl Journal {
                 && p.already_applied(root)
             {
                 state.proposal = None;
+                state.created.clear();
                 state.history.clear();
                 eprintln!("  The proposed content is already present. Nothing reapplied.");
             } else if record.operation != "idle" {

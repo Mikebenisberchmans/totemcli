@@ -4,10 +4,20 @@ A routine task should use a single model. Extra calls should answer a specific q
 
 ## Current scope
 
-- The macOS verifier covers standalone scripts, Python `unittest` and Rust test roots with explicitly selected modules. The [project fixture](../tests/project.py) exercises a two-module repair. Full package-manager builds and additional operating systems still need separate isolation and compatibility tests.
+- The macOS verifier covers standalone scripts, Python `unittest`, scoped pytest files, Rust test roots and self-contained offline Cargo packages. The [project fixture](../tests/project.py) exercises a two-module repair. Dependency-heavy builds, custom plugins and additional operating systems still need separate isolation and compatibility tests.
 - [Recovery](../README.md#interrupted-multi-file-writes) records the state of a multi-file apply. A macOS test interrupts a disposable CLI during replacement. This tests a process crash. A power loss or storage failure can have different effects.
 - The [terminal suite](../tests/terminal.py) checks delayed first tokens, cancellation of native launchers and their workers, unfinished streams and named session recovery.
 - The [comparison runner](testing.md) can measure solo work, one specialist, two proposals and a race. Keep extra workers opt-in. Live performance across real repositories and model combinations still needs independent measurement.
+
+## Guided project and continuity checks
+
+On 13 December 2026, Solo with a pinned Codex worker and low reasoning effort passed three general tasks and five linked inventory project stages. The general cases covered a five-file trace, a cache review and Rust UTF-8 clipping. After restoring the exception name expected by the external grader, all five project stages ran again from the original files. They took 42.42 seconds in total with one worker attempt per stage. No reference implementation was inserted. The trace used `--trace`. The final stage explicitly selected a document and a new module.
+
+A separate combined prompt with `--project` produced a seven-file patch in 27.76 seconds on one attempt. It passed the 20 assertions in the cumulative and held-out checks. This single experiment combined the five requirements up front. It does not measure unattended hour-long work.
+
+The loopback continuity replay sent 100 chat turns and four repairs. All four repairs received the original goal and latest user instruction. All four pending patches survived termination and reopened without a worker request. This measures input delivery and recovery. The live model's use of retained instructions needs separate evaluation. Native Codex and Router 8B were not rerun in this series.
+
+An 80-sample alternating local run compared the project build with `1eaebcd`. Median startup was 3.81 ms versus 3.91 ms and a 6,000-event stream took 2.41 ms versus 2.45 ms. Saving a 120 KiB proposal took 19.12 ms versus 18.18 ms. These timings exclude inference. A separate launcher test with a simulated 3.38-second connector delay reached the prompt in 6.55 ms at the median across 30 trials. The first route paid the connection cost. This test used loopback and did not measure AWS inference.
 
 ## Multi-module smoke test
 
