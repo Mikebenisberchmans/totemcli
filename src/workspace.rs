@@ -38,6 +38,45 @@ fn allowed(path: &str) -> bool {
         })
 }
 
+// Path completion stays in the current project and only reads one directory.
+pub fn complete(root: &Path, prefix: &str) -> Vec<String> {
+    let prefix = prefix.strip_prefix("./").unwrap_or(prefix);
+    let (parent, partial) = prefix.rsplit_once('/').unwrap_or(("", prefix));
+    if prefix.starts_with('/') || (!parent.is_empty() && !allowed(parent)) {
+        return vec![];
+    }
+    let dir = root.join(parent);
+    if !dir.canonicalize().is_ok_and(|path| path == dir) {
+        return vec![];
+    }
+    let Ok(entries) = fs::read_dir(dir) else {
+        return vec![];
+    };
+    let mut options: Vec<_> = entries
+        .flatten()
+        .filter_map(|entry| {
+            let name = entry.file_name().into_string().ok()?;
+            if !name.starts_with(partial)
+                || !allowed(&name)
+                || super::provider::clean(&name) != name
+            {
+                return None;
+            }
+            let kind = entry.file_type().ok()?;
+            let mut path = format!("{}{name}", &prefix[..prefix.len() - partial.len()]);
+            if kind.is_dir() {
+                path.push('/');
+            } else if !kind.is_file() || entry.metadata().ok()?.len() > MAX_FILE as u64 {
+                return None;
+            }
+            Some(path)
+        })
+        .take(64)
+        .collect();
+    options.sort_unstable();
+    options
+}
+
 pub async fn find(needle: &str) -> Result<Vec<String>> {
     use tokio::{
         io::{AsyncBufReadExt, BufReader},
@@ -53,17 +92,21 @@ pub async fn find(needle: &str) -> Result<Vec<String>> {
         .context("Install Git to use /find")?;
     let mut paths = BufReader::new(child.stdout.take().unwrap()).split(0);
     let mut matches = Vec::new();
-    let mut count = 0;
     while let Some(bytes) = paths.next_segment().await? {
         if let Ok(path) = std::str::from_utf8(&bytes)
             && allowed(path)
             && super::provider::clean(path) == path
         {
-            count += 1;
-            if count <= 30 {
-                println!("  #{count}  {path}");
-                matches.push(path.to_owned());
+            if matches.len() == 30 {
+                // Stop Git when the user already has a full page to choose from.
+                let _ = child.kill().await;
+                println!(
+                    "  Showing the first 30 matches · /open #1 to attach · narrow /find to see more"
+                );
+                return Ok(matches);
             }
+            matches.push(path.to_owned());
+            println!("  #{}  {path}", matches.len());
         }
     }
     let status = child.wait().await?;
@@ -71,13 +114,10 @@ pub async fn find(needle: &str) -> Result<Vec<String>> {
         status.success() || status.code() == Some(1),
         "Search needs a Git working tree"
     );
-    if count == 0 {
+    if matches.is_empty() {
         println!("  No matches in tracked files. Try a shorter phrase or /open PATH.");
     } else {
-        println!(
-            "  {count} matching files · showing {} · /open #1 to attach the first",
-            matches.len()
-        );
+        println!("  {} matches · /open #1 to attach the first", matches.len());
     }
     Ok(matches)
 }
@@ -89,6 +129,17 @@ pub struct Source {
 }
 
 impl Source {
+    pub fn validate_inputs(&self, root: &Path, inputs: &[Source]) -> Result<()> {
+        for input in std::iter::once(self).chain(inputs) {
+            ensure!(
+                Self::read(root, &input.path)?.text == input.text,
+                "{} changed during this run. Review the latest file and try again.",
+                input.path
+            );
+        }
+        Ok(())
+    }
+
     pub fn read(root: &Path, name: &str) -> Result<Self> {
         let name = name.strip_prefix("./").unwrap_or(name);
         ensure!(
@@ -226,18 +277,7 @@ impl Proposal {
     }
 
     pub fn validate_base(&self, root: &Path) -> Result<()> {
-        for dependency in &self.checked {
-            ensure!(
-                Source::read(root, &dependency.path)?.text == dependency.text,
-                "A test or input changed after verification. Run /solve again."
-            );
-        }
-        let original = Source::read(root, &self.source.path)?;
-        ensure!(
-            original.text == self.source.text,
-            "File changed since review. Reopen and propose a fresh edit."
-        );
-        Ok(())
+        self.source.validate_inputs(root, &self.checked)
     }
 
     pub fn apply(&self, root: &Path) -> Result<()> {
@@ -303,6 +343,30 @@ mod tests {
         Ok(())
     }
 
+    #[test]
+    fn completion_skips_private_and_external_paths() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let root = tmp.path().canonicalize()?;
+        fs::create_dir(root.join("src"))?;
+        for path in [
+            "src/main.rs",
+            "src/more code.rs",
+            "src/.env",
+            "src/private_key.txt",
+            "src/file.pem",
+        ] {
+            fs::write(root.join(path), "demo")?;
+        }
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(root.join("src"), root.join("link"))?;
+        assert_eq!(complete(&root, ""), ["src/"]);
+        assert_eq!(complete(&root, "src/"), ["src/main.rs", "src/more code.rs"]);
+        assert_eq!(complete(&root, "./src/ma"), ["src/main.rs"]);
+        for path in ["link/", "../", "src/../../", "/"] {
+            assert!(complete(&root, path).is_empty());
+        }
+        Ok(())
+    }
     #[test]
     fn private_paths_are_not_selectable() {
         for path in [

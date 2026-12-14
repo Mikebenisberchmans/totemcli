@@ -10,7 +10,10 @@ use std::{
     time::{Duration, Instant},
 };
 
-struct Shortcuts(Vec<String>);
+struct Shortcuts {
+    words: Vec<String>,
+    root: std::path::PathBuf,
+}
 impl Helper for Shortcuts {}
 impl Highlighter for Shortcuts {}
 impl Validator for Shortcuts {}
@@ -28,12 +31,18 @@ impl Completer for Shortcuts {
     ) -> rustyline::Result<(usize, Vec<String>)> {
         let prefix = &line[..pos];
         let start = match prefix.split_once(' ') {
+            Some(("/open" | "/test" | "/with", rest)) if pos == line.len() => {
+                return Ok((
+                    pos - rest.len(),
+                    crate::workspace::complete(&self.root, rest),
+                ));
+            }
             Some(("/edit" | "/solve", rest)) if rest.starts_with('@') => pos - rest.len(),
             _ => 0,
         };
         let word = &prefix[start..];
         let matches = self
-            .0
+            .words
             .iter()
             .filter(|s| !word.is_empty() && s.starts_with(word))
             .cloned()
@@ -58,7 +67,10 @@ fn editor(session: &Session) -> Result<Editor<Shortcuts, MemHistory>> {
         .max_history_size(100)?
         .build();
     let mut editor = Editor::with_config(config)?;
-    editor.set_helper(Some(Shortcuts(words)));
+    editor.set_helper(Some(Shortcuts {
+        words,
+        root: session.root.clone(),
+    }));
     Ok(editor)
 }
 
@@ -111,8 +123,11 @@ impl Session {
         if self.provider.router.is_some() {
             println!("  External router configured for @auto · regular prompts stay solo");
         }
-        if let Some(test) = self.state.inputs.first() {
-            println!("  test · {test}");
+        if let Some((test, extra)) = self.state.inputs.split_first() {
+            println!("  test · {}", clean(test));
+            for path in extra {
+                println!("  with · {}", clean(path));
+            }
         }
         if !self.state.team.is_empty() {
             println!("  solve team · {}", self.state.team.join(", "));
@@ -254,7 +269,7 @@ pub async fn run(mut session: Session) -> Result<()> {
         let turn = !action.starts_with('/') || matches!(action, "/edit" | "/solve" | "/apply");
         let settings = matches!(
             action,
-            "/open" | "/test" | "/team" | "/race" | "/clear" | "/close" | "/discard"
+            "/open" | "/test" | "/with" | "/team" | "/race" | "/clear" | "/close" | "/discard"
         ) || (action == "/model" && !arg.is_empty());
         if turn {
             session.checkpoint(if action == "/apply" { "apply" } else { "turn" })?;

@@ -452,6 +452,31 @@ async fn stream_text(mut response: Response, display: bool) -> Result<String> {
     Ok(text)
 }
 
+// Borrow plain tokens from the HTTP chunk and skip provider metadata.
+// Escaped content (newlines, quotes, etc.) is decoded by serde_json.
+#[derive(Deserialize)]
+struct Token<'a>(#[serde(borrow)] std::borrow::Cow<'a, str>);
+
+#[derive(Deserialize)]
+struct Delta<'a> {
+    #[serde(borrow)]
+    content: Option<Token<'a>>,
+}
+
+#[derive(Deserialize)]
+struct Choice<'a> {
+    #[serde(borrow)]
+    delta: Option<Delta<'a>>,
+    finish_reason: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct Event<'a> {
+    #[serde(default, borrow)]
+    choices: Vec<Choice<'a>>,
+    error: Option<serde::de::IgnoredAny>,
+}
+
 fn stream_line(line: &[u8], text: &mut String) -> Result<bool> {
     let Some(data) = std::str::from_utf8(line)?.trim().strip_prefix("data:") else {
         return Ok(false);
@@ -463,15 +488,46 @@ fn stream_line(line: &[u8], text: &mut String) -> Result<bool> {
     if data == "[DONE]" {
         return Ok(true);
     }
-    let record: Value = serde_json::from_str(data)?;
-    ensure!(record.get("error").is_none(), "Provider reported an error");
-    let choice = &record["choices"][0];
-    if let Some(s) = choice["delta"]["content"].as_str() {
-        text.push_str(s);
+    let event: Event = serde_json::from_str(data)?;
+    ensure!(event.error.is_none(), "Provider reported an error");
+    let Some(choice) = event.choices.first() else {
+        return Ok(false);
+    };
+    if let Some(token) = choice.delta.as_ref().and_then(|d| d.content.as_ref()) {
+        text.push_str(&token.0);
     }
-    match choice["finish_reason"].as_str() {
+    match choice.finish_reason.as_deref() {
         None => Ok(false),
         Some("stop") => Ok(true),
         Some(_) => bail!("Model stopped before completing the response"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stream_handles_metadata_null_and_escaped_content() -> Result<()> {
+        let mut text = String::new();
+        for line in [
+            r#": heartbeat"#,
+            r#"data: {"choices":[{"delta":{"role":"assistant","content":null}}]}"#,
+            r#"data: {"choices":[{"delta":{"content":"a\n\"b\""}}]}"#,
+            r#"data: {"choices":[{"delta":{"content":"✓"},"finish_reason":null}]}"#,
+            r#"data: {"choices":[],"usage":{"total_tokens":33}}"#,
+        ] {
+            assert!(!stream_line(line.as_bytes(), &mut text)?);
+        }
+        assert!(stream_line(b"data: [DONE]", &mut text)?);
+        assert_eq!(text, "a\n\"b\"✓");
+        for line in [
+            r#"data: {"error":{"message":"oops"}}"#,
+            r#"data: {"choices":[{"finish_reason":"length"}]}"#,
+            r#"data: {bad"#,
+        ] {
+            assert!(stream_line(line.as_bytes(), &mut text).is_err());
+        }
+        Ok(())
     }
 }

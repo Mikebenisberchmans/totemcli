@@ -2,6 +2,7 @@
 
 import argparse
 import fcntl
+import json
 import os
 import pty
 import select
@@ -23,12 +24,18 @@ class Stream(BaseHTTPRequestHandler):
     )
 
     def do_POST(self):
-        self.rfile.read(int(self.headers["Content-Length"]))
+        payload = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        mime = "text/event-stream"
+        body = self.body
+        if not payload["stream"]:
+            edit = json.dumps({"before": "return old", "after": "return new"})
+            body = json.dumps({"choices": [{"message": {"content": edit}}]}).encode()
+            mime = "application/json"
         self.send_response(200)
-        self.send_header("Content-Type", "text/event-stream")
-        self.send_header("Content-Length", str(len(self.body)))
+        self.send_header("Content-Type", mime)
+        self.send_header("Content-Length", str(len(body)))
         self.end_headers()
-        self.wfile.write(self.body)
+        self.wfile.write(body)
 
     def log_message(self, *_):
         pass
@@ -63,17 +70,20 @@ def run(binary, folder, port):
             try:
                 prompt()
                 ready = time.perf_counter_ns()
-                if not args:
-                    return {"launch": ready - start}
-                os.write(master, b"/status\n")
-                prompt()
-                status = time.perf_counter_ns() - ready
+                measurements = {}
+                if args:
+                    os.write(master, b"/status\n")
+                    prompt()
+                    measurements["saved /status"] = time.perf_counter_ns() - ready
+                else:
+                    measurements["launch"] = ready - start
                 start = time.perf_counter_ns()
                 os.write(master, b"test\n")
                 reply = prompt()
                 elapsed = time.perf_counter_ns() - start
                 assert b"x" * 6000 in reply
-                return {"saved /status": status, "6k deltas": elapsed}
+                measurements["saved 6k deltas" if args else "6k deltas"] = elapsed
+                return measurements
             finally:
                 os.write(master, b"/quit\n")
                 # macOS can wait for PTY output to drain when leaving raw mode.
@@ -87,8 +97,33 @@ def run(binary, folder, port):
                 if proc.returncode:
                     raise RuntimeError(f"CLI exited with {proc.returncode}")
 
+    def checkpoint():
+        source = root / "large.txt"
+        source.write_text(("x" * 79 + "\n") * 1536 + "return old\n")
+
+        def invoke(*args):
+            return subprocess.run(
+                [binary, *args],
+                cwd=root,
+                env=env,
+                capture_output=True,
+                check=True,
+                timeout=10,
+            ).stdout
+
+        start = time.perf_counter_ns()
+        diff = invoke(
+            "--session", "large", "--file", source.name, "--edit", "update return"
+        )
+        saved = time.perf_counter_ns()
+        restored = invoke("--resume", "large", "--diff")
+        elapsed = time.perf_counter_ns() - saved
+        if diff != restored or b"+return new" not in restored:
+            raise ValueError("Restored proposal did not match")
+        return {"save 120 KiB": saved - start, "resume 120 KiB": elapsed}
+
     try:
-        return {**measure(), **measure("--session", "latency")}
+        return {**measure(), **measure("--session", "latency"), **checkpoint()}
     finally:
         os.close(master)
         os.close(slave)

@@ -108,6 +108,12 @@ async fn capture(cmd: &mut Command, fail_code: i32, completion: Option<&str>) ->
             .context("Python exited before the check script completed")?,
         _ => &stdout,
     };
+    if completion.is_some() && status.code() == Some(78) {
+        bail!(
+            "Check setup failed. {}",
+            stderr.chars().take(600).collect::<String>()
+        );
+    }
     let output = format!("{stdout}{stderr}");
     ensure!(
         !output.starts_with("sandbox-exec:")
@@ -168,7 +174,24 @@ import os, sys, runpy
 marker = sys.argv.pop()
 sys.argv = sys.argv[1:]
 sys.path[:0] = [os.getcwd(), os.path.dirname(sys.argv[0])]
-runpy.run_path(sys.argv[0], run_name="__main__")
+entry = sys.argv[0]
+try:
+    runpy.run_path(entry, run_name="__main__")
+except ModuleNotFoundError as error:
+    frame = error.__traceback__
+    while frame.tb_next:
+        frame = frame.tb_next
+    # Keep import failures inside the source eligible for repair.
+    if frame.tb_frame.f_code.co_filename != entry:
+        raise
+    print(f"{error}. Attach a local dependency with /with PATH or --with PATH. "
+          "The isolated Python runner excludes site packages.", file=sys.stderr)
+    raise SystemExit(78)
+except SyntaxError as error:
+    if error.filename != entry:
+        raise
+    print(f"Fix the test syntax on line {error.lineno} before retrying.", file=sys.stderr)
+    raise SystemExit(78)
 sys.stdout.flush()
 os.write(1, marker.encode())
 "#,
@@ -201,11 +224,25 @@ os.write(1, marker.encode())
                 "-C",
             ])
             .arg(format!("linker={}", cc.display()))
-            .arg(entry)
+            .arg(&entry)
             .arg("-o")
             .arg(&bin);
         let built = capture(&mut rustc, 1, None).await?;
         if !built.passed {
+            let mut lines = built.output.lines();
+            while let Some(line) = lines.next() {
+                if line.starts_with("error[E0583]")
+                    && lines.next().is_some_and(|location| {
+                        location
+                            .trim_start()
+                            .starts_with(&format!("--> {}:", entry.display()))
+                    })
+                {
+                    bail!(
+                        "Check setup failed. {line}. Attach the missing module with /with PATH or --with PATH."
+                    );
+                }
+            }
             return Ok(built);
         }
         let mut runner = isolated(&work, &bin, &work, false);
@@ -242,6 +279,15 @@ mod tests {
         ] {
             let result = check(&file("math.rs", input), &tests).await?;
             assert_eq!(result.passed, expected, "{}", result.output);
+        }
+        Ok(())
+    }
+    #[tokio::test]
+    async fn source_errors_remain_repairable() -> Result<()> {
+        let checks = [file("checks.py", "import demo\nassert demo.value == 3")];
+        for code in ["value = ", "import missing_dependency\nvalue = 3"] {
+            let result = check(&file("demo.py", code), &checks).await?;
+            assert!(!result.passed);
         }
         Ok(())
     }

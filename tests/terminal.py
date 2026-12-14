@@ -41,6 +41,11 @@ class Endpoint(BaseHTTPRequestHandler):
     def do_POST(self):
         body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
         self.server.calls.append((self.path, body))
+        if hasattr(self.server, "change_file"):
+            self.server.change_file.write_text("# changed by the user\n")
+        if hasattr(self.server, "reject"):
+            self.send_error(self.server.reject)
+            return
         if self.path == "/v1/route":
             choice = self.server.choice
             if choice is None:
@@ -201,6 +206,26 @@ class Terminal(unittest.TestCase):
         for model in ["incomplete", "length"]:
             self.run_cli("--model", model, "answer", success=False)
 
+    def test_rate_limit_and_aborted_stream_do_not_retry_or_save_partial_history(self):
+        self.env["HOME"] = str(self.root.parent)
+        self.server.reject = 429
+        self.run_cli("@auto routed", success=False)
+        self.run_cli("solo", success=False)
+        self.assertEqual(
+            [path for path, _ in self.server.calls],
+            ["/v1/route", "/v1/chat/completions"],
+        )
+        del self.server.reject
+        self.run_cli(
+            "--session", "partial", "--model", "incomplete", "truncated", success=False
+        )
+        saved = json.loads(
+            (self.root.parent / ".totemcode" / "partial.json").read_text()
+        )
+        self.assertEqual(saved["state"]["history"], [])
+        self.assertEqual(saved["operation"], "idle")
+        self.assertEqual(len(self.server.calls), 3)
+
     @unittest.skipUnless(sys.platform == "darwin", "macOS verifier")
     def test_race_returns_verified_change_despite_stall_or_error(self):
         code = self.root / "maths.py"
@@ -243,6 +268,28 @@ class Terminal(unittest.TestCase):
             self.assertTrue(self.server.waiting.is_set())
             self.assertFalse(self.server.release.is_set())
             self.run_cli(*flags, "--team", "two,one", "bad", success=False)
+
+    def test_large_resume_reconciles_interrupted_apply_without_replay(self):
+        self.env["HOME"] = str(self.root.parent)
+        self.file.write_text("// padding\n" * 11000 + self.original)
+        args = ["--session", "large", "--file", self.file.name, "--edit", "fix"]
+        patch = self.run_cli(*args)
+        self.assertEqual(self.run_cli("--resume", "large", "--diff"), patch)
+        path = self.root.parent / ".totemcode" / "large.json"
+        data = json.loads(path.read_text())
+        self.assertEqual(data["operation"], "idle")
+        data["operation"] = "apply"
+        # Simulate a crash immediately after the atomic file replacement.
+        path.write_text(json.dumps(data))
+        self.file.write_text(data["state"]["proposal"]["revised"])
+        before = self.file.stat()
+        self.run_cli("--resume", "large", "--diff", success=False)
+        self.assertEqual(self.file.stat().st_ino, before.st_ino)
+        self.assertEqual(self.file.stat().st_mtime_ns, before.st_mtime_ns)
+        recovered = json.loads(path.read_text())
+        self.assertEqual(recovered["operation"], "idle")
+        self.assertIsNone(recovered["state"]["proposal"])
+        self.assertEqual(len(self.server.calls), 1)
 
     def test_resume_and_exclusive_lock_after_crash(self):
         self.env["HOME"] = str(self.root.parent)
@@ -340,6 +387,71 @@ class Terminal(unittest.TestCase):
         del self.env["TOTEMCODE_ROUTER_URL"]
         self.run_cli("@auto fix Rust")
         self.assertEqual(self.server.calls[-2][1]["model"], "personal")
+
+    @unittest.skipUnless(sys.platform == "darwin", "macOS verifier")
+    def test_broken_check_stops_before_routing_and_can_be_fixed(self):
+        (self.root / "maths.py").write_text(
+            "def add(left,right): return left - right\n"
+        )
+        checks = self.root / "checks.py"
+        flags = ["--file", "maths.py", "--test", "checks.py", "--solve", "@auto repair"]
+        checks.write_text("assert =\n")
+        self.run_cli(*flags, success=False)
+        (self.root / "checks.rs").write_text("mod missing;\n#[test] fn check() {}\n")
+        self.run_cli(
+            "--file",
+            "add.rs",
+            "--test",
+            "checks.rs",
+            "--solve",
+            "@auto repair",
+            success=False,
+        )
+        checks.write_text(
+            "from expected import total\nfrom maths import add\nassert add(2,3)==total\n"
+        )
+        dep = self.root / "expected.py"
+        dep.write_text("total=5\n")
+        self.run_cli(*flags, success=False)
+        self.assertEqual(self.server.calls, [])
+        master, proc, prompt = self.interactive()
+        prompt()
+        self.assertIn("Select /test", prompt("/with expected.py"))
+        prompt("/open maths.py")
+        prompt("/test checks.py")
+        self.assertIn("/with PATH", prompt("/check"))
+        self.assertIn("with · expected.py", prompt("/with expec\t"))
+        self.assertIn("already attached", prompt("/with expected.py"))
+        self.assertNotIn("with ·", prompt("/with clear"))
+        prompt("/with expected.py")
+        self.assertIn("left + right", prompt("/solve fix addition"))
+        self.assertEqual(len(self.server.calls), 1)
+        payload = json.loads(self.server.calls[0][1]["messages"][-1]["content"])
+        self.assertEqual(
+            [v["path"] for v in payload["checks"]], ["checks.py", "expected.py"]
+        )
+        self.assertIn("/apply or /discard", prompt("/with clear"))
+        dep.write_text("total=6\n")
+        self.assertIn("expected.py changed", prompt("/apply"))
+        self.quit(master, proc)
+
+    @unittest.skipUnless(sys.platform == "darwin", "macOS verifier")
+    def test_modified_inputs_stop_dispatch_and_retries(self):
+        code = self.root / "maths.py"
+        checks = self.root / "checks.py"
+        flags = ["--file", "maths.py", "--test", "checks.py", "--solve"]
+        code.write_text("def add(left,right): return left - right\n")
+        checks.write_text("from maths import add\nassert add(2,3)==5\n")
+        self.server.change_file = checks
+        self.run_cli(*flags, "@auto fix", success=False)
+        self.assertEqual([c[0] for c in self.server.calls], ["/v1/route"])
+        self.server.calls.clear()
+        checks.write_text("from maths import add\nassert add(2,3)==5\n")
+        self.server.change_file = code
+        self.server.retry = True
+        self.run_cli(*flags, "fix", success=False)
+        self.assertEqual(len(self.server.calls), 1)
+        self.assertEqual(code.read_text(), "# changed by the user\n")
 
     def test_no_silent_fallback(self):
         for agent, abstained in [(None, True), ("unknown", False), ("rust", True)]:
@@ -530,6 +642,23 @@ else:
         self.assertFalse(pref.exists())
         self.quit(master, proc)
         self.assertEqual(self.server.calls, [("/v1/models", None)])
+
+    def test_search_caps_results_and_completes_local_paths(self):
+        subprocess.run(["git", "init", "-q"], cwd=self.root, check=True)
+        for i in range(36):
+            (self.root / f"module {i:02d}.rs").write_text("// common phrase\n")
+        subprocess.run(["git", "add", "--", "*.rs"], cwd=self.root, check=True)
+        master, proc, prompt = self.interactive()
+        prompt()
+        self.assertIn("Attached module 02.rs", prompt("/open module 02\t"))
+        self.assertIn("test · add.rs", prompt("/test ad\t"))
+        out = prompt("/find common phrase")
+        self.assertIn("#30  module 29.rs", out)
+        self.assertNotIn("#31", out)
+        self.assertIn("No matching result", prompt("/open #31"))
+        self.assertIn("Attached module 29.rs", prompt("/open #30"))
+        self.assertEqual(self.server.calls, [])
+        self.quit(master, proc)
 
     def test_numbered_search_and_pending_review(self):
         subprocess.run(["git", "init", "-q"], cwd=self.root, check=True)

@@ -39,7 +39,7 @@ To install the command for use in other projects, run `cargo install --path . --
 - Select `codex` or `codex:MODEL_ID` for an ephemeral read-only Codex request in an empty temporary directory. Responses are buffered. The CLI uses low reasoning effort and a five-minute deadline. Requests use your account and may incur charges.
 - For an OpenAI-compatible server, set `TOTEMCODE_BASE_URL` to the API root including `/v1` and `TOTEMCODE_MODEL` to its model ID. The default endpoint is local Ollama at `http://127.0.0.1:11434/v1`. Use `/model` to list HTTP models and `/model NAME` to switch. Supply `TOTEMCODE_API_KEY` through a secret manager if needed and explicitly set the base URL. Use HTTPS outside loopback. HTTP chat supports streaming, with a five-minute read timeout and a 30-minute request limit.
 - Type `/default` to remember the current model on this computer. TotemCode stores the model ID and a hash of the server URL in `~/.totemcode/default-model`. The preference only applies to new interactive sessions on the same endpoint. Explicit model flags, environment settings and resumed sessions take precedence. Use `/default clear` to forget it.
-- Tab completes commands and agent names. Up and down recall prompts from this process only. A leading space omits an entry from keyboard history. Named checkpoints can still retain the conversation.
+- Tab completes commands, agent names and local paths for `/open`, `/test` and `/with`. Up and down recall prompts from this process only. A leading space omits an entry from keyboard history. Named checkpoints can still retain the conversation.
 - Use `/help` for commands, `/status` to check your settings, Ctrl+C to interrupt a turn and `/quit` to exit. A remote request may keep running after a local interruption. No model is downloaded or started.
 
 ## Repair a bug
@@ -69,9 +69,11 @@ For interactive review in your own project, start `"$TC" --model codex` in its r
 /check
 ```
 
-1. TotemCode runs the original check. If it passes, the run stops before contacting a model.
+If the check imports a local helper, use `/with helpers.py` after `/test`. You can add up to six supporting files. List them with `/status` and remove them with `/with clear`. Selecting a new test clears the previous helpers. Review the list before running `/solve`, which shares these files with the worker.
+
+1. TotemCode runs the original check. If it passes, the run stops before contacting a model. Missing modules directly referenced by the test entry point and syntax errors in a Python test also stop the run. Import and syntax errors in the selected source remain eligible for repair.
 2. The selected model receives the task, selected source, check, supporting files and failure output. It gets at most two attempts, including feedback on the first rejected edit or failing test.
-3. Each attempt uses a fresh temporary copy. Only a passing proposal appears for review. Inspect the change for correctness beyond the supplied tests.
+3. Each attempt uses a fresh temporary copy. TotemCode checks whether the source or test inputs changed after routing and before retrying. Only a passing proposal appears for review. Inspect the change for correctness beyond the supplied tests.
 4. Use `/apply` to write or `/discard` to drop it. TotemCode rechecks the source, test and supporting files for changes before writing. Resolve a pending change before switching files. Switching to a different file clears the current checks.
 
 **Check scope.** The verifier uses macOS `sandbox-exec` with a clean environment, restricted file access, network disabled, a 30-second deadline and a 64 KiB limit per output stream. Use trusted projects and toolchains. It supports standalone Python scripts that execute their assertions at top level and return normally, or Rust test files compiled with `rustc --test` that import the source with e.g. `mod maths;`. Python uses isolated mode without site packages. There is no pytest discovery, Cargo dependency resolution or general project command runner. The model cannot select a shell command. The verifier runs proposed code, so use normal review precautions.
@@ -87,7 +89,7 @@ Explain how the compact logo is selected.
 /discard
 ```
 
-`/find` searches tracked files with Git and lists up to 30 filenames locally. Use `/open #1` or `/test #2` to pick a numbered result. `/edit` produces an untested proposal. A one-shot edit also prints a patch for review. A prompt from stdin is treated as data, including a leading agent mention.
+`/find` searches tracked files with Git and lists up to 30 filenames locally. Use `/open #1`, `/test #2` or `/with #3` to pick a numbered result. Narrow the search to see matches beyond the first 30. `/edit` produces an untested proposal. A one-shot edit also prints a patch for review. A prompt from stdin is treated as data, including a leading agent mention.
 
 ```sh
 "$TC" --model codex --file src/lib.rs "Explain the width thresholds"

@@ -6,10 +6,24 @@ A routine task should use a single model. Extra calls should answer a specific q
 
 1. **Reproduce more bugs.** Extend the standalone macOS verifier to additional sandboxed environments and project test runners. Keep a clean copy of the original tests. Distinguish a code failure from a missing toolchain, an interrupted run and an empty test suite.
 2. **Review changes across files.** Let the developer approve a set of input and output paths. Verify the combined diff in a fresh copy. A stale input must block the entire change and leave local work intact.
-3. **Keep long requests responsive.** Test a delayed first token, a dropped connection, a rate limit and a crash during apply. Show what finished, what was interrupted and whether the provider may still be running. Require a deliberate retry for any action that could repeat a write or incur a charge.
+3. **Keep long requests responsive.** Extend coverage for delayed first tokens and rate limits. Keep tests for interrupted streams and recovery after a file replacement. Show what finished, what was interrupted and whether the provider may still be running. Require a deliberate retry for any action that could repeat a write or incur a charge.
 4. **Measure when delegation helps.** Compare the solo model, one specialist and two independent proposals on the same tasks and budget. Report extra calls, elapsed time, wrong assignments and regression failures. Keep delegation opt-in.
 
-## Release build measurements
+## Streaming and session recovery
+
+On 13 December 2026, a second [local comparison](../tests/latency.py) alternated the release build at `d020395` with the build that buffers checkpoint I/O and parses stream fields directly. Each binary had three warm-ups and 50 measured runs on the same Mac. The large-file case restores a pending edit and checks its diff byte for byte. The HTTP fixture runs on loopback without model inference.
+
+| Local task | Previous median | Updated median | Previous p95 | Updated p95 |
+| --- | ---: | ---: | ---: | ---: |
+| First prompt | 3.41 ms | 3.08 ms | 7.88 ms | 3.82 ms |
+| 6,000 events without session storage | 3.92 ms | 1.97 ms | 5.04 ms | 2.23 ms |
+| 6,000 events with session storage | 15.53 ms | 12.88 ms | 18.89 ms | 15.56 ms |
+| Propose and save a 120 KiB edit | 33.07 ms | 17.35 ms | 39.40 ms | 20.93 ms |
+| Resume and print that diff | 112.63 ms | 3.80 ms | 120.30 ms | 6.29 ms |
+
+Startup and disk timing vary with system load. Compare builds within a single run. The saved session still uses an exclusive lock, an atomic replacement and file and directory synchronization.
+
+## Initial release build measurements
 
 On 13 December 2026, [the latency test](../tests/latency.py) alternated the initial release build at `30bc0ee` with the updated release build on the same Mac. Each column uses 50 samples after three warm-ups per binary, with an 82-column pseudo-terminal and a preselected model. The loopback stream delivers 6,000 one-character events. Its timing includes two durable session checkpoints and terminal output. These measurements exclude model inference.
 

@@ -10,7 +10,7 @@ use sha2::{Digest, Sha256};
 use std::{
     env,
     fs::{self, File},
-    io::Write,
+    io::{BufWriter, Read, Write},
     path::{Path, PathBuf},
 };
 
@@ -93,14 +93,12 @@ impl Journal {
             .truncate(false)
             .open(lock_path)?;
         lock.try_lock().context("Session already active")?;
-        let mut needs_save = !resume;
+        // The caller checkpoints a new session immediately before its first
+        // operation. Only interrupted sessions need a repair write on open.
+        let mut needs_save = false;
         if resume {
-            let file = File::open(&path).context("Session missing")?;
-            ensure!(
-                file.metadata()?.len() <= 12_000_000,
-                "Session exceeds size limit"
-            );
-            let record: Record<State> = serde_json::from_reader(file).context("Invalid session")?;
+            let data = read_bounded(&path, 12_000_000).context("Cannot read session")?;
+            let record: Record<State> = serde_json::from_slice(&data).context("Invalid session")?;
             ensure!(
                 record.binding == binding,
                 "Workspace, provider or agent profiles changed. Open a new session."
@@ -188,11 +186,29 @@ fn ensure_private(dir: &Path, create: bool) -> Result<()> {
     Ok(())
 }
 
+fn read_bounded(path: &Path, limit: u64) -> Result<Vec<u8>> {
+    let meta = path.symlink_metadata()?;
+    ensure!(
+        meta.is_file() && meta.len() <= limit,
+        "Invalid or oversized settings file"
+    );
+    let mut data = Vec::with_capacity(meta.len() as usize);
+    File::open(path)?.take(limit + 1).read_to_end(&mut data)?;
+    ensure!(
+        data.len() as u64 <= limit,
+        "Settings file exceeds size limit"
+    );
+    Ok(data)
+}
+
 fn write_private(path: &Path, value: &impl Serialize) -> Result<()> {
     let dir = path.parent().unwrap();
     let mut tmp = tempfile::NamedTempFile::new_in(dir)?;
-    serde_json::to_writer(&mut tmp, value)?;
-    tmp.flush()?;
+    {
+        let mut writer = BufWriter::new(&mut tmp);
+        serde_json::to_writer(&mut writer, value)?;
+        writer.flush()?;
+    }
     tmp.as_file().sync_all()?;
     tmp.persist(path)?;
     #[cfg(unix)]
@@ -217,13 +233,8 @@ pub fn default_model(base: &str) -> Result<Option<String>> {
     if !path.exists() {
         return Ok(None);
     }
-    let meta = path.symlink_metadata()?;
-    ensure!(
-        meta.is_file() && meta.len() < 8192,
-        "Invalid default model file"
-    );
-    let pref: Preference =
-        serde_json::from_reader(File::open(path)?).context("Invalid default model file")?;
+    let pref: Preference = serde_json::from_slice(&read_bounded(&path, 8191)?)
+        .context("Invalid default model file")?;
     ensure!(
         !pref.model.is_empty() && !pref.model.chars().any(char::is_control),
         "Invalid saved model"

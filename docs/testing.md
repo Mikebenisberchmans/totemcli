@@ -10,7 +10,7 @@ TC_BUILD=release python3 tests/terminal.py -v
 python3 tests/latency.py -n 50 target/release/totemcode
 ```
 
-The latency test measures startup, a saved session's `/status` command and a synthetic stream of 6,000 small events. To compare two binaries, give the script both paths. It alternates the order and discards three warm-ups.
+The latency test measures startup, a saved session's `/status` command and a synthetic stream of 6,000 small events with and without session storage. It also creates a proposed edit to a 120 KiB file and verifies that `--resume --diff` returns an identical patch. Saving includes process startup, a loopback model response, validating the edit and writing the checkpoint. Resuming includes process startup, loading the checkpoint, checking the base and printing the diff. To compare two binaries, give the script both paths. It alternates the order and discards three warm-ups.
 
 ## Live router evaluation
 

@@ -33,6 +33,10 @@ impl Job<'_> {
         );
         let mut data = json!({"task":self.task,"file":self.source,"checks":self.tests,"original_failure":self.failure});
         for attempt in 1..=2 {
+            if attempt > 1 {
+                self.source
+                    .validate_inputs(&self.session.root, &self.tests)?;
+            }
             eprintln!("  {name} · attempt {attempt}/2 · {}", clean(model));
             let answer = self
                 .session
@@ -46,6 +50,8 @@ impl Job<'_> {
                     false,
                 )
                 .await?;
+            self.source
+                .validate_inputs(&self.session.root, &self.tests)?;
             let diagnostic = match Proposal::new(self.source.clone(), &answer) {
                 Ok(proposal) => {
                     let revised = Source {
@@ -121,6 +127,7 @@ impl Session {
             !original.passed,
             "The original passes. No failure reproduced and no model called."
         );
+        source.validate_inputs(&self.root, &tests)?;
         eprintln!("  reproduced · original failed");
         let job = Job {
             session: self,
@@ -176,6 +183,9 @@ impl Session {
             change
         } else {
             let worker = self.select(pin, task).await?;
+            if pin == "@auto" {
+                job.source.validate_inputs(&self.root, &job.tests)?;
+            }
             job.candidate(worker).await?
         };
         best.checked = job.tests;

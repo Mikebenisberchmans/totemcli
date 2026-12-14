@@ -38,6 +38,7 @@ TotemCode    totemcode [--model NAME] [--file PATH] [--edit | --solve] [PROMPT]
   /route TASK      Show who would get the task
   /edit TASK       Propose one change to the attached file
   /test PATH       Select a Python or Rust regression test
+  /with PATH       Include a supporting file in checks and solves · /with clear
   /check           Run the test against the current file
   /team A,B        Compare two agents on /solve. Use /team solo to reset
   /race A,B        On /solve, take the first verified fix · /team solo to reset
@@ -181,7 +182,7 @@ impl Session {
                 self.matches.clear();
                 self.matches = workspace::find(arg).await?;
             }
-            "/open" | "/test" => {
+            "/open" | "/test" | "/with" => {
                 let path =
                     if let Some(n) = arg.strip_prefix('#').and_then(|n| n.parse::<usize>().ok()) {
                         n.checked_sub(1)
@@ -201,7 +202,28 @@ impl Session {
                         self.state.proposal.is_none(),
                         "Use /apply or /discard before switching tests."
                     );
-                    self.state.inputs = vec![Source::read(&self.root, &path)?.path];
+                    if action == "/test" {
+                        self.state.inputs = vec![Source::read(&self.root, &path)?.path];
+                    } else if arg == "clear" {
+                        self.state.inputs.truncate(1);
+                    } else {
+                        ensure!(
+                            !self.state.inputs.is_empty(),
+                            "Select /test PATH before adding dependencies."
+                        );
+                        ensure!(
+                            self.state.inputs.len() < 7,
+                            "At most six supporting files. Use /with clear to reset."
+                        );
+                        let file = Source::read(&self.root, &path)?;
+                        ensure!(
+                            !self.state.inputs.contains(&file.path)
+                                && self.state.file.as_ref() != Some(&file.path),
+                            "File already attached."
+                        );
+                        self.state.inputs.push(file.path);
+                        println!("  Supporting files are shared with the worker on /solve.");
+                    }
                     self.status();
                 }
             }
@@ -346,6 +368,7 @@ impl Session {
         let answer = self.provider.chat(model, messages, !edit).await?;
         if edit {
             let change = Proposal::new(source.context("No attached file")?, &answer)?;
+            change.validate_base(&self.root)?;
             print!("{}", change.preview());
             self.state.proposal = Some(change);
         } else if agent.is_none() {
@@ -497,6 +520,12 @@ async fn main() -> Result<()> {
         session.open(&path)?;
     }
     let resuming = named.as_ref().is_some_and(|(_, resume)| *resume);
+    if diff {
+        ensure!(
+            resuming && !edit && !solve && !check && prompt.is_empty(),
+            "Use --diff on its own with --resume NAME"
+        );
+    }
     let interactive = prompt.is_empty()
         && !edit
         && !solve
@@ -525,12 +554,11 @@ async fn main() -> Result<()> {
             &session.profiles,
             &mut session.state,
         )?);
+        if !resume && (interactive || check) {
+            session.checkpoint("idle")?;
+        }
     }
     if diff {
-        ensure!(
-            !edit && !solve && !check && prompt.is_empty(),
-            "Use --diff on its own with --resume"
-        );
         return session.command("/diff").await;
     }
     if check {
