@@ -3,7 +3,7 @@
 [![CI](https://github.com/brandontautuan/totemcli/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/brandontautuan/totemcli/actions/workflows/ci.yml) · [Contribute](CONTRIBUTING.md) · [Report a bug](https://github.com/brandontautuan/totemcli/issues/new?template=bug.yml) · [Request a feature](https://github.com/brandontautuan/totemcli/issues/new?template=feature.yml) · [Security](SECURITY.md)
 
 ```text
-  ✦  TotemCLI  v0.3.0
+  ✦  TotemCLI  v0.3.1
      ~/workspace
 
                                           ⢀⣀
@@ -223,6 +223,8 @@ How do I search in Finder?
 ```
 
 The first two requests can use the desktop. The last asks for an explanation. The initial chat request uses your normal context, model and routing settings. The agent can suggest an app. TotemCLI checks that choice against your original request. If the app is inferred, files or a proposal are attached, or a different worker requests access, review the app before any controls are shared. You can also choose an app from a local list. Scripts, edits, repairs, traces and image turns do not dispatch computer tools from model replies.
+
+With a source file open, name the app in your request, for example “inspect controls in Figma”. Keep its window visible. TotemCLI matches the name locally and asks before sharing controls. Press **Enter** to decline. If the matched third-party window changes while the agent is deciding, TotemCLI stops and asks you to retry.
 
 To go directly to the desktop, say “use my computer to …” or type `/computer do TASK`. This skips the initial chat request. If you say “use my computer and do it for me”, you can edit your last chat request before pressing Enter. A direct request to open an app needs no model call.
 

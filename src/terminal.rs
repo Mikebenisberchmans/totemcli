@@ -663,7 +663,19 @@ async fn run_desktop(
             exit.arm();
             eprintln!("  Desktop task stopped. Check the app for completed steps.");
         },
-        result=work=>if let Err(e)=result {eprintln!("  ! {}",clean(&format!("{e:#}")));}
+        result=work=>match result {
+            Ok(Some(answer)) if totemcli::styled() => {
+                let speaker = Speaker::new(session, model);
+                let title = speaker.heading("", None, totemcli::columns().saturating_sub(4));
+                println!("\n  {title}");
+                if let Err(e) = reply::block(&clean(&answer)) {
+                    eprintln!("  ! {e}");
+                }
+            }
+            Ok(Some(answer)) => println!("\n  {}", clean(&answer)),
+            Ok(None) => {}
+            Err(e) => eprintln!("  ! {}", clean(&format!("{e:#}"))),
+        }
     }
 }
 

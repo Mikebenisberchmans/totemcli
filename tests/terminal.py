@@ -2707,10 +2707,16 @@ else:
         ) + "\n\ndata: [DONE]\n\n"}
         master, proc, prompt = self.interactive("--file", "add.rs")
         prompt()
-        reply = prompt("keep the signature. handle i32 endpoints. no code in chat")
-        self.assertNotIn("Which app?", reply)
-        self.assertNotIn("computer tool", str(self.server.calls[-1]))
-        self.assertIn(envelope, reply)
+        for task in [
+            "keep the signature. handle i32 endpoints. no code in chat",
+            "inspect controls in src/main.rs",
+            "inspect controls in TotemMissingWindowExample",
+        ]:
+            reply = prompt(task)
+            self.assertNotIn("Which app?", reply)
+            self.assertNotIn("read this window", reply)
+            self.assertNotIn("computer tool", str(self.server.calls[-1]))
+            self.assertIn(envelope, reply)
         self.quit(master, proc)
 
     def test_streamed_tool_reply_requires_a_complete_interactive_request(self):

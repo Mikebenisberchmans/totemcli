@@ -1168,25 +1168,23 @@ impl Session {
         } else {
             self.state.model.as_str()
         };
+        let tools =
+            !edit && group.is_none() && self.interactive && !trace && self.images.is_empty();
+        let desktop = tools && cfg!(target_os = "macos") && self.mcp.is_none();
+        let attached = !files.is_empty() || self.focus().is_some();
+        let named_app = if desktop && attached {
+            computer::task::named_app(task)
+        } else {
+            None
+        };
         let output = if edit {
             system.push('\n');
             system.push_str(&solve::edit_format(&files));
             Output::Silent
-        } else if group.is_none()
-            && self.interactive
-            && !trace
-            && self.images.is_empty()
-            && let Some(link) = &self.mcp
-        {
+        } else if tools && let Some(link) = &self.mcp {
             system.push_str(&link.offer(task));
             Output::WithMcp
-        } else if group.is_none()
-            && cfg!(target_os = "macos")
-            && self.interactive
-            && !trace
-            && self.images.is_empty()
-            && (files.is_empty() && self.focus().is_none() || computer::task::names_app(task))
-        {
+        } else if desktop && (!attached || named_app.is_some()) {
             system.push_str(computer::task::OFFER);
             Output::WithTools
         } else {
@@ -1311,10 +1309,8 @@ impl Session {
                 app,
                 model: model.to_owned(),
                 task: task.to_owned(),
-                require_approval: !files.is_empty()
-                    || discussion.is_some()
-                    || self.state.proposal.is_some()
-                    || model != self.state.model,
+                named_app,
+                require_approval: self.state.proposal.is_some() || model != self.state.model,
             }));
         }
         let recipient = pooled_chat.then(|| turn.model(model).to_owned());

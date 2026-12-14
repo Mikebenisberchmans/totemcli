@@ -35,6 +35,13 @@ pub struct Invocation {
     pub model: String,
     pub task: String,
     pub require_approval: bool,
+    pub named_app: Option<NamedApp>,
+}
+
+// Kept on the host while the worker decides whether it needs the tool.
+pub struct NamedApp {
+    name: String,
+    window: Option<App>,
 }
 
 const STEPS: usize = 8;
@@ -93,6 +100,17 @@ pub fn request(line: &str) -> Option<&str> {
         })
 }
 
+const APP_LINKS: &[&str] = &["in", "using", "with", "on", "inside"];
+const APP_VERBS: &[&str] = &[
+    "open",
+    "search",
+    "inspect",
+    "start",
+    "launch",
+    "switch to",
+    "check",
+];
+
 fn mentions(goal: &str, name: &str) -> bool {
     let name = name.to_lowercase();
     if name.is_empty() {
@@ -106,25 +124,12 @@ fn mentions(goal: &str, name: &str) -> bool {
             || tail.starts_with([',', '.', '!', '?', ':', ';'])
                 && tail[1..].chars().next().is_none_or(char::is_whitespace))
             && (before.is_empty()
-                || [
-                    "in ",
-                    "using ",
-                    "with ",
-                    "on ",
-                    "open ",
-                    "check ",
-                    "search ",
-                    "inspect ",
-                    "start ",
-                    "launch ",
-                    "inside ",
-                    "switch to ",
-                ]
-                .iter()
-                .any(|p| {
-                    before
-                        .strip_suffix(p)
-                        .is_some_and(|s| s.is_empty() || s.ends_with(char::is_whitespace))
+                || before.strip_suffix(' ').is_some_and(|words| {
+                    APP_LINKS.iter().chain(APP_VERBS).any(|p| {
+                        words
+                            .strip_suffix(p)
+                            .is_some_and(|s| s.is_empty() || s.ends_with(char::is_whitespace))
+                    })
                 }))
     })
 }
@@ -167,10 +172,46 @@ fn target(goal: &str, apps: &[App]) -> Option<String> {
     }
 }
 
-// A coding turn should not enter the app picker on a model's initiative.
-// Match a desktop target in the current request without enumerating windows.
-pub fn names_app(goal: &str) -> bool {
-    target(goal, &[]).is_some()
+// With source attached, only the current user request can name the app.
+// Consult visible app metadata only for app-directed requests. No controls
+// are read here and the window list never goes to the worker.
+pub fn named_app(goal: &str) -> Option<NamedApp> {
+    resolve_app(goal, platform::apps)
+}
+
+fn resolve_app(goal: &str, visible: impl FnOnce() -> Result<Vec<App>>) -> Option<NamedApp> {
+    if goal.contains(['\n', '\r', '\x60']) {
+        return None;
+    }
+    if let Some(name) = target(goal, &[]) {
+        return Some(NamedApp { name, window: None });
+    }
+    let mut request = goal;
+    for prefix in [
+        "hey totem",
+        "please",
+        "can you",
+        "could you",
+        "how do I",
+        "please",
+    ] {
+        request = after(request, prefix).unwrap_or(request);
+    }
+    if !direct(request) {
+        return None;
+    }
+    let lower = request.to_lowercase();
+    if !lower
+        .split_whitespace()
+        .any(|word| APP_LINKS.contains(&word))
+        && !APP_VERBS.iter().any(|verb| after(request, verb).is_some())
+    {
+        return None;
+    }
+    let apps = visible().ok()?;
+    let name = target(goal, &apps)?;
+    let window = Some(find_app(apps, &name).ok()?);
+    Some(NamedApp { name, window })
 }
 
 fn open_only(goal: &str, name: &str) -> bool {
@@ -243,6 +284,16 @@ fn select_target(
     let Some(call) = invocation else {
         return Ok(named);
     };
+    if let Some(expected) = &call.named_app {
+        ensure!(
+            named.as_ref() == Some(&expected.name)
+                && expected
+                    .window
+                    .as_ref()
+                    .is_none_or(|app| apps.contains(app)),
+            "The requested app or window changed. Try again. No window was shared."
+        );
+    }
     let suggestion = &call.app;
     let suggested = apps
         .iter()
@@ -255,6 +306,7 @@ fn select_target(
                     .any(|alias| alias.eq_ignore_ascii_case(suggestion))
         });
     if let Some(name) = &named
+        && call.named_app.is_none()
         && !call.require_approval
         && direct(goal)
         && (suggestion.is_empty() || suggested == Some(name.as_str()))
@@ -417,7 +469,7 @@ pub async fn run(
     model: &str,
     suggestion: Option<&Invocation>,
     ask: Prompt,
-) -> Result<()> {
+) -> Result<Option<String>> {
     let goal = if [
         "",
         "do it",
@@ -446,7 +498,7 @@ pub async fn run(
     let (app, open_only) = choose(&goal, suggestion, model, ask).await?;
     if open_only {
         println!("  {} has a visible window.", one_line(&app.name));
-        return Ok(());
+        return Ok(None);
     }
     ensure!(!model.is_empty(), "Choose a model with /model first.");
     println!(
@@ -486,8 +538,7 @@ pub async fn run(
                 if steps.is_empty() {
                     println!("  Inspected {} · no actions taken", one_line(&app.name));
                 }
-                println!("\n  {}", clean(&answer));
-                return Ok(());
+                return Ok(Some(answer));
             }
             Step::Blocked { blocked } => bail!("Stopped · {}", one_line(&blocked)),
             Step::Action(a) => a,
@@ -515,7 +566,7 @@ pub async fn run(
             )?;
             if !allowed(&decision) {
                 println!("  Stopped. That action was not performed.");
-                return Ok(());
+                return Ok(None);
             }
         }
         // Allow an already waiting cancellation to win before touching the app.
@@ -588,6 +639,7 @@ mod tests {
             model: "codex".into(),
             task: "Find budget in Finder".into(),
             require_approval: false,
+            named_app: None,
         };
         let deny: Prompt = |_, _| Ok("n".into());
         assert_eq!(
@@ -616,6 +668,94 @@ mod tests {
             .as_deref(),
             Some("Finder")
         );
+    }
+
+    #[test]
+    fn coding_turn_matches_only_a_named_visible_app() {
+        let apps = || {
+            Ok(vec![
+                App {
+                    name: "Design Studio".into(),
+                    pid: 23,
+                    window: 42,
+                },
+                App {
+                    name: "Visual Studio Code".into(),
+                    pid: 34,
+                    window: 53,
+                },
+            ])
+        };
+        for (goal, expected) in [
+            ("inspect controls in DESIGN Studio", "Design Studio"),
+            (
+                "How do I inspect controls in Design Studio?",
+                "Design Studio",
+            ),
+            (
+                "could you please click Preview in Design Studio?",
+                "Design Studio",
+            ),
+            ("search for demo in VS Code", "Visual Studio Code"),
+        ] {
+            assert_eq!(resolve_app(goal, apps).unwrap().name, expected);
+        }
+        for goal in [
+            "inspect controls in Design Studio.rs",
+            "inspect controls in Design Studios",
+            "inspect controls in Design Studio and in VS Code",
+            "inspect controls in Missing App",
+        ] {
+            assert!(resolve_app(goal, apps).is_none(), "{goal}");
+        }
+        let goal = "inspect controls in Design Studio";
+        assert!(resolve_app(goal, || bail!("offline")).is_none());
+        let no_lookup = || panic!("unexpected desktop lookup");
+        for goal in [
+            "keep the signature and fix the function",
+            "show me this diff",
+            "don't inspect controls in Design Studio",
+            "read this code\ninspect controls in Design Studio",
+            "explain how to inspect controls in Design Studio",
+        ] {
+            assert!(resolve_app(goal, no_lookup).is_none(), "{goal}");
+        }
+        assert_eq!(
+            resolve_app("open Chrome", no_lookup).unwrap().name,
+            "Google Chrome"
+        );
+    }
+
+    #[test]
+    fn attached_source_requires_consent_and_a_stable_window() {
+        let mut apps = vec![App {
+            name: "Design Studio".into(),
+            pid: 23,
+            window: 42,
+        }];
+        let goal = "inspect controls in Design Studio";
+        let mut call = Invocation {
+            app: "Design Studio".into(),
+            model: "codex".into(),
+            task: goal.into(),
+            require_approval: false,
+            named_app: resolve_app(goal, || Ok(apps.clone())),
+        };
+        let choose = |call: &Invocation, apps: &[App], ask| {
+            select_target(goal, apps, Some(call), &call.model, ask)
+        };
+        assert!(choose(&call, &apps, |_, _| Ok(String::new())).is_err());
+        call.app = "Mail".into();
+        let selected = choose(&call, &apps, |question, _| {
+            assert!(question.contains("Design Studio") && !question.contains("Mail"));
+            Ok("y".into())
+        })
+        .unwrap();
+        assert_eq!(selected.as_deref(), Some("Design Studio"));
+        let no_prompt: Prompt = |_, _| panic!("must not offer a substitute");
+        assert!(choose(&call, &[], no_prompt).is_err());
+        apps[0].window += 1;
+        assert!(choose(&call, &apps, no_prompt).is_err());
     }
 
     #[test]
