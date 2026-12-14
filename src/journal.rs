@@ -1,7 +1,7 @@
 //! Named sessions only. Keep a single locked, atomically replaced checkpoint.
 use crate::{
     provider::{Agent, Provider},
-    workspace::{Proposal, Source},
+    workspace::Proposal,
 };
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
@@ -18,12 +18,39 @@ use std::{
 pub struct State {
     pub model: String,
     pub file: Option<String>,
+    #[serde(default)]
+    pub added: Vec<String>,
     pub proposal: Option<Proposal>,
     pub history: Vec<Value>,
     pub inputs: Vec<String>,
     pub team: Vec<String>,
     #[serde(default)]
     pub race: bool,
+}
+
+impl State {
+    pub fn editable(&self, path: &str) -> bool {
+        self.file
+            .iter()
+            .chain(&self.added)
+            .any(|p| Path::new(p) == Path::new(path))
+    }
+
+    pub fn input(&self, path: &str) -> bool {
+        self.inputs.iter().any(|p| Path::new(p) == Path::new(path))
+    }
+
+    // Older clients must never restore just the first file of a pending group.
+    fn bound_to(&self, binding: &str) -> String {
+        if self.added.is_empty()
+            && !self.model.starts_with("cli:")
+            && !self.proposal.as_ref().is_some_and(|p| p.check_failed)
+        {
+            binding.to_owned()
+        } else {
+            format!("v2-{binding}")
+        }
+    }
 }
 
 #[derive(Serialize, Deserialize)]
@@ -100,14 +127,14 @@ impl Journal {
             let data = read_bounded(&path, 12_000_000).context("Cannot read session")?;
             let record: Record<State> = serde_json::from_slice(&data).context("Invalid session")?;
             ensure!(
-                record.binding == binding,
+                record.binding == record.state.bound_to(&binding),
                 "Workspace, provider or agent profiles changed. Open a new session."
             );
             *state = record.state;
             needs_save = record.operation != "idle";
             if record.operation == "apply"
                 && let Some(p) = &state.proposal
-                && Source::read(root, &p.source.path)?.text == p.revised
+                && p.already_applied(root)
             {
                 state.proposal = None;
                 state.history.clear();
@@ -122,7 +149,9 @@ impl Journal {
                 if p.validate_base(root).is_ok() {
                     eprintln!("  Pending proposal restored. Review with /diff.");
                 } else {
-                    eprintln!("  Saved patch is stale. Review or discard it before continuing.");
+                    eprintln!(
+                        "  Saved patch is stale. Check each file against /diff before continuing."
+                    );
                 }
             }
         } else {
@@ -146,7 +175,7 @@ impl Journal {
         write_private(
             &self.path,
             &Record {
-                binding: self.binding.clone(),
+                binding: state.bound_to(&self.binding),
                 operation: operation.into(),
                 state,
             },
@@ -223,6 +252,12 @@ struct Preference {
     endpoint: String,
 }
 
+fn preference_endpoint(base: &str, model: &str) -> String {
+    // Prevent a previous client interpreting a newly supported CLI as an HTTP model.
+    let prefix = if model.starts_with("cli:") { "v2-" } else { "" };
+    format!("{prefix}{:x}", Sha256::digest(base))
+}
+
 pub fn default_model(base: &str) -> Result<Option<String>> {
     let dir = private_dir()?;
     if !dir.exists() {
@@ -239,7 +274,7 @@ pub fn default_model(base: &str) -> Result<Option<String>> {
         !pref.model.is_empty() && !pref.model.chars().any(char::is_control),
         "Invalid saved model"
     );
-    Ok((pref.endpoint == format!("{:x}", Sha256::digest(base))).then_some(pref.model))
+    Ok((pref.endpoint == preference_endpoint(base, &pref.model)).then_some(pref.model))
 }
 
 pub fn set_default(base: &str, model: Option<&str>) -> Result<()> {
@@ -255,7 +290,7 @@ pub fn set_default(base: &str, model: Option<&str>) -> Result<()> {
         write_private(
             &path,
             &Preference {
-                endpoint: format!("{:x}", Sha256::digest(base)),
+                endpoint: preference_endpoint(base, model),
                 model: model.to_owned(),
             },
         )?;

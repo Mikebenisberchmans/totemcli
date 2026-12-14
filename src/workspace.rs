@@ -129,8 +129,11 @@ pub struct Source {
 }
 
 impl Source {
-    pub fn validate_inputs(&self, root: &Path, inputs: &[Source]) -> Result<()> {
-        for input in std::iter::once(self).chain(inputs) {
+    pub fn validate_inputs<'a>(
+        root: &Path,
+        inputs: impl IntoIterator<Item = &'a Source>,
+    ) -> Result<()> {
+        for input in inputs {
             ensure!(
                 Self::read(root, &input.path)?.text == input.text,
                 "{} changed during this run. Review the latest file and try again.",
@@ -176,29 +179,43 @@ impl Source {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Edit {
+    file: Option<usize>,
     before: String,
     after: String,
 }
 
-#[derive(Serialize, Deserialize)]
-pub struct Proposal {
-    pub source: Source,
-    pub revised: String,
-    #[serde(default)]
-    pub checked: Vec<Source>,
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Edits {
+    edits: Vec<Edit>,
 }
 
-impl Proposal {
-    pub fn new(source: Source, answer: &str) -> Result<Self> {
-        let answer = answer.trim();
-        let answer = answer
-            .strip_prefix("```json")
-            .and_then(|s| s.strip_suffix("```"))
-            .unwrap_or(answer);
+#[derive(Serialize, Deserialize)]
+struct Change {
+    source: Source,
+    revised: String,
+}
+
+#[derive(Serialize, Deserialize)]
+pub struct Proposal {
+    // Keep the original single-file checkpoint representation.
+    #[serde(flatten)]
+    first: Change,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    others: Vec<Change>,
+    #[serde(default)]
+    pub checked: Vec<Source>,
+    #[serde(default)]
+    pub check_failed: bool,
+}
+
+impl Change {
+    fn replacement(source: &Source, edit: Edit) -> Result<String> {
         let Edit {
             mut before,
             mut after,
-        } = serde_json::from_str(answer).context("Expected one JSON edit with before and after")?;
+            ..
+        } = edit;
         ensure!(
             !before.is_empty() && before != after,
             "Empty or unchanged proposal"
@@ -231,14 +248,10 @@ impl Proposal {
                 "Cannot safely display this edit"
             );
         }
-        Ok(Self {
-            source,
-            revised,
-            checked: vec![],
-        })
+        Ok(revised)
     }
 
-    pub fn preview(&self) -> String {
+    fn preview(&self) -> String {
         let old: Vec<_> = self.source.text.split_inclusive('\n').collect();
         let new: Vec<_> = self.revised.split_inclusive('\n').collect();
         let prefix = old.iter().zip(&new).take_while(|(a, b)| a == b).count();
@@ -276,21 +289,162 @@ impl Proposal {
         result
     }
 
+    fn stage(&self, root: &Path, text: &str) -> Result<tempfile::NamedTempFile> {
+        let path = root.join(&self.source.path);
+        let metadata = path.symlink_metadata()?;
+        let mode = metadata.permissions();
+        ensure!(
+            metadata.is_file() && !mode.readonly(),
+            "Cannot replace {}",
+            self.source.path
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            ensure!(metadata.nlink() == 1, "Cannot safely replace a hard link");
+        }
+        let mut temp = tempfile::NamedTempFile::new_in(path.parent().unwrap())?;
+        temp.write_all(text.as_bytes())?;
+        temp.as_file().set_permissions(mode)?;
+        temp.as_file().sync_all()?;
+        Ok(temp)
+    }
+
+    fn restore(&self, root: &Path) -> Result<()> {
+        let original = self.stage(root, &self.source.text)?;
+        ensure!(
+            Source::read(root, &self.source.path)?.text == self.revised,
+            "Concurrent edit"
+        );
+        original.persist(root.join(&self.source.path))?;
+        Ok(())
+    }
+}
+
+impl Proposal {
+    pub fn new(files: &[Source], answer: &str) -> Result<Self> {
+        ensure!(!files.is_empty(), "Select a source file");
+        let answer = answer.trim();
+        let answer = answer
+            .strip_prefix("```json")
+            .and_then(|s| s.strip_suffix("```"))
+            .unwrap_or(answer);
+        let edits = if files.len() == 1 {
+            vec![
+                serde_json::from_str::<Edit>(answer)
+                    .context("Expected one JSON edit with before and after")?,
+            ]
+        } else {
+            serde_json::from_str::<Edits>(answer)
+                .context("Expected an edits array with file, before and after")?
+                .edits
+        };
+        ensure!(
+            !edits.is_empty() && edits.len() <= files.len(),
+            "Supply one edit per changed file"
+        );
+        let mut replacements: Vec<Option<String>> = vec![None; files.len()];
+        for edit in edits {
+            let number = edit.file.unwrap_or(if files.len() == 1 { 1 } else { 0 });
+            ensure!(
+                (1..=files.len()).contains(&number),
+                "Choose a supplied file number"
+            );
+            let slot = &mut replacements[number - 1];
+            ensure!(slot.is_none(), "Duplicate edit for file {number}");
+            *slot = Some(
+                Change::replacement(&files[number - 1], edit)
+                    .with_context(|| format!("Invalid replacement for file {number}"))?,
+            );
+        }
+        let mut changes = files
+            .iter()
+            .zip(replacements)
+            .map(|(source, replacement)| Change {
+                source: source.clone(),
+                revised: replacement.unwrap_or_else(|| source.text.clone()),
+            });
+        Ok(Self {
+            first: changes.next().unwrap(),
+            others: changes.collect(),
+            checked: vec![],
+            check_failed: false,
+        })
+    }
+
+    fn files(&self) -> impl Iterator<Item = &Change> {
+        std::iter::once(&self.first).chain(&self.others)
+    }
+
+    fn changed(&self) -> impl Iterator<Item = &Change> {
+        self.files().filter(|f| f.source.text != f.revised)
+    }
+
+    pub fn revised(&self) -> Vec<Source> {
+        self.files()
+            .map(|f| Source {
+                path: f.source.path.clone(),
+                text: f.revised.clone(),
+            })
+            .collect()
+    }
+
+    pub fn preview(&self) -> String {
+        self.changed().map(Change::preview).collect()
+    }
+
+    pub fn already_applied(&self, root: &Path) -> bool {
+        self.changed().all(|f| {
+            Source::read(root, &f.source.path).is_ok_and(|source| source.text == f.revised)
+        })
+    }
+
     pub fn validate_base(&self, root: &Path) -> Result<()> {
-        self.source.validate_inputs(root, &self.checked)
+        Source::validate_inputs(root, self.files().map(|f| &f.source).chain(&self.checked))
     }
 
     pub fn apply(&self, root: &Path) -> Result<()> {
+        ensure!(
+            !self.check_failed,
+            "The pending test failed. Retry /check pending or /discard this patch."
+        );
         self.validate_base(root)?;
-        let path = root.join(&self.source.path);
-        let mode = path.metadata()?.permissions();
-        ensure!(!mode.readonly(), "File is read-only");
-        let mut temp = tempfile::NamedTempFile::new_in(path.parent().unwrap())?;
-        temp.write_all(self.revised.as_bytes())?;
-        temp.as_file().set_permissions(mode)?;
-        temp.as_file().sync_all()?;
+        // Prepare every replacement before changing any file. Each rename is
+        // atomic. A whole group of renames is not a filesystem transaction.
+        let staged = self
+            .changed()
+            .map(|f| Ok((f, f.stage(root, &f.revised)?)))
+            .collect::<Result<Vec<_>>>()?;
         self.validate_base(root)?;
-        temp.persist(path)?;
+        Self::commit_staged(root, staged)
+    }
+
+    fn commit_staged(root: &Path, staged: Vec<(&Change, tempfile::NamedTempFile)>) -> Result<()> {
+        let mut written: Vec<&Change> = vec![];
+        for (file, temp) in staged {
+            let result = (|| -> Result<()> {
+                if !written.is_empty() {
+                    Source::validate_inputs(root, [&file.source])?;
+                }
+                temp.persist(root.join(&file.source.path))?;
+                Ok(())
+            })();
+            if let Err(error) = result {
+                let conflicts: Vec<_> = written
+                    .into_iter()
+                    .rev()
+                    .filter(|f| f.restore(root).is_err())
+                    .map(|f| f.source.path.as_str())
+                    .collect();
+                ensure!(
+                    conflicts.is_empty(),
+                    "Apply failed ({error}). Review these files manually: {}",
+                    conflicts.join(", ")
+                );
+                return Err(error.context("Apply failed. No changes retained."));
+            }
+            written.push(file);
+        }
         Ok(())
     }
 }
@@ -298,6 +452,53 @@ impl Proposal {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn multi_file_rejects_unknown_repeated_and_path_based_targets() {
+        let files = ["a.rs", "b.rs"].map(|p| Source {
+            path: p.into(),
+            text: "before".into(),
+        });
+        for edits in [
+            r#"[]"#,
+            r#"[{"file":0,"before":"before","after":"a"}]"#,
+            r#"[{"file":3,"before":"before","after":"a"}]"#,
+            r#"[{"file":1,"before":"before","after":"a","path":"outside"}]"#,
+            r#"[{"file":2,"before":"before","after":"a"},{"file":2,"before":"before","after":"b"}]"#,
+            r#"[{"file":1,"before":"before","after":"a"},{"file":2,"before":"missing","after":"b"}]"#,
+        ] {
+            assert!(Proposal::new(&files, &format!(r#"{{"edits":{edits}}}"#)).is_err());
+        }
+    }
+
+    #[test]
+    fn commit_rolls_back_an_earlier_change_and_preserves_a_concurrent_edit() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let root = tmp.path().canonicalize()?;
+        let files = ["a.rs", "b.rs"].map(|p| Source {
+            path: p.into(),
+            text: "old".into(),
+        });
+        for f in &files {
+            fs::write(root.join(&f.path), &f.text)?;
+        }
+        let proposal = Proposal::new(
+            &files,
+            r#"{"edits":[{"file":1,"before":"old","after":"A"},{"file":2,"before":"old","after":"B"}]}"#,
+        )?;
+        let staged = proposal
+            .changed()
+            .map(|f| Ok((f, f.stage(&root, &f.revised)?)))
+            .collect::<Result<Vec<_>>>()?;
+        proposal.validate_base(&root)?;
+        fs::write(root.join("b.rs"), "manual")?;
+        assert!(Proposal::commit_staged(&root, staged).is_err());
+        assert_eq!(fs::read_to_string(root.join("a.rs"))?, "old");
+        assert_eq!(fs::read_to_string(root.join("b.rs"))?, "manual");
+        fs::write(root.join("a.rs"), "newer")?;
+        assert!(proposal.first.restore(&root).is_err());
+        assert_eq!(fs::read_to_string(root.join("a.rs"))?, "newer");
+        Ok(())
+    }
     #[test]
     fn edit_is_explicit_unique_and_stale_safe() -> Result<()> {
         let tmp = tempfile::tempdir()?;
@@ -311,9 +512,9 @@ mod tests {
             r#"{"before":"one","after":"b","path":"oops"}"#,
             r#"{"before":"one","after":"\u001b[31m"}"#,
         ] {
-            assert!(Proposal::new(read(), invalid).is_err());
+            assert!(Proposal::new(&[read()], invalid).is_err());
         }
-        let proposal = Proposal::new(read(), r#"{"before":"one\n","after":"two\n"}"#)?;
+        let proposal = Proposal::new(&[read()], r#"{"before":"one\n","after":"two\n"}"#)?;
         assert!(proposal.preview().contains("-one\r\n+two"));
         assert_eq!(read().text, "aa\r\none\r\n");
         proposal.apply(&dir)?;
@@ -332,7 +533,7 @@ mod tests {
         fs::write(dir.join("calc.py"), "value = 1")?;
         fs::write(dir.join("checks.py"), "import calc\nassert calc.value == 2")?;
         let mut proposal = Proposal::new(
-            Source::read(&dir, "calc.py")?,
+            &[Source::read(&dir, "calc.py")?],
             r#"{"before":"1","after":"2"}"#,
         )?;
         proposal.checked.push(Source::read(&dir, "checks.py")?);

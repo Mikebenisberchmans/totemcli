@@ -52,6 +52,10 @@ class Endpoint(BaseHTTPRequestHandler):
                 choice = dict(agentId=body["candidates"][0]["id"], abstained=False)
             self.reply(json.dumps(choice))
             return
+        if hasattr(self.server, "edits"):
+            result = json.dumps({"edits": self.server.edits.pop(0)})
+            self.reply(json.dumps({"choices": [{"message": {"content": result}}]}))
+            return
         if (
             body["model"] == "totem-router-8b"
             or not body["stream"]
@@ -453,6 +457,209 @@ class Terminal(unittest.TestCase):
         self.assertEqual(len(self.server.calls), 1)
         self.assertEqual(code.read_text(), "# changed by the user\n")
 
+    @unittest.skipUnless(sys.platform == "darwin", "macOS verifier")
+    def test_check_pending_grades_preview_and_remembers_failure(self):
+        self.env["HOME"] = str(self.root.parent)
+        source = self.root / "maths.py"
+        source.write_text("def add(left,right): return left - right\n")
+        (self.root / "checks.py").write_text(
+            "from maths import add\nassert add(2,3)==5\n"
+        )
+        self.server.retry = True
+        master, proc, prompt = self.interactive(
+            "--session", "pending", "--file", "maths.py", "--test", "checks.py"
+        )
+        prompt()
+        self.assertIn("left * right", prompt("/edit fix"))
+        self.assertIn("Pending diff failed", prompt("/check pending"))
+        self.quit(master, proc)
+        master, proc, prompt = self.interactive("--resume", "pending")
+        self.assertIn("test failed", prompt())
+        self.assertIn("pending test failed", prompt("/apply"))
+        prompt("/discard")
+        self.assertIn("left + right", prompt("/edit fix"))
+        self.assertIn("Pending diff passed", prompt("/check pending"))
+        self.assertIn("Failed checks.py", prompt("/check"))
+        self.assertIn("left - right", source.read_text())
+        self.assertIn("Passed checks.py", prompt("/apply"))
+        self.assertIn("left + right", source.read_text())
+        self.assertEqual(len(self.server.calls), 2)
+        self.quit(master, proc)
+
+    @unittest.skipUnless(sys.platform == "darwin", "macOS verifier")
+    def test_multi_file_solve_verifies_combined_result_then_resumes_and_applies(self):
+        self.env["HOME"] = str(self.root.parent)
+        source = self.root / "maths.py"
+        second = self.root / "scale.py"
+        checks = self.root / "checks.py"
+        source.write_text("def add(left,right): return left - right\n")
+        second.write_text("factor=1\n")
+        checks.write_text(
+            "from maths import add\nfrom scale import factor\nassert add(2,3)==5\nassert factor==2\n"
+        )
+        first = dict(file=1, before="left - right", after="left + right")
+        other = dict(file=2, before="factor=1", after="factor=2")
+        # Attempt one only fixes the first file. Neither file may be written yet.
+        self.server.edits = [[first], [other, first]]
+        flags = ["--file", source.name, "--add", second.name, "--test", checks.name]
+        out = self.run_cli(
+            "--session", "bundle", *flags, "--solve", "@auto repair both"
+        )
+        self.assertIn("+++ b/maths.py", out)
+        self.assertIn("+++ b/scale.py", out)
+        self.assertIn("left - right", source.read_text())
+        self.assertEqual(second.read_text(), "factor=1\n")
+        self.assertEqual(len(self.server.calls), 3)
+        self.assertNotIn("files", self.server.calls[0][1])
+        payload = json.loads(self.server.calls[-1][1]["messages"][-1]["content"])
+        self.assertIn("retry", payload)
+        self.assertEqual(
+            [(f["file"], f["path"]) for f in payload["files"]],
+            [(1, "maths.py"), (2, "scale.py")],
+        )
+        self.assertEqual([f["path"] for f in payload["checks"]], ["checks.py"])
+        subprocess.run(
+            ["git", "apply", "--check", "-"],
+            input=out,
+            text=True,
+            cwd=self.root,
+            check=True,
+        )
+        self.assertEqual(self.run_cli("--resume", "bundle", "--diff"), out)
+        master, proc, prompt = self.interactive("--resume", "bundle")
+        self.assertIn("editable · scale.py", prompt())
+        self.assertIn("/apply or /discard", prompt("/add clear"))
+        second.write_text("factor=9\n")
+        self.assertIn("scale.py changed", prompt("/apply"))
+        self.assertIn("left - right", source.read_text())
+        second.write_text("factor=1\n")
+        self.assertIn("Applied", prompt("/apply"))
+        self.assertIn("left + right", source.read_text())
+        self.assertEqual(second.read_text(), "factor=2\n")
+        self.assertIn("Passed", prompt("/check"))
+        self.assertNotIn("editable ·", prompt("/add clear"))
+        self.quit(master, proc)
+        self.assertEqual(len(self.server.calls), 3)
+
+    def test_added_files_are_explicit_and_read_only_inputs_are_excluded(self):
+        other = self.root / "second.rs"
+        other.write_text("const VALUE:i32=2;\n")
+        self.run_cli("--file", "add.rs", "--add", "add.rs", "test", success=False)
+        self.run_cli(
+            "--file",
+            "add.rs",
+            "--add",
+            other.name,
+            "--test",
+            other.name,
+            "test",
+            success=False,
+        )
+        self.run_cli("--add", other.name, "test", success=False)
+        self.assertEqual(self.server.calls, [])
+        master, proc, prompt = self.interactive()
+        prompt()
+        self.assertIn("/open", prompt("/add second.rs"))
+        prompt("/open add.rs")
+        self.assertIn("Added second.rs", prompt("/add seco\t"))
+        self.server.edits = [[dict(file=2, before="=2", after="=3")]]
+        result = prompt("/edit update")
+        self.assertIn("+++ b/second.rs", result)
+        self.assertNotIn("+++ b/add.rs", result)
+        self.file.write_text("// local update\n")
+        self.assertIn("add.rs changed", prompt("/apply"))
+        self.assertIn("=2", other.read_text())
+        self.quit(master, proc)
+
+    def test_claude_cli_selection_and_account_isolation(self):
+        self.env["PATH"] = str(self.root.parent)
+        self.env["OPENAI_API_KEY"] = "fixture"
+        self.env["TOTEMCODE_ROUTER_KEY"] = "fixture"
+        self.env.pop("TOTEMCODE_MODEL")
+        exe = self.root.parent / "claude"
+        exe.write_text(
+            f"#!{sys.executable}\n"
+            + r"""
+import os,sys,json
+from pathlib import Path
+assert not list(Path.cwd().iterdir())
+assert not any(k.startswith(("TOTEMCODE_","OPENAI_")) for k in os.environ)
+for flag in ["--restricted","--safe-mode","--no-session-persistence","--strict-mcp-config","--print"]:
+    assert flag in sys.argv
+assert sys.argv[sys.argv.index("--tools")+1]==""
+assert sys.argv[sys.argv.index("--model")+1]=="sonnet"
+assert "fixture task" not in " ".join(sys.argv)
+turns=json.loads(sys.stdin.read().split("\n",1)[1])
+assert "fixture task" in turns[-1]["content"]
+print("adapter OK")
+"""
+        )
+        exe.chmod(0o700)
+        master, proc, prompt = self.interactive()
+        self.assertIn("1  Claude Code", prompt())
+        self.assertIn("Claude Code", prompt("1"))
+        self.quit(master, proc)
+        self.assertEqual(
+            self.run_cli("--model", "cli:claude:sonnet", "fixture task"), "adapter OK\n"
+        )
+        self.run_cli("--model", "cli:claude:--bad", "fixture task", success=False)
+        self.assertEqual(self.server.calls, [])
+        self.assertEqual(self.run_cli("--model", "claude", "HTTP model"), "ok ✓\n")
+        self.assertEqual(self.server.calls[-1][1]["model"], "claude")
+
+    @unittest.skipUnless(sys.platform == "darwin", "macOS verifier")
+    def test_direct_cli_pair_is_opt_in_and_excluded_from_auto(self):
+        self.env.pop("TOTEMCODE_AGENTS")
+        bin_dir = self.root.parent / "bin"
+        bin_dir.mkdir()
+        self.env["PATH"] = str(bin_dir)
+        (bin_dir / "python3").symlink_to(shutil.which("python3"))
+        for name in ("codex", "claude"):
+            exe = bin_dir / name
+            exe.write_text(
+                f"#!{sys.executable}\n"
+                + r"""
+import json,sys
+from pathlib import Path
+name=Path(sys.argv[0]).name
+turns=json.loads(sys.stdin.read().split("\n",1)[1])
+if "original_failure" in turns[-1]["content"]:
+    Path(sys.argv[0]).with_suffix(".called").touch()
+    print(json.dumps(dict(before="left - right",after="left + right")))
+else:
+    print(name)
+"""
+            )
+            exe.chmod(0o700)
+        self.assertEqual(self.run_cli("@claude review this"), "claude\n")
+        self.assertEqual(self.run_cli("@codex review this"), "codex\n")
+        self.assertFalse(self.server.calls)
+        self.run_cli("--route", "choose")
+        names = {a["id"] for a in self.server.calls[0][1]["candidates"]}
+        self.assertEqual(names, {"rust", "python", "review"})
+        self.server.choice = dict(agentId="claude", abstained=False)
+        self.run_cli("@auto choose", success=False)
+        (self.root / "maths.py").write_text(
+            "def add(left,right): return left - right\n"
+        )
+        (self.root / "checks.py").write_text(
+            "from maths import add\nassert add(3,2)==5\n"
+        )
+        diff = self.run_cli(
+            "--team",
+            "codex,claude",
+            "--file",
+            "maths.py",
+            "--test",
+            "checks.py",
+            "--solve",
+            "repair",
+        )
+        self.assertIn("left + right", diff)
+        self.assertTrue((bin_dir / "codex.called").is_file())
+        self.assertTrue((bin_dir / "claude.called").is_file())
+        self.assertEqual(len(self.server.calls), 2)
+
     def test_no_silent_fallback(self):
         for agent, abstained in [(None, True), ("unknown", False), ("rust", True)]:
             self.server.choice = dict(agentId=agent, abstained=abstained)
@@ -662,13 +869,17 @@ else:
 
     def test_numbered_search_and_pending_review(self):
         subprocess.run(["git", "init", "-q"], cwd=self.root, check=True)
-        subprocess.run(["git", "add", "--", "add.rs"], cwd=self.root, check=True)
+        (self.root / "tests.rs").write_text("// fn add\nmod add;\n")
+        subprocess.run(
+            ["git", "add", "--", "add.rs", "tests.rs"], cwd=self.root, check=True
+        )
         master, proc, prompt = self.interactive()
         prompt()
         self.assertIn("#1  add.rs", prompt("/find fn add"))
         self.assertIn("No matching result", prompt("/open #0"))
         self.assertIn("Attached add.rs", prompt("/open #1"))
-        self.assertIn("test · add.rs", prompt("/test #1"))
+        self.assertIn("already selected for editing", prompt("/test #1"))
+        self.assertIn("test · tests.rs", prompt("/test #2"))
         self.assertEqual(self.server.calls, [])
         self.assertIn("left + right", prompt("/edit fix"))
         self.assertIn("pending edit", prompt("/open #1"))

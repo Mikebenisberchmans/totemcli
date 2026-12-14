@@ -1,5 +1,5 @@
 //! Interactive-only state. Scripts never see menus, prompts or history.
-use crate::{HELP, Session, provider::clean, split};
+use crate::{HELP, Session, native::Adapter, provider::clean, split};
 use anyhow::{Result, ensure};
 use rustyline::{
     ColorMode, Config, Context, Editor, Helper, completion::Completer, error::ReadlineError,
@@ -31,7 +31,7 @@ impl Completer for Shortcuts {
     ) -> rustyline::Result<(usize, Vec<String>)> {
         let prefix = &line[..pos];
         let start = match prefix.split_once(' ') {
-            Some(("/open" | "/test" | "/with", rest)) if pos == line.len() => {
+            Some(("/open" | "/add" | "/test" | "/with", rest)) if pos == line.len() => {
                 return Ok((
                     pos - rest.len(),
                     crate::workspace::complete(&self.root, rest),
@@ -41,12 +41,20 @@ impl Completer for Shortcuts {
             _ => 0,
         };
         let word = &prefix[start..];
-        let matches = self
+        let mut matches: Vec<String> = self
             .words
             .iter()
             .filter(|s| !word.is_empty() && s.starts_with(word))
             .cloned()
             .collect();
+        if let Some(name) = word.strip_prefix('@') {
+            matches.extend(
+                crate::provider::direct_agents()
+                    .iter()
+                    .filter(|a| a.id.starts_with(name))
+                    .map(|a| format!("@{}", a.id)),
+            );
+        }
         Ok((start, matches))
     }
 }
@@ -74,22 +82,6 @@ fn editor(session: &Session) -> Result<Editor<Shortcuts, MemHistory>> {
     Ok(editor)
 }
 
-fn installed(name: &str) -> bool {
-    env::split_paths(&env::var_os("PATH").unwrap_or_default())
-        .filter(|dir| dir.is_absolute())
-        .any(|dir| {
-            let path = dir.join(name);
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                path.metadata()
-                    .is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
-            }
-            #[cfg(not(unix))]
-            path.is_file()
-        })
-}
-
 impl Session {
     pub fn status(&self) {
         let name = self
@@ -105,10 +97,9 @@ impl Session {
         } else {
             "pair"
         };
-        let provider = if model == "codex" || model.starts_with("codex:") {
-            "Codex CLI"
-        } else {
-            &self.provider.base
+        let provider = match Adapter::from_model(model) {
+            Some(cli) => cli.label(),
+            None => self.provider.base.as_str(),
         };
         let model = if model.is_empty() {
             "choose a model"
@@ -120,6 +111,9 @@ impl Session {
             "  {provider}  ·  {}",
             clean(self.state.file.as_deref().unwrap_or("no file attached"))
         );
+        for path in &self.state.added {
+            println!("  editable · {}", clean(path));
+        }
         if self.provider.router.is_some() {
             println!("  External router configured for @auto · regular prompts stay solo");
         }
@@ -132,17 +126,31 @@ impl Session {
         if !self.state.team.is_empty() {
             println!("  solve team · {}", self.state.team.join(", "));
         }
-        if self.state.proposal.is_some() {
-            println!("  Pending edit · /diff to review · /discard to drop");
+        if let Some(patch) = &self.state.proposal {
+            let status = if patch.check_failed {
+                "test failed"
+            } else if patch.checked.is_empty() {
+                "untested"
+            } else {
+                "test passed"
+            };
+            println!("  Pending edit · {status} · /diff to review · /discard to drop");
         }
     }
 
     // Listing local commands must not execute them or contact a provider.
     fn local_choices(&mut self) {
         self.choices.clear();
-        if installed("codex") {
-            self.choices.push("codex".into());
-            println!("  1  Codex CLI · uses your Codex account · /model codex");
+        for adapter in Adapter::ALL {
+            if adapter.executable().is_some() {
+                self.choices.push(adapter.id().into());
+                println!(
+                    "  {}  {} · /model {}",
+                    self.choices.len(),
+                    adapter.label(),
+                    adapter.id()
+                );
+            }
         }
     }
 
@@ -168,8 +176,7 @@ impl Session {
         for name in models {
             if name.trim().is_empty()
                 || name.chars().any(char::is_control)
-                || name == "codex"
-                || name.starts_with("codex:")
+                || Adapter::from_model(&name).is_some()
             {
                 continue;
             }
@@ -219,8 +226,12 @@ pub async fn run(mut session: Session) -> Result<()> {
         println!();
         session.local_choices();
         println!("  /model  Browse server models · /model NAME to choose directly");
-        if !session.choices.is_empty() {
-            println!("  Type 1 to select Codex. No prompt is sent until you ask.");
+        match session.choices.len() {
+            0 => {}
+            1 => println!("  Type 1 to use your existing CLI account. Calls may incur charges."),
+            _ => println!(
+                "  Type a number to use your existing CLI account. Calls may incur charges."
+            ),
         }
     }
     let mut editor = editor(&session)?;
@@ -269,7 +280,15 @@ pub async fn run(mut session: Session) -> Result<()> {
         let turn = !action.starts_with('/') || matches!(action, "/edit" | "/solve" | "/apply");
         let settings = matches!(
             action,
-            "/open" | "/test" | "/with" | "/team" | "/race" | "/clear" | "/close" | "/discard"
+            "/open"
+                | "/add"
+                | "/test"
+                | "/with"
+                | "/team"
+                | "/race"
+                | "/clear"
+                | "/close"
+                | "/discard"
         ) || (action == "/model" && !arg.is_empty());
         if turn {
             session.checkpoint(if action == "/apply" { "apply" } else { "turn" })?;
@@ -287,12 +306,18 @@ pub async fn run(mut session: Session) -> Result<()> {
             },
             result=session.command(line)=>Some(result),
         };
-        if turn || (settings && matches!(outcome, Some(Ok(())))) {
+        if turn
+            || (action == "/check" && arg == "pending")
+            || (settings && matches!(outcome, Some(Ok(()))))
+        {
             session.checkpoint("idle")?;
         }
         match outcome {
             Some(Err(err)) => eprintln!("  ! {}", clean(&format!("{err:#}"))),
             Some(Ok(())) if matches!(action, "/edit" | "/solve") => {
+                if action == "/edit" && !session.state.inputs.is_empty() {
+                    println!("  /check pending to test the proposed diff in isolation");
+                }
                 println!("  Review only · /apply to write · /discard to drop")
             }
             _ => {}

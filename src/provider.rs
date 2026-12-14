@@ -1,3 +1,4 @@
+use crate::native::Adapter;
 use anyhow::{Context, Result, bail, ensure};
 use reqwest::{Client, Response, Url};
 use serde::{Deserialize, Serialize};
@@ -5,11 +6,9 @@ use serde_json::{Value, json};
 use std::{
     env,
     io::{IsTerminal, Write},
-    process::Stdio,
     sync::LazyLock,
     time::Duration,
 };
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 pub const DEFAULT_BASE: &str = "http://127.0.0.1:11434/v1";
 const LIMIT: usize = 2_000_000;
@@ -143,13 +142,13 @@ impl Provider {
             !model.is_empty(),
             "Choose a model with /model NAME or set TOTEMCODE_MODEL"
         );
-        if model == "codex" || model.starts_with("codex:") {
+        if let Some(adapter) = Adapter::from_model(model) {
             let answer = tokio::time::timeout(
                 Duration::from_secs(300),
-                wait_for("Codex", native_codex(model, &messages)),
+                wait_for(adapter.label(), adapter.run(model, &messages, LIMIT)),
             )
             .await
-            .context("Codex timed out after five minutes")??;
+            .with_context(|| format!("{} timed out after five minutes", adapter.label()))??;
             if stream {
                 println!("{}", clean(&answer));
             }
@@ -225,84 +224,6 @@ impl Provider {
     }
 }
 
-// Use the CLI's own login and a disposable empty cwd. Send only the chosen context on stdin.
-async fn native_codex(model: &str, messages: &[Value]) -> Result<String> {
-    let dir = tempfile::tempdir()?;
-    let mut cmd = tokio::process::Command::new("codex");
-    cmd.args([
-        "exec",
-        "--ephemeral",
-        "--ignore-user-config",
-        "--skip-git-repo-check",
-        "--sandbox",
-        "read-only",
-        "--color",
-        "never",
-    ]);
-    for key in [
-        "features.shell_tool",
-        "features.unified_exec",
-        "features.hooks",
-        "features.multi_agent",
-        "features.multi_agent_v2",
-        "features.apps",
-        "features.plugins",
-        "features.memories",
-    ] {
-        cmd.arg("-c").arg(format!("{key}=false"));
-    }
-    cmd.args([
-        "-c",
-        "web_search=\"disabled\"",
-        "-c",
-        "project_doc_max_bytes=0",
-        "-c",
-        "model_reasoning_effort=\"low\"",
-    ]);
-    if let Some(id) = model.strip_prefix("codex:") {
-        ensure!(!id.is_empty(), "Expected a Codex model ID");
-        cmd.args(["--model", id]);
-    }
-    for (key, _) in env::vars_os() {
-        if key.to_string_lossy().starts_with("TOTEMCODE_") {
-            cmd.env_remove(key);
-        }
-    }
-    let mut child = cmd
-        .arg("-")
-        .current_dir(dir.path())
-        .kill_on_drop(true)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .context("Install the Codex CLI and sign in before selecting codex")?;
-    let input = format!(
-        "Respond to the final user turn of the following conversation. Follow the system turn. No tools. Return only the requested response.\n{}",
-        serde_json::to_string(messages)?
-    );
-    child
-        .stdin
-        .take()
-        .unwrap()
-        .write_all(input.as_bytes())
-        .await?;
-    let mut text = String::new();
-    child
-        .stdout
-        .take()
-        .unwrap()
-        .take((LIMIT + 1) as u64)
-        .read_to_string(&mut text)
-        .await?;
-    ensure!(text.len() <= LIMIT, "Codex output exceeded limit");
-    ensure!(
-        child.wait().await?.success() && !text.trim().is_empty(),
-        "Codex returned no usable reply. Check codex login status and model availability."
-    );
-    Ok(text.trim().to_owned())
-}
-
 #[derive(Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Agent {
@@ -332,6 +253,29 @@ impl Agent {
             &self.model
         }
     }
+}
+
+// Direct CLI aliases are deliberately excluded from @auto. A custom roster
+// defines all its own names, even when it is intentionally empty.
+pub fn direct_agents() -> &'static [Agent] {
+    static DIRECT: LazyLock<Vec<Agent>> = LazyLock::new(|| {
+        if env::var_os("TOTEMCODE_AGENTS").is_some() {
+            return Vec::new();
+        }
+        Adapter::ALL
+            .into_iter()
+            .filter(|adapter| adapter.executable().is_some())
+            .map(|adapter| Agent {
+                id: adapter.program().into(),
+                name: adapter.label().into(),
+                capabilities: vec!["coding and review".into()],
+                shared_context: None,
+                model: adapter.id().into(),
+                instructions: String::new(),
+            })
+            .collect()
+    });
+    &DIRECT
 }
 
 pub fn agents() -> Result<Vec<Agent>> {

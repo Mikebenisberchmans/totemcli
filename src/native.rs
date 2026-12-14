@@ -1,0 +1,180 @@
+//! Only explicit, built-in adapters can start a local CLI. No shell commands.
+use anyhow::{Context, Result, ensure};
+use serde_json::Value;
+use std::{env, path::PathBuf, process::Stdio};
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    process::Command,
+};
+
+#[derive(Clone, Copy)]
+pub enum Adapter {
+    Codex,
+    Claude,
+}
+
+impl Adapter {
+    pub const ALL: [Self; 2] = [Self::Codex, Self::Claude];
+
+    pub fn id(self) -> &'static str {
+        match self {
+            Self::Codex => "codex",
+            Self::Claude => "cli:claude",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Codex => "Codex CLI",
+            Self::Claude => "Claude Code",
+        }
+    }
+
+    pub fn from_model(model: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|a| {
+            model
+                .strip_prefix(a.id())
+                .is_some_and(|suffix| suffix.is_empty() || suffix.starts_with(':'))
+        })
+    }
+
+    pub fn program(self) -> &'static str {
+        match self {
+            Self::Codex => "codex",
+            Self::Claude => "claude",
+        }
+    }
+
+    pub fn executable(self) -> Option<PathBuf> {
+        let name = self.program();
+        env::split_paths(&env::var_os("PATH")?)
+            .filter(|dir| dir.is_absolute())
+            .map(|dir| dir.join(name))
+            .find(|path| {
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    path.metadata()
+                        .is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+                }
+                #[cfg(not(unix))]
+                path.is_file()
+            })
+    }
+
+    pub async fn run(self, model: &str, messages: &[Value], limit: usize) -> Result<String> {
+        let label = self.label();
+        let exe = self.executable().with_context(|| {
+            format!("Install {label} and sign in before selecting {}", self.id())
+        })?;
+        let mut cmd = Command::new(exe);
+        match self {
+            Self::Codex => configure_codex(&mut cmd),
+            Self::Claude => {
+                cmd.args([
+                    "--print",
+                    "--output-format",
+                    "text",
+                    "--restricted",
+                    "--safe-mode",
+                    "--tools",
+                    "",
+                    "--permission-mode",
+                    "dontAsk",
+                    "--no-chrome",
+                    "--disable-slash-commands",
+                    "--strict-mcp-config",
+                    "--no-session-persistence",
+                    "--system-prompt-snapshot",
+                    "off",
+                ]);
+            }
+        }
+        if let Some(id) = model[self.id().len()..].strip_prefix(':') {
+            ensure!(
+                !id.is_empty()
+                    && !id.starts_with('-')
+                    && !id.chars().any(|c| c.is_whitespace() || c.is_control()),
+                "Expected a valid {label} model ID"
+            );
+            cmd.args(["--model", id]);
+        }
+        if matches!(self, Self::Codex) {
+            cmd.arg("-");
+        }
+        for (key, _) in env::vars_os() {
+            let name = key.to_string_lossy();
+            let unrelated = match self {
+                Self::Codex => name.starts_with("ANTHROPIC_"),
+                Self::Claude => name.starts_with("OPENAI_") || name.starts_with("CODEX_"),
+            };
+            if unrelated
+                || name.starts_with("TOTEMCODE_")
+                || matches!(name.as_ref(), "PWD" | "OLDPWD")
+            {
+                cmd.env_remove(key);
+            }
+        }
+        let dir = tempfile::tempdir()?;
+        let mut child = cmd
+            .current_dir(dir.path())
+            .kill_on_drop(true)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .with_context(|| format!("Could not start {label}"))?;
+        let input = format!(
+            "Respond to the final user turn of the following conversation. Follow the system turn. No tools. Return only the requested response.\n{}",
+            serde_json::to_string(messages)?
+        );
+        let mut stdin = child.stdin.take().unwrap();
+        let mut stdout = child.stdout.take().unwrap().take((limit + 1) as u64);
+        let mut text = String::new();
+        // Some CLIs write output before consuming a large stdin payload.
+        tokio::try_join!(
+            async move { stdin.write_all(input.as_bytes()).await },
+            stdout.read_to_string(&mut text)
+        )
+        .with_context(|| format!("{label} input or output failed"))?;
+        ensure!(text.len() <= limit, "{label} output exceeded limit");
+        ensure!(
+            child.wait().await?.success() && !text.trim().is_empty(),
+            "{label} returned no usable reply. Check the installed version, login and model availability."
+        );
+        Ok(text.trim().to_owned())
+    }
+}
+
+fn configure_codex(cmd: &mut Command) {
+    cmd.args([
+        "exec",
+        "--ephemeral",
+        "--ignore-user-config",
+        "--skip-git-repo-check",
+        "--sandbox",
+        "read-only",
+        "--color",
+        "never",
+    ]);
+    for key in [
+        "features.shell_tool",
+        "features.unified_exec",
+        "features.hooks",
+        "features.multi_agent",
+        "features.multi_agent_v2",
+        "features.apps",
+        "features.plugins",
+        "features.memories",
+    ] {
+        cmd.arg("-c").arg(format!("{key}=false"));
+    }
+    cmd.args([
+        "-c",
+        "web_search=\"disabled\"",
+        "-c",
+        "project_doc_max_bytes=0",
+        "-c",
+        "model_reasoning_effort=\"low\"",
+    ]);
+}

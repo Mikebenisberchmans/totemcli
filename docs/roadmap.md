@@ -5,8 +5,8 @@ A routine task should use a single model. Extra calls should answer a specific q
 ## Next milestones
 
 1. **Reproduce more bugs.** Extend the standalone macOS verifier to additional sandboxed environments and project test runners. Keep a clean copy of the original tests. Distinguish a code failure from a missing toolchain, an interrupted run and an empty test suite.
-2. **Review changes across files.** Let the developer approve a set of input and output paths. Verify the combined diff in a fresh copy. A stale input must block the entire change and leave local work intact.
-3. **Keep long requests responsive.** Extend coverage for delayed first tokens and rate limits. Keep tests for interrupted streams and recovery after a file replacement. Show what finished, what was interrupted and whether the provider may still be running. Require a deliberate retry for any action that could repeat a write or incur a charge.
+2. **Recover from interrupted writes.** Combined verification, stale input checks and rollback on write errors cover groups of up to four selected source files. Add explicit per-file recovery options after power loss during a group of replacements.
+3. **Keep long requests responsive.** Extend coverage for delayed first tokens and long-running native workers. Keep tests for interrupted streams and recovery after a file replacement. Show what finished, what was interrupted and whether the provider may still be running. Require a deliberate retry for any action that could repeat a write or incur a charge.
 4. **Measure when delegation helps.** Compare the solo model, one specialist and two independent proposals on the same tasks and budget. Report extra calls, elapsed time, wrong assignments and regression failures. Keep delegation opt-in.
 
 ## Streaming and session recovery

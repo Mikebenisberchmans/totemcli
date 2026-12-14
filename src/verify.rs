@@ -127,22 +127,22 @@ async fn capture(cmd: &mut Command, fail_code: i32, completion: Option<&str>) ->
     })
 }
 
-pub async fn check(source: &Source, inputs: &[Source]) -> Result<Check> {
+pub async fn check(sources: &[Source], inputs: &[Source]) -> Result<Check> {
     ensure!(
         cfg!(target_os = "macos"),
         "Isolated test execution currently requires macOS"
     );
-    tokio::time::timeout(Duration::from_secs(30), run(source, inputs))
+    tokio::time::timeout(Duration::from_secs(30), run(sources, inputs))
         .await
         .context("Test exceeded 30 seconds")?
 }
 
-async fn run(source: &Source, inputs: &[Source]) -> Result<Check> {
+async fn run(sources: &[Source], inputs: &[Source]) -> Result<Check> {
     let test = inputs.first().context("Specify a test entry point")?;
     let dir = tempfile::tempdir()?;
     let work = dir.path().canonicalize()?;
     fs::create_dir(work.join(".build"))?;
-    for input in inputs.iter().chain([source]) {
+    for input in inputs.iter().chain(sources) {
         let path = work.join(&input.path);
         fs::create_dir_all(path.parent().unwrap())?;
         fs::File::create_new(&path)
@@ -277,7 +277,7 @@ mod tests {
             ("pub fn value()->i32{41}", false),
             ("pub fn value()->i32{42}", true),
         ] {
-            let result = check(&file("math.rs", input), &tests).await?;
+            let result = check(&[file("math.rs", input)], &tests).await?;
             assert_eq!(result.passed, expected, "{}", result.output);
         }
         Ok(())
@@ -286,7 +286,7 @@ mod tests {
     async fn source_errors_remain_repairable() -> Result<()> {
         let checks = [file("checks.py", "import demo\nassert demo.value == 3")];
         for code in ["value = ", "import missing_dependency\nvalue = 3"] {
-            let result = check(&file("demo.py", code), &checks).await?;
+            let result = check(&[file("demo.py", code)], &checks).await?;
             assert!(!result.passed);
         }
         Ok(())
@@ -294,7 +294,7 @@ mod tests {
     #[tokio::test]
     async fn early_python_exit_is_not_a_pass() {
         let checks = [file("checks.py", "import demo\nassert False")];
-        let result = check(&file("demo.py", "import os; os._exit(0)"), &checks).await;
+        let result = check(&[file("demo.py", "import os; os._exit(0)")], &checks).await;
         assert!(
             matches!(result, Err(e) if e.to_string().contains("before the check script completed"))
         );
@@ -316,7 +316,7 @@ for action in [lambda: open('{}'),lambda: open('checks.py','w'),lambda: socket.s
                 private.path().display()
             ),
         )];
-        let result = check(&file("calc.py", "value=42"), &tests).await?;
+        let result = check(&[file("calc.py", "value=42")], &tests).await?;
         assert!(result.passed, "{}", result.output);
         Ok(())
     }

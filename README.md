@@ -30,16 +30,17 @@ TC="$PWD/target/release/totemcode"
 "$TC" --help
 ```
 
-Start `"$TC"`. If Codex is detected, type `1` to choose it. Otherwise type `/model` to browse server models, then enter a listed number. You can also type `/model NAME` directly. Startup never runs Codex or contacts a model server. A normal prompt uses one model. Routing and parallel workers are opt-in.
+Start `"$TC"`. Select an installed Codex CLI or Claude Code by typing its displayed number. Type `/model` to browse server models. You can also type `/model NAME` directly. Startup only checks which CLIs are on your PATH. A normal prompt uses one model. Routing and parallel workers are opt-in.
 
 To install the command for use in other projects, run `cargo install --path . --locked`. Start `totemcode` from the directory you want to work in.
 
 ### Choose a model
 
 - Select `codex` or `codex:MODEL_ID` for an ephemeral read-only Codex request in an empty temporary directory. Responses are buffered. The CLI uses low reasoning effort and a five-minute deadline. Requests use your account and may incur charges.
+- Select `cli:claude` or `cli:claude:sonnet` to use your installed Claude Code account. TotemCode requests restricted safe mode, no tools, no MCP servers and no session persistence. This requires a Claude Code version with these options. Managed organization policies still apply. Requests are buffered with a five-minute deadline and may incur charges. A model named `claude` still uses the HTTP endpoint.
 - For an OpenAI-compatible server, set `TOTEMCODE_BASE_URL` to the API root including `/v1` and `TOTEMCODE_MODEL` to its model ID. The default endpoint is local Ollama at `http://127.0.0.1:11434/v1`. Use `/model` to list HTTP models and `/model NAME` to switch. Supply `TOTEMCODE_API_KEY` through a secret manager if needed and explicitly set the base URL. Use HTTPS outside loopback. HTTP chat supports streaming, with a five-minute read timeout and a 30-minute request limit.
 - Type `/default` to remember the current model on this computer. TotemCode stores the model ID and a hash of the server URL in `~/.totemcode/default-model`. The preference only applies to new interactive sessions on the same endpoint. Explicit model flags, environment settings and resumed sessions take precedence. Use `/default clear` to forget it.
-- Tab completes commands, agent names and local paths for `/open`, `/test` and `/with`. Up and down recall prompts from this process only. A leading space omits an entry from keyboard history. Named checkpoints can still retain the conversation.
+- Tab completes commands, agent names and local paths for `/open`, `/add`, `/test` and `/with`. Up and down recall prompts from this process only. A leading space omits an entry from keyboard history. Named checkpoints can still retain the conversation.
 - Use `/help` for commands, `/status` to check your settings, Ctrl+C to interrupt a turn and `/quit` to exit. A remote request may keep running after a local interruption. No model is downloaded or started.
 
 ## Repair a bug
@@ -78,6 +79,24 @@ If the check imports a local helper, use `/with helpers.py` after `/test`. You c
 
 **Check scope.** The verifier uses macOS `sandbox-exec` with a clean environment, restricted file access, network disabled, a 30-second deadline and a 64 KiB limit per output stream. Use trusted projects and toolchains. It supports standalone Python scripts that execute their assertions at top level and return normally, or Rust test files compiled with `rustc --test` that import the source with e.g. `mod maths;`. Python uses isolated mode without site packages. There is no pytest discovery, Cargo dependency resolution or general project command runner. The model cannot select a shell command. The verifier runs proposed code, so use normal review precautions.
 
+## Change multiple files together
+
+Start with `/open` and add up to three other editable files. All selected sources are sent to the worker on subsequent prompts. Use `/status` to see the selection or `/add clear` to return to the first file. Opening a new primary source also resets the additional selection. Test and helper files stay read-only.
+
+```text
+/open parser.py
+/add formatter.py
+/test checks.py
+/solve Preserve quoted fields through parsing and formatting
+/diff
+/apply
+/check
+```
+
+For scripts, use `--file parser.py --add formatter.py --test checks.py --solve "Preserve quoted fields"`. A worker receives a numbered list of editable files. Each candidate is tested as a complete set in one isolated copy. Review the entire diff before applying. The CLI rechecks even the selected files the worker left unchanged.
+
+For a change that has no failing regression, use `/edit`. Set `/test` first, then use `/check pending` to test the proposal before writing anything. This check runs locally without a model call. A failed check blocks `/apply` until the proposal passes or you discard it. Plain `/check` always tests the current files on disk.
+
 ## Explore and edit
 
 ```text
@@ -89,7 +108,7 @@ Explain how the compact logo is selected.
 /discard
 ```
 
-`/find` searches tracked files with Git and lists up to 30 filenames locally. Use `/open #1`, `/test #2` or `/with #3` to pick a numbered result. Narrow the search to see matches beyond the first 30. `/edit` produces an untested proposal. A one-shot edit also prints a patch for review. A prompt from stdin is treated as data, including a leading agent mention.
+`/find` searches tracked files with Git and lists up to 30 filenames locally. Use `/open #1`, `/add #2`, `/test #3` or `/with #4` to pick a numbered result. Narrow the search to see matches beyond the first 30. `/edit` produces an untested proposal. A one-shot edit also prints a patch for review. A prompt from stdin is treated as data, including a leading agent mention.
 
 ```sh
 "$TC" --model codex --file src/lib.rs "Explain the width thresholds"
@@ -110,6 +129,18 @@ Session storage is opt-in. The private `~/.totemcode/NAME.json` checkpoint conta
 
 ## Personal profiles
 
+When Codex and Claude Code are installed, the default roster gives you direct shortcuts without a profile file.
+
+```text
+@codex Explain this parser
+@claude Review the pending diff for regressions
+/team codex,claude
+/solve Fix the failing round-trip test
+/team solo
+```
+
+Each direct request uses that CLI’s account and sends it the selected context. Pairing two providers sends the task and inputs to both. `@auto` can choose among the configured specialists. To let the router choose a particular CLI, give a specialist that model in your custom profile file. Custom rosters replace the built-in names and shortcuts.
+
 The built-in profiles `@rust`, `@python` and `@review` follow the selected model. Type `/agents` to list them. A custom profile file replaces this roster. The [example file](examples/agents.json) pins all three to the Codex CLI.
 
 Use `/route Fix a Rust compiler error` or `"$TC" --model codex --route "Fix a Rust compiler error"` to ask the router without launching a worker. The command-line form prints JSON with `agentId`, `abstained` and `route_ms`. This still makes one routing call. To try the example profile file, run the following from the repo root.
@@ -118,7 +149,7 @@ Use `/route Fix a Rust compiler error` or `"$TC" --model codex --route "Fix a Ru
 TOTEMCODE_AGENTS="$PWD/examples/agents.json" "$TC" --model codex
 ```
 
-For your own profiles, set `TOTEMCODE_AGENTS` to the path of an owner-controlled JSON file outside your repo. Replace the model IDs with available ones. Each profile can use the configured HTTP server or the native Codex adapter.
+For your own profiles, set `TOTEMCODE_AGENTS` to the path of an owner-controlled JSON file outside your repo. Replace the model IDs with available ones. Each profile can use the configured HTTP server, `codex` or `cli:claude`.
 
 ```json
 [
@@ -147,9 +178,11 @@ For your own profiles, set `TOTEMCODE_AGENTS` to the path of an owner-controlled
 
 ## Data and limits
 
-Opening a file selects it for future requests. Your provider receives the task, current selected file and any proposed diff on chat turns. Chat retains up to six previous exchanges within 64,000 bytes. Named agents get fresh context. Routing sends the task and candidate descriptions, including shared context. Files, conversation history and private profile instructions are excluded from the routing payload. Keep sensitive data out of prompts, files, test output and descriptions. Path exclusions cannot detect every secret.
+Opening a file selects it for future requests. Your provider receives the task, selected source files and any proposed diff on chat turns. Chat retains up to six previous exchanges within 64,000 bytes. Named agents get fresh context. Routing sends the task and candidate descriptions, including shared context. Files, conversation history and private profile instructions are excluded from the routing payload. Keep sensitive data out of prompts, files, test output and descriptions. Path exclusions cannot detect every secret.
 
-Each edit changes one unambiguous span in one existing UTF-8 file up to 128 KiB. Applying replaces the file using a temporary copy in the same directory and preserves permission bits. Keep backups for special metadata or hard links. Concurrent edits during the final rename can still race. Profiles are local definitions.
+Each proposal can replace one unambiguous span per selected file. Choose up to four existing UTF-8 files, each up to 128 KiB. Applying stages every replacement first and preserves permission bits. Symbolic links and hard-linked write targets are excluded. Keep backups for special metadata.
+
+**Multi-file writes have a crash window.** Each file replacement is atomic. A group of replacements can be interrupted partway through. If a later replacement fails, TotemCode tries to roll back earlier files whose contents still match its own edits. It reports conflicts for manual review. After a hard stop, inspect every affected file and the saved `/diff` before continuing. Concurrent edits during the final rename can still race.
 
 ## Development
 
