@@ -126,6 +126,47 @@ impl Change {
 }
 
 impl Proposal {
+    // Keep the workers and filenames visible on short terminals. Only this
+    // automatic preview can fold. Explicit diff, pipes and review inputs stay full.
+    pub fn show_review(&self) {
+        let (_, rows) = totemcli::dimensions();
+        if !styled() || rows == 0 {
+            return self.show();
+        }
+        let files = self.changed().count().max(1);
+        let budget = (rows.saturating_sub(14) / files).saturating_sub(1).max(2);
+        let mut folded = false;
+        println!();
+        for file in self.changed() {
+            let diff = file.review(false);
+            let mut lines = diff.lines();
+            println!("{}", lines.next().unwrap_or_default());
+            if lines.clone().count() <= budget {
+                for line in lines {
+                    println!("{line}");
+                }
+                continue;
+            }
+            folded = true;
+            let changed: Vec<_> = lines.filter(|l| !l.starts_with("  \x1b[2m")).collect();
+            let head = budget.div_ceil(2).min(changed.len());
+            let tail = head.max(changed.len().saturating_sub(budget / 2));
+            for line in &changed[..head] {
+                println!("{line}");
+            }
+            if tail > head {
+                println!("     {DIM}… {} more changed lines{RESET}", tail - head);
+            }
+            for line in &changed[tail..] {
+                println!("{line}");
+            }
+        }
+        if folded {
+            println!("  {DIM}Preview · say “show the diff” for all lines{RESET}");
+        }
+        println!();
+    }
+
     pub fn show(&self) {
         for file in self.changed() {
             file.show();

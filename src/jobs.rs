@@ -1,12 +1,19 @@
-//! The most recent interactive group lives in memory, outside chat and checkpoints.
+//! Live worker state is transient. Only the last review is checkpointed separately.
 //! Only the foreground task polls the terminal. No detached workers or readers.
 use crate::{Agent, Session, provider::clean, summon::ROLES, terminal};
 use anyhow::{Context, Result, ensure};
-use futures_util::future::{AbortHandle, Abortable};
+use futures_util::future::{AbortHandle, AbortRegistration, Abortable};
 use std::{
     cell::RefCell,
     time::{Duration, Instant},
 };
+use unicode_width::UnicodeWidthStr;
+
+pub enum Work<'a> {
+    Advice(&'a [&'a str]),
+    Compare,
+    Handoff,
+}
 
 struct Worker {
     name: String,
@@ -15,19 +22,60 @@ struct Worker {
     stage: &'static str,
     detail: String,
     stop: Option<AbortHandle>,
+    registration: Option<AbortRegistration>,
+    started: Instant,
     elapsed: Option<Duration>,
+}
+
+impl Worker {
+    fn step(&self, index: usize, detail: &str) -> String {
+        let (bold, dim, reset) = if totemcli::styled() {
+            ("\x1b[1m", "\x1b[2m", "\x1b[0m")
+        } else {
+            ("", "", "")
+        };
+        let provider = self.speaker.provider;
+        let owner = if !matches!(self.name.as_str(), "builder" | "reviewer")
+            && !provider.eq_ignore_ascii_case(&self.name)
+        {
+            format!("{provider} @{}", self.name)
+        } else if matches!(provider, "API" | "Local") && !self.speaker.model.is_empty() {
+            self.speaker.model.clone()
+        } else {
+            provider.to_owned()
+        };
+        let role = ["Builder", "Reviewer"][index];
+        let n = index + 1;
+        let room = totemcli::columns().saturating_sub(17);
+        let owner = totemcli::fit(&owner, room.min(26));
+        let gap = " ".repeat(10usize.saturating_sub(owner.width()));
+        let text = format!("  {dim}{n}{reset}  {bold}{role:<10}{reset} {owner}{gap}");
+        if room < owner.width().max(10) + detail.width() + 2 {
+            format!("{text}\n     {}", totemcli::fit(detail, room + 11))
+        } else {
+            format!("{text}  {detail}")
+        }
+    }
 }
 
 struct Run {
     task: String,
     files: String,
-    started: Instant,
+    handoff: bool,
     workers: Vec<Worker>,
 }
 
 #[derive(Default)]
 pub struct Jobs {
     last: RefCell<Option<Run>>,
+    draft: RefCell<String>,
+}
+
+struct Line;
+impl Drop for Line {
+    fn drop(&mut self) {
+        eprint!("\r\x1b[2K");
+    }
 }
 
 struct Finish<'a>(&'a Jobs);
@@ -36,8 +84,12 @@ impl Drop for Finish<'_> {
         if let Some(run) = &mut *self.0.last.borrow_mut() {
             for w in &mut run.workers {
                 if w.elapsed.is_none() {
-                    w.stage = "stopped";
-                    w.elapsed = Some(run.started.elapsed());
+                    w.stage = if w.stage == "waiting" {
+                        "skipped"
+                    } else {
+                        "stopped"
+                    };
+                    w.elapsed = Some(w.started.elapsed());
                     w.stop = None;
                 }
             }
@@ -46,6 +98,16 @@ impl Drop for Finish<'_> {
 }
 
 impl Jobs {
+    pub fn switch_handoff(&self, session: &Session, model: &str) {
+        if let Some(run) = &mut *self.last.borrow_mut()
+            && run.handoff
+        {
+            for w in run.workers.iter_mut().filter(|w| w.elapsed.is_none()) {
+                w.speaker = terminal::Speaker::new(session, model);
+            }
+        }
+    }
+
     pub fn running(&self) -> bool {
         self.last
             .borrow()
@@ -55,6 +117,28 @@ impl Jobs {
 
     pub fn clear(&self) {
         self.last.take();
+        self.draft.take();
+    }
+
+    pub fn take_draft(&self) -> String {
+        self.draft.take()
+    }
+
+    pub fn completed(&self, index: usize, detail: &str) {
+        if let Some(run) = self.last.borrow().as_ref() {
+            let worker = &run.workers[index];
+            let seconds = worker
+                .elapsed
+                .unwrap_or_else(|| worker.started.elapsed())
+                .as_secs_f32();
+            if totemcli::styled() {
+                eprint!("\r\x1b[2K");
+            }
+            eprintln!(
+                "{}",
+                worker.step(index, &format!("✓ {detail}   {seconds:.1}s"))
+            );
+        }
     }
 
     pub fn title(&self, id: &str) -> String {
@@ -93,19 +177,38 @@ impl Jobs {
         let Some(names) = names.filter(|s| !s.is_empty()) else {
             return next.await;
         };
-        struct Line;
-        impl Drop for Line {
-            fn drop(&mut self) {
-                eprint!("\r\x1b[2K");
-            }
-        }
         let _line = Line;
-        let label = format!("  ·  {names}     /jobs   /stop N   ");
+        let label = format!("  ·  {names}");
         eprint!(
             "\x1b[2m{}\x1b[0m",
             totemcli::fit(&label, totemcli::columns().saturating_sub(1))
         );
         next.await
+    }
+
+    // Answer short status questions from the live run, without a model call.
+    pub fn question(&self, line: &str) -> Result<bool> {
+        let current = self.last.borrow();
+        let Some(run) = current.as_ref() else {
+            return Ok(false);
+        };
+        let selected = match line
+            .trim_end_matches(['?', '.'])
+            .to_ascii_lowercase()
+            .as_str()
+        {
+            "who's working on what"
+            | "who is working on what"
+            | "what are the agents doing"
+            | "what are they working on" => None,
+            line if run.handoff && asks_review(line) => Some(1),
+            "what did the builder change" | "show me the builder's changes" if run.handoff => {
+                Some(0)
+            }
+            _ => return Ok(false),
+        };
+        Self::show_workers(run, selected)?;
+        Ok(true)
     }
 
     pub fn command(&self, cmd: &str, arg: &str) -> Result<()> {
@@ -162,22 +265,38 @@ impl Jobs {
                 totemcli::fit(&clean(&run.files), width.saturating_sub(7))
             );
         }
+        Self::show_workers(run, selected)?;
+        if selected.is_none() && run.workers.iter().all(|w| w.elapsed.is_some()) {
+            eprintln!("  /jobs 1 to inspect   ·   /jobs clear");
+        }
+        Ok(())
+    }
+
+    fn show_workers(run: &Run, selected: Option<usize>) -> Result<()> {
+        let width = totemcli::columns().saturating_sub(4);
         for (i, w) in run.workers.iter().enumerate() {
             if selected.is_some_and(|index| index != i) {
                 continue;
             }
             let elapsed = w
                 .elapsed
-                .unwrap_or_else(|| run.started.elapsed())
+                .unwrap_or_else(|| w.started.elapsed())
                 .as_secs_f32();
             let dot = match w.stage {
-                "done" | "passed" | "proposed" => "✓",
-                "stopped" => "–",
+                "done" | "passed" | "proposed" | "approved" => "✓",
+                "stopped" | "skipped" => "–",
+                "waiting" => "○",
                 "failed" => "!",
                 _ => "●",
             };
-            if totemcli::styled() {
-                let state = format!("{dot} {}  {elapsed:.1}s", w.stage);
+            let state = if matches!(w.stage, "waiting" | "skipped") {
+                format!("{dot} {}", w.stage)
+            } else {
+                format!("{dot} {}  {elapsed:.1}s", w.stage)
+            };
+            if run.handoff {
+                eprintln!("{}", w.step(i, &state));
+            } else if totemcli::styled() {
                 let stacked = width < 54;
                 let room = if stacked {
                     width
@@ -200,15 +319,17 @@ impl Jobs {
                 }
                 eprintln!("  {}", totemcli::fit(&line, width));
             }
-            let focus = clean(&w.assignment);
-            eprintln!(
-                "     └ {}",
-                if selected.is_some() {
-                    focus.into_owned()
-                } else {
-                    totemcli::fit(&focus, width.saturating_sub(5))
-                }
-            );
+            if !run.handoff {
+                let focus = clean(&w.assignment);
+                eprintln!(
+                    "     └ {}",
+                    if selected.is_some() {
+                        focus.into_owned()
+                    } else {
+                        totemcli::fit(&focus, width.saturating_sub(5))
+                    }
+                );
+            }
             if selected.is_some() && !w.detail.is_empty() {
                 if matches!(w.stage, "proposed" | "passed") {
                     crate::workspace::show_job_diff(&w.detail);
@@ -216,9 +337,6 @@ impl Jobs {
                     terminal::reply::block(&w.detail)?;
                 }
             }
-        }
-        if selected.is_none() && run.workers.iter().all(|w| w.elapsed.is_some()) {
-            eprintln!("  /jobs 1 to inspect · /jobs clear to forget this list");
         }
         Ok(())
     }
@@ -244,16 +362,36 @@ impl Jobs {
         if self.last.borrow().is_none() {
             return work.await;
         }
-        let (handle, reg) = AbortHandle::new_pair();
-        if let Some(run) = &mut *self.last.borrow_mut() {
-            run.workers[index].stop = Some(handle);
-        }
+        let (reg, progress) = {
+            let mut current = self.last.borrow_mut();
+            let run = current.as_mut().unwrap();
+            let w = &mut run.workers[index];
+            w.started = Instant::now();
+            if run.handoff && !totemcli::styled() {
+                eprintln!("{}", w.step(index, &w.assignment));
+            }
+            let progress = if run.handoff && totemcli::styled() {
+                let text = w.step(index, &w.assignment);
+                let line = text
+                    .split_once('\n')
+                    .map_or(text.as_str(), |(heading, _)| heading);
+                eprint!("{line}\r");
+                Some(Line)
+            } else {
+                None
+            };
+            (
+                w.registration.take().expect("each worker starts once"),
+                progress,
+            )
+        };
         let result = Abortable::new(work, reg).await;
+        drop(progress);
         let mut report = self.last.borrow_mut();
         let run = report.as_mut().expect("active group");
         let w = &mut run.workers[index];
         w.stop = None;
-        w.elapsed = Some(run.started.elapsed());
+        w.elapsed = Some(w.started.elapsed());
         let (state, detail) = match &result {
             Ok(Ok(value)) => (success, preview(value)),
             Ok(Err(e)) => ("failed", format!("{e:#}")),
@@ -275,7 +413,7 @@ impl Jobs {
         session: &Session,
         task: &str,
         agents: impl IntoIterator<Item = &'a Agent>,
-        assignments: Option<&[&str]>,
+        work_kind: Work<'_>,
         work: impl Future<Output = T>,
     ) -> T {
         if !session.interactive {
@@ -284,22 +422,37 @@ impl Jobs {
         let workers = agents
             .into_iter()
             .enumerate()
-            .map(|(i, a)| Worker {
-                name: a.id.clone(),
-                speaker: terminal::Speaker::new(session, a.model(&session.state.model)),
-                assignment: match assignments {
-                    None => "Propose a repair and run the selected checks.".to_owned(),
-                    Some([]) => ROLES[i].1.to_owned(),
-                    Some(tasks) => tasks[i].to_owned(),
-                },
-                stage: "running",
-                detail: String::new(),
-                stop: None,
-                elapsed: None,
+            .map(|(i, a)| {
+                // A queued reviewer can be stopped before its first poll.
+                let (stop, reg) = AbortHandle::new_pair();
+                Worker {
+                    name: a.id.clone(),
+                    speaker: terminal::Speaker::new(session, a.model(&session.state.model)),
+                    assignment: match work_kind {
+                        Work::Compare => "Propose a repair and run the selected checks.".to_owned(),
+                        Work::Advice([]) => ROLES[i].1.to_owned(),
+                        Work::Advice(tasks) => tasks[i].to_owned(),
+                        Work::Handoff if i == 0 => "Building a fix".into(),
+                        Work::Handoff if session.state.inputs.is_empty() => {
+                            "Reviewing the untested diff".into()
+                        }
+                        Work::Handoff => "Reviewing the tested diff".into(),
+                    },
+                    stage: if matches!(work_kind, Work::Handoff) && i == 1 {
+                        "waiting"
+                    } else {
+                        "running"
+                    },
+                    detail: String::new(),
+                    stop: Some(stop),
+                    registration: Some(reg),
+                    started: Instant::now(),
+                    elapsed: None,
+                }
             })
             .collect();
         self.last.replace(Some(Run {
-            task: if assignments.is_some_and(|a| !a.is_empty()) {
+            task: if matches!(work_kind, Work::Advice(tasks) if !tasks.is_empty()) {
                 String::new()
             } else {
                 task.into()
@@ -312,11 +465,12 @@ impl Jobs {
                 .map(String::as_str)
                 .collect::<Vec<_>>()
                 .join(", "),
-            started: Instant::now(),
+            handoff: matches!(work_kind, Work::Handoff),
             workers,
         }));
         let _finish = Finish(self);
-        let compact = assignments.is_some() && totemcli::styled();
+        let compact = matches!(work_kind, Work::Handoff)
+            || matches!(work_kind, Work::Advice(_)) && totemcli::styled();
         if !compact {
             let _ = self.command("/jobs", "");
         }
@@ -332,7 +486,9 @@ impl Jobs {
                 _=self.controls(input)=>return work.await,
             }
         }
-        eprintln!("  Ctrl+C to stop · /jobs after the run");
+        if !totemcli::styled() {
+            eprintln!("  Ctrl+C to stop");
+        }
         work.await
     }
 
@@ -351,30 +507,72 @@ impl Jobs {
             if n == 0 {
                 return Ok(());
             }
-            terminal::before_reply();
-            // A canonical PTY can deliver a command before its echo. End the
-            // live row before printing the requested report in either case.
-            if totemcli::styled() {
-                eprint!("\r\x1b[2K");
+            let Some(line) = std::str::from_utf8(&buf[..n])
+                .ok()
+                .and_then(|s| s.strip_suffix('\n'))
+                .filter(|s| s.chars().all(crate::provider::visible))
+            else {
+                eprintln!("  Can't save this input. Try again at the prompt.");
+                continue;
+            };
+            self.control(line.trim());
+        }
+    }
+
+    #[cfg(unix)]
+    pub fn control(&self, line: &str) {
+        terminal::before_reply();
+        if totemcli::styled() {
+            eprint!("\r\x1b[2K");
+        }
+        let (cmd, arg) = crate::split(line);
+        if matches!(cmd, "/jobs" | "/stop") {
+            if let Err(e) = self.command(cmd, arg) {
+                eprintln!("  {e}");
             }
-            let text = String::from_utf8_lossy(&buf[..n]);
-            let (cmd, arg) = crate::split(text.trim());
-            // No dispatch back into the prompt, tools, file operations or models.
-            if matches!(cmd, "/jobs" | "/stop") && text.ends_with('\n') {
-                if let Err(e) = self.command(cmd, arg) {
-                    eprintln!("  {e}");
+        } else if line.starts_with('/') {
+            eprintln!("  Input ignored during parallel work · wait for the prompt");
+        } else if !line.is_empty() {
+            match self.question(line) {
+                Ok(false) => {
+                    if self.save_draft(line) {
+                        eprintln!("  Draft saved · Enter to send after this run");
+                    }
                 }
-            } else {
-                eprintln!("  Input ignored during parallel work · /jobs or /stop N");
+                Ok(true) => {}
+                Err(e) => eprintln!("  {e}"),
             }
         }
     }
+
+    #[cfg(unix)]
+    pub fn save_draft(&self, line: &str) -> bool {
+        let mut draft = self.draft.borrow_mut();
+        if draft.len() + line.len() + usize::from(!draft.is_empty()) > 32_000 {
+            eprintln!("  Draft full. Keep the next message for the prompt.");
+            return false;
+        }
+        if !draft.is_empty() {
+            draft.push('\n');
+        }
+        draft.push_str(line);
+        true
+    }
+}
+
+pub fn asks_review(line: &str) -> bool {
+    matches!(
+        line.trim_end_matches(['?', '.'])
+            .to_ascii_lowercase()
+            .as_str(),
+        "what did the reviewer say" | "show me the review" | "what did the reviewer say about it"
+    )
 }
 
 // Open a separate handle so nonblocking mode never changes the shell's stdin.
 // Canonical terminal input supplies a full line with normal backspace and SIGINT.
 #[cfg(unix)]
-fn input() -> Option<tokio::io::unix::AsyncFd<std::os::fd::OwnedFd>> {
+pub(crate) fn input() -> Option<tokio::io::unix::AsyncFd<std::os::fd::OwnedFd>> {
     use rustix::{
         fs::{Mode, OFlags, open},
         termios::{LocalModes, tcgetattr, ttyname},

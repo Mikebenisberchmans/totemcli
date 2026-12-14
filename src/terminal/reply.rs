@@ -20,18 +20,25 @@ struct Reply {
     body: RefCell<Body>,
 }
 
+const GREEN: &str = "\x1b[38;5;114m";
+const RED: &str = "\x1b[38;5;210m";
+const RESET: &str = "\x1b[0m";
+const RAIL: &str = "  \x1b[2m│\x1b[0m ";
+
 #[derive(Default)]
 struct Body {
     column: usize,
     pending: String,
     in_word: bool,
-    fenced: bool,
     literal: bool,
+    fence: Option<(char, usize)>,
+    diff: bool,
+    paint: &'static str,
 }
 
 impl Body {
-    // Keep the first token immediate. Near the right edge, wait for at most
-    // one unfinished word so arbitrarily split deltas wrap like a CLI answer.
+    // Only the terminal interprets presentation markup. Never change the
+    // provider response, patch content, saved history or piped output.
     fn render(
         &mut self,
         text: &str,
@@ -47,48 +54,150 @@ impl Body {
             joined.push_str(text);
             &joined
         };
-        for part in text.split_inclusive([' ', '\n', '\t']) {
-            let word = part.trim_end_matches([' ', '\n', '\t']);
-            let partial = part == word;
-            if partial
-                && !done
-                && !self.in_word
-                && part.len() < 128
-                && ((self.column > 0 && !self.literal && self.column + 24 >= width)
-                    || (self.column == 0 && ("```".starts_with(part) || "~~~".starts_with(part))))
-            {
-                self.pending.push_str(part);
-                break;
-            }
+        for part in text.split_inclusive('\n') {
+            let line = part.strip_suffix('\n').unwrap_or(part);
+            let complete = done || part.ends_with('\n');
             if self.column == 0 {
-                let fence = word.starts_with("```") || word.starts_with("~~~");
-                self.literal = self.fenced || fence || word.is_empty();
-                self.fenced ^= fence;
-            } else if !self.literal
-                && !self.in_word
-                && !word.is_empty()
-                && self.column + word.width() > width
-            {
+                let start = line.trim_start_matches(' ');
+                let indent = line.len() - start.len();
+                if indent <= 3 && (start.is_empty() || start.starts_with(['`', '~'])) {
+                    // A fence or language tag can arrive a byte at a time.
+                    if !complete && line.len() < 96 {
+                        self.pending.push_str(line);
+                        break;
+                    }
+                    if let Some(ch) = start.chars().next() {
+                        let rest = start.trim_start_matches(ch);
+                        let n = start.len() - rest.len();
+                        if let Some((marker, count)) = self.fence {
+                            if marker == ch && n >= count && rest.trim().is_empty() {
+                                self.fence = None;
+                                writeln!(out, "  \x1b[2m╰─{RESET}")?;
+                                continue;
+                            }
+                        } else if n >= 3 && line.len() < 96 {
+                            let lang = rest.split_whitespace().next().unwrap_or("code");
+                            self.diff = lang.eq_ignore_ascii_case("diff")
+                                || lang.eq_ignore_ascii_case("patch");
+                            self.fence = Some((ch, n));
+                            writeln!(
+                                out,
+                                "  \x1b[2m╭─{RESET} {GREEN}{}{RESET}",
+                                totemcli::fit(lang, width.saturating_sub(1))
+                            )?;
+                            continue;
+                        }
+                    }
+                }
+                self.literal = line.starts_with([' ', '\t']);
+            }
+            if self.fence.is_some() {
+                if self.column == 0 {
+                    out.write_all(RAIL.as_bytes())?;
+                    self.paint = match (self.diff, line.as_bytes().first()) {
+                        (true, Some(b'-')) => RED,
+                        (true, Some(b'+')) | (false, _) => GREEN,
+                        _ => "",
+                    };
+                }
+                if !line.is_empty() {
+                    self.span(line, self.paint, width, out)?;
+                }
+            } else {
+                self.prose(line, width, complete, out)?;
+            }
+            if part.ends_with('\n') {
                 writeln!(out)?;
                 self.column = 0;
-            }
-            if self.column == 0 && part != "\n" {
-                if self.literal {
-                    out.write_all(b"    ")?;
-                } else {
-                    out.write_all("  \x1b[2m│\x1b[0m ".as_bytes())?;
-                }
-            }
-            out.write_all(part.as_bytes())?;
-            self.in_word = partial;
-            if part.ends_with('\n') {
-                self.column = 0;
-            } else {
-                self.column += part.width();
+                self.in_word = false;
             }
         }
-        if done && self.column != 0 {
+        if done && self.column > 0 {
             writeln!(out)?;
+            self.column = 0;
+        }
+        Ok(())
+    }
+
+    // Moving the cursor to the composer clears the terminal's deferred
+    // auto-wrap flag. Continue on the next row after a full last cell.
+    fn span(
+        &mut self,
+        text: &str,
+        paint: &str,
+        columns: usize,
+        out: &mut impl Write,
+    ) -> io::Result<()> {
+        if self.column > 0 && (self.column + 4).is_multiple_of(columns) {
+            writeln!(out)?;
+        }
+        if paint.is_empty() {
+            out.write_all(text.as_bytes())?;
+        } else {
+            write!(out, "{paint}{text}{RESET}")?;
+        }
+        for (i, run) in text.split('\t').enumerate() {
+            if i > 0 {
+                self.column += 8 - ((self.column + 4) % columns) % 8;
+            }
+            self.column += run.width();
+        }
+        Ok(())
+    }
+
+    fn prose(
+        &mut self,
+        mut line: &str,
+        width: usize,
+        complete: bool,
+        out: &mut impl Write,
+    ) -> io::Result<()> {
+        let columns = width;
+        let width = columns.saturating_sub(6).clamp(1, 100);
+        while !line.is_empty() {
+            // Only style closed spans. A literal backtick or multiplication
+            // operator must never change the colour of the next prompt.
+            let mut paint = "";
+            let mut skip = 0;
+            let mut end = line.find([' ', '\t', '`', '*']).unwrap_or(line.len());
+            if self.literal {
+                end = line.len();
+            } else if end == 0 {
+                let marker = if line.starts_with('`') { "`" } else { "**" };
+                if line.starts_with(marker) || line == "*" {
+                    if let Some(close) = line.get(marker.len()..).and_then(|s| s.find(marker)) {
+                        skip = marker.len();
+                        end = close + 2 * skip;
+                        paint = if skip == 1 { GREEN } else { "\x1b[1m" };
+                    } else if !complete && line.len() < 256 {
+                        self.pending.push_str(line);
+                        break;
+                    }
+                }
+                end = end.max(1);
+            }
+            let word = &line[skip..end - skip];
+            let space = word == " " || word == "\t";
+            if !self.literal && !self.in_word && !space && self.column > 0 {
+                if end == line.len() && !complete && line.len() < 128 && self.column + 24 >= width {
+                    self.pending.push_str(line);
+                    break;
+                }
+                if self.column + word.width() > width {
+                    writeln!(out)?;
+                    self.column = 0;
+                }
+            }
+            if self.column == 0 {
+                out.write_all(if self.literal {
+                    b"    "
+                } else {
+                    RAIL.as_bytes()
+                })?;
+            }
+            self.span(word, paint, columns, out)?;
+            self.in_word = !space;
+            line = &line[end..];
         }
         Ok(())
     }
@@ -137,8 +246,20 @@ impl Reply {
                 .heading(&self.id, None, totemcli::columns().saturating_sub(4));
             writeln!(out, "\n  {title}")?;
         }
-        let width = totemcli::columns().saturating_sub(6).clamp(1, 100);
-        self.body.borrow_mut().render(text, width, done, out)
+        let width = totemcli::columns().max(1);
+        let mut body = self.body.borrow_mut();
+        #[cfg(unix)]
+        {
+            // Keep the fast path conservative. A pending markup fragment,
+            // word wrap or wide glyph can change the terminal row.
+            let same_row = body.column > 0
+                && body.pending.is_empty()
+                && body.column + text.len() <= width.saturating_sub(6).min(100)
+                && text.is_ascii()
+                && !text.contains(['\n', '\t']);
+            super::live::before_chunk(done, same_row, out)?;
+        }
+        body.render(text, width, done, out)
     }
 }
 
@@ -172,7 +293,7 @@ pub fn write(text: &str, done: bool) -> io::Result<()> {
 pub fn block(text: &str) -> io::Result<()> {
     let mut out = io::stdout().lock();
     if totemcli::styled() {
-        let width = totemcli::columns().saturating_sub(6).clamp(1, 100);
+        let width = totemcli::columns().max(1);
         Body::default().render(text, width, true, &mut out)?;
     } else {
         writeln!(out, "{text}")?;
@@ -194,32 +315,39 @@ pub async fn run<T>(
         body: RefCell::default(),
     };
     let moving = std::env::var("TOTEMCLI_MOTION").as_deref() != Ok("off");
-    REPLY
-        .scope(reply, async {
-            let start = Instant::now();
-            let mut frame = 0;
-            tokio::pin!(request);
-            loop {
-                let delay = if frame == 0 {
-                    150
-                } else if moving {
-                    100
-                } else {
-                    1000
-                };
-                tokio::select! {
-                    biased;
-                    value = &mut request => return value,
-                    _ = tokio::time::sleep(Duration::from_millis(delay)) => {}
-                }
-                if REPLY.with(|r| r.started.get()) {
-                    return request.await;
-                }
-                REPLY.with(|r| r.progress(start.elapsed(), if moving { frame } else { 0 }));
-                frame += 1;
+    let response = REPLY.scope(reply, async {
+        let start = Instant::now();
+        let mut frame = 0;
+        tokio::pin!(request);
+        loop {
+            let delay = if frame == 0 {
+                150
+            } else if moving {
+                100
+            } else {
+                1000
+            };
+            tokio::select! {
+                biased;
+                value = &mut request => return value,
+                _ = tokio::time::sleep(Duration::from_millis(delay)) => {}
             }
-        })
-        .await
+            if REPLY.with(|r| r.started.get()) {
+                return request.await;
+            }
+            REPLY.with(|r| r.progress(start.elapsed(), if moving { frame } else { 0 }));
+            frame += 1;
+        }
+    });
+    // With MCP the command itself may ask for approval. Yield the tty
+    // between model requests so the approval reader has exclusive input.
+    #[cfg(unix)]
+    if session.mcp.is_some() && !session.jobs.running() {
+        super::before_reply();
+        return super::live::during(&session.jobs, &session.summary(true), Box::pin(response))
+            .await;
+    }
+    response.await
 }
 
 #[cfg(test)]
@@ -239,13 +367,61 @@ mod tests {
             "let n = 1;\n```\n",
             "end",
         ] {
-            body.render(token, 10, false, &mut out).unwrap();
+            body.render(token, 16, false, &mut out).unwrap();
         }
-        body.render("", 10, true, &mut out).unwrap();
+        body.render("", 16, true, &mut out).unwrap();
         assert_eq!(
             String::from_utf8(out).unwrap(),
-            "  \x1b[2m│\x1b[0m Wide 界 \n  \x1b[2m│\x1b[0m words\n    ```rs\n    let n = 1;\n    ```\n  \x1b[2m│\x1b[0m end\n"
+            "  \x1b[2m│\x1b[0m Wide 界 \n  \x1b[2m│\x1b[0m words\n  \x1b[2m╭─\x1b[0m \x1b[38;5;114mrs\x1b[0m\n  \x1b[2m│\x1b[0m \x1b[38;5;114mlet n = 1;\x1b[0m\n  \x1b[2m╰─\x1b[0m\n  \x1b[2m│\x1b[0m end\n"
         );
+    }
+
+    #[test]
+    fn fragmented_fences_and_inline_code_preserve_literal_contents() {
+        let mut body = Body::default();
+        let mut out = Vec::new();
+        for token in [
+            "Try *",
+            "*this** in `gam",
+            "e.py`.\n``",
+            "`py",
+            "thon\n",
+            "    print('`hi` **')\n",
+            "``",
+            "`\n~~~diff\n",
+            "-old\n",
+            "+new\n",
+            "~~~\n",
+            "unmatched `",
+        ] {
+            body.render(token, 80, false, &mut out).unwrap();
+        }
+        body.render("", 80, true, &mut out).unwrap();
+        let text = String::from_utf8(out).unwrap();
+        assert!(text.contains(&format!("Try \x1b[1mthis{RESET} in {GREEN}game.py{RESET}.")));
+        assert!(text.contains(&format!("{GREEN}    print('`hi` **'){RESET}")));
+        assert!(text.contains(&format!("{RED}-old{RESET}")));
+        assert!(text.contains(&format!("{GREEN}+new{RESET}")));
+        assert!(text.ends_with("unmatched `\n"));
+        assert!(!text.contains("```"));
+        assert_eq!(text.matches("╰─").count(), 2);
+    }
+
+    #[test]
+    fn right_margin_continues_before_the_next_chunk_only() {
+        for columns in [32, 80, 106, 487] {
+            let mut body = Body::default();
+            let mut out = Vec::new();
+            let row = "a".repeat(columns - 4);
+            body.render(&format!("```text\n{row}"), columns, false, &mut out)
+                .unwrap();
+            body.render("next\n", columns, false, &mut out).unwrap();
+            body.render(&row, columns, false, &mut out).unwrap();
+            body.render("\n```", columns, true, &mut out).unwrap();
+            let rendered = String::from_utf8(out).unwrap();
+            assert!(rendered.contains(&format!("{row}{RESET}\n{GREEN}next")));
+            assert!(!rendered.contains("\n\n"));
+        }
     }
 
     #[test]
@@ -267,7 +443,7 @@ mod tests {
         r.chunk("", true, &mut out).unwrap();
         assert_eq!(
             String::from_utf8(out).unwrap(),
-            "\r\x1b[2K\n  \x1b[2m●\x1b[0m \x1b[1mCodex\x1b[0m\n  \x1b[2m│\x1b[0m Hello\n\n      let n = 1;\n  \x1b[2m│\x1b[0m Next\n"
+            "\r\x1b[2K\n  \x1b[38;5;78m●\x1b[0m \x1b[1mCodex\x1b[0m\n  \x1b[2m│\x1b[0m Hello\n\n      let n = 1;\n  \x1b[2m│\x1b[0m Next\n"
         );
         assert!(!r.waiting.get());
     }

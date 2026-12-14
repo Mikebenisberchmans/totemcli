@@ -27,6 +27,8 @@ pub struct State {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub created: Vec<String>,
     pub proposal: Option<Proposal>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub review: Option<crate::solve::SavedReview>,
     pub history: Vec<Value>,
     #[serde(default)]
     pub goal: String,
@@ -86,6 +88,9 @@ impl State {
 
     // Older clients must never restore just the first file of a pending group.
     fn bound_to(&self, binding: &str) -> String {
+        if self.review.is_some() {
+            return format!("v5-{binding}");
+        }
         if self.settings != Default::default() || !self.decisions.is_empty() {
             return format!("v4-{binding}");
         }
@@ -211,6 +216,9 @@ impl Journal {
                         "  Saved patch is stale. Check each file against /diff before continuing."
                     );
                 }
+            }
+            if state.review_paused() {
+                eprintln!("  Review paused · say “retry review” or “discard it”");
             }
         } else {
             ensure!(

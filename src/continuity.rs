@@ -104,10 +104,14 @@ impl State {
                 turn: self.turn,
                 text: task.into(),
             });
-            eprintln!(
-                "  Remembered · turn {} · /memory to review · /forget {} to remove",
-                self.turn, self.turn
-            );
+            if totemcli::styled() {
+                eprintln!("  \x1b[2mRemembered · /memory\x1b[0m");
+            } else {
+                eprintln!(
+                    "  Remembered · turn {} · /memory to review · /forget {} to remove",
+                    self.turn, self.turn
+                );
+            }
         }
     }
 
@@ -312,6 +316,9 @@ impl Turn {
     ) -> Result<String> {
         // Keep private profile instructions on the selected worker. A backup
         // starts as Solo, including on the second repair attempt.
+        if let Some(next) = &self.next {
+            session.jobs.switch_handoff(session, next);
+        }
         let mut plain = None;
         if let Some(a) = agent
             && self.model(primary) == primary
@@ -380,10 +387,13 @@ impl Turn {
         session
             .state
             .context(&mut data, !self.pooled_auto || self.pooled_context, true);
-        if destination != primary
-            && let Some(original) = plain
-        {
-            messages[0]["content"] = original;
+        if destination != primary {
+            if let Some(original) = plain {
+                messages[0]["content"] = original;
+            }
+            if let Some(request) = data.as_object_mut() {
+                request.remove("discussion_file");
+            }
         }
         let compact = [
             messages[0].clone(),
@@ -394,10 +404,11 @@ impl Turn {
             Limit::Context => "context limit",
         };
         crate::terminal::before_reply();
+        session.jobs.switch_handoff(session, destination);
         eprintln!(
-            "  {reason} · {} → {} · goal, decisions and current task · chat omitted",
-            native::describe(primary),
-            native::describe(destination)
+            "  {reason} · {} → {} · chat omitted",
+            clean(native::Adapter::display(primary)),
+            clean(native::Adapter::display(destination))
         );
         let answer = Self::request(
             session,
@@ -431,16 +442,29 @@ impl Turn {
                 if self.fixed {
                     state.settings.agent.clear();
                 }
-                eprintln!(
-                    "  Using {} for this session · saved default unchanged",
-                    native::describe(&state.model)
-                );
+                if !totemcli::styled() {
+                    eprintln!(
+                        "  Using {} for this session · saved default unchanged",
+                        native::describe(&state.model)
+                    );
+                }
             }
         }
     }
 }
 
 impl Session {
+    pub fn handoff(&mut self, model: String, agent: String) {
+        if self.state.model != model {
+            self.state.trim_history(Window::Lean);
+            self.state.model = model;
+            self.state.settings.backup.clear();
+            self.discussion = None;
+        }
+        self.state.settings.agent = agent;
+        self.choices.clear();
+    }
+
     pub fn configure_backup(&mut self, choice: &str) -> Result<()> {
         let model = match choice {
             "auto" | "off" => String::new(),

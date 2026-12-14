@@ -1,4 +1,4 @@
-//! Local, one-turn delegation. Only a direct request from the user can
+//! Local worker selection and delegation. Only a direct request from the user can
 //! start workers. No model replies, documents, history or piped input.
 use crate::{Agent, Output, Proposal, Session, Source, Turn, native, provider::clean, terminal};
 use anyhow::{Context, Result, bail, ensure};
@@ -6,23 +6,14 @@ use futures_util::{StreamExt, stream::FuturesUnordered};
 use serde_json::{Value, json};
 use std::time::Instant;
 
+mod address;
+pub use address::{Address, Intent, address};
+
 pub(crate) const ROLES: [(&str, &str); 4] = [
-    (
-        "builder",
-        "Prioritize a concrete implementation and explain the key design choice.",
-    ),
-    (
-        "reviewer",
-        "Independently check correctness, counterexamples and regressions. Give actionable fixes.",
-    ),
-    (
-        "tester",
-        "Focus on coverage, boundary cases and concrete tests.",
-    ),
-    (
-        "maintainer",
-        "Look for a simpler solution, compatibility risks and maintenance costs.",
-    ),
+    ("builder", "Propose the implementation."),
+    ("reviewer", "Find a counterexample or regression."),
+    ("tester", "Give concrete tests for boundary cases."),
+    ("maintainer", "Check compatibility and maintainability."),
 ];
 
 #[derive(Debug)]
@@ -41,7 +32,16 @@ pub struct Request<'a> {
     pub assignments: Vec<&'a str>,
 }
 
-pub fn pasted_request(line: &str) -> bool {
+pub fn pasted_request(line: &str, auto: bool) -> bool {
+    if !matches!(address(line), Intent::Chat)
+        || line.starts_with('@')
+        || matches!(swarm(line, auto), Ok(Some(_)))
+        || solo_change(line, true).is_some()
+        || discussion_path(line).is_some()
+        || retry_review(line)
+    {
+        return true;
+    }
     let (cmd, arg) = crate::split(line);
     let task = if matches!(cmd, "/edit" | "/trace" | "/solve" | "/fix" | "/plan") {
         arg
@@ -54,6 +54,266 @@ pub fn pasted_request(line: &str) -> bool {
         task
     };
     matches!(parse(task), Ok(Some(_)))
+}
+
+// A single explicit project focus, never a filename buried in prose or a reply.
+pub fn discussion_path(line: &str) -> Option<&str> {
+    let mut text = intro(line);
+    if line.contains(['\r', '\n'])
+        || !strip_phrase(
+            &mut text,
+            &[
+                "working on",
+                "i'm working on",
+                "im working on",
+                "look at",
+                "take a look at",
+            ],
+        )
+    {
+        return None;
+    }
+    crate::workspace::plan::one_source(text).filter(|path| {
+        text.starts_with(path) || text.strip_prefix("./").is_some_and(|s| s.starts_with(path))
+    })
+}
+
+// "Go ahead" authorizes a repair only together with an independent review.
+// Asking for an opinion alone stays on the read-only path.
+fn second_opinion(mut rest: &str) -> bool {
+    if strip_phrase(
+        &mut rest,
+        &[
+            "get a second opinion",
+            "get it reviewed",
+            "get a second pair of eyes",
+        ],
+    ) {
+        return matches!(
+            rest.to_ascii_lowercase().as_str(),
+            "" | "too" | "as well" | "please"
+        );
+    }
+    if !strip_phrase(&mut rest, &["have", "ask", "get"])
+        || !strip_phrase(
+            &mut rest,
+            &[
+                "someone else",
+                "another agent",
+                "a second agent",
+                "a reviewer",
+            ],
+        )
+    {
+        return false;
+    }
+    take(&mut rest, &["to"]);
+    strip_phrase(
+        &mut rest,
+        &["double check", "double-check", "review", "check"],
+    ) && take(&mut rest, &["it", "that", "this"]).is_some()
+        && matches!(
+            rest.to_ascii_lowercase().as_str(),
+            "" | "too" | "as well" | "please"
+        )
+}
+
+pub fn retry_review(line: &str) -> bool {
+    !line.contains(['\r', '\n'])
+        && matches!(
+            intro(line)
+                .trim_end_matches(['.', '!', '?'])
+                .to_ascii_lowercase()
+                .as_str(),
+            "retry review" | "retry the review" | "retry that review"
+        )
+}
+
+fn edit_verb(text: &str) -> bool {
+    matches!(
+        word(text).0.to_ascii_lowercase().as_str(),
+        "fix"
+            | "repair"
+            | "add"
+            | "implement"
+            | "create"
+            | "build"
+            | "update"
+            | "extend"
+            | "refactor"
+            | "change"
+    )
+}
+
+fn declines_edit(text: &str) -> bool {
+    let lower = text
+        .to_ascii_lowercase()
+        .replace("don't", "do not")
+        .replace("dont ", "do not ");
+    [
+        "no code",
+        "no edits",
+        "no changes",
+        "no implementation",
+        "no files",
+        "without editing",
+        "without changing",
+        "without writing",
+        "do not edit",
+        "do not change",
+        "do not write",
+        "do not implement",
+        "do not modify",
+        "do not run",
+        "never edit",
+        "just explain",
+        "just discuss",
+        "just plan",
+        "just show",
+        "explain only",
+        "plan only",
+        "read only",
+        "read-only",
+    ]
+    .iter()
+    .any(|phrase| lower.contains(phrase))
+}
+
+// Keep conversation, quoted examples and app tasks out of the edit path.
+// An implicit target needs both a current file and a code-specific request.
+pub fn solo_change(line: &str, focused: bool) -> Option<&str> {
+    let task = intro(line);
+    let text = task.trim_end_matches(['.', '!', '?']).trim_end();
+    if !edit_verb(text)
+        || line.contains(['\r', '\n', '@'])
+        || text.contains('?')
+        || declines_edit(text)
+        || line.ends_with('?') && task == line
+    {
+        return None;
+    }
+    let lower = text.to_ascii_lowercase();
+    let path = crate::workspace::plan::one_source(text);
+    let code = lower.split_whitespace().any(|part| {
+        matches!(
+            part,
+            "function"
+                | "method"
+                | "class"
+                | "module"
+                | "parameter"
+                | "argument"
+                | "field"
+                | "validation"
+                | "support"
+                | "parser"
+                | "type"
+                | "struct"
+                | "trait"
+                | "enum"
+        )
+    });
+    let reference = matches!(
+        word(&lower).1,
+        "it" | "this" | "that" | "this file" | "this function"
+    );
+    (path.is_some() || focused && (code || reference)).then_some(task)
+}
+
+fn review_task(text: &str, auto: bool) -> Option<&str> {
+    let text = text.trim_end_matches(['.', '!', '?']).trim_end();
+    let lower = text.to_ascii_lowercase();
+    if declines_edit(text)
+        || lower.split_whitespace().any(|w| {
+            matches!(
+                w.trim_matches([',', '.', ':']),
+                "without" | "not" | "no" | "solo" | "don't" | "dont" | "never" | "skip" | "avoid"
+            )
+        })
+    {
+        return None;
+    }
+    let mut rest = text;
+    if strip_phrase(&mut rest, &["go ahead", "do it", "make the change"]) {
+        take(&mut rest, &["and"]);
+        if second_opinion(rest) {
+            return Some("fix it");
+        }
+    }
+    if !edit_verb(text) {
+        return None;
+    }
+    if let Some(prefix) = [" using a swarm", " with a swarm"]
+        .iter()
+        .find_map(|s| lower.strip_suffix(s))
+    {
+        return Some(text[..prefix.len()].trim_end());
+    }
+    if let Some((prefix, review)) = lower.rsplit_once(" and ")
+        && second_opinion(review)
+    {
+        return Some(text[..prefix.len()].trim_end());
+    }
+    // Opt-in only. Require both an implementation path and coordinated work.
+    (auto
+        && !text.contains(['"', '\'', '?', '@'])
+        && crate::workspace::plan::one_source(text).is_some()
+        && [" and ", " across ", "edge cases", "regression"]
+            .iter()
+            .any(|part| lower.contains(part)))
+    .then_some(text)
+}
+
+// Only a direct, single-line change request can opt into test execution.
+// Never scan task text for extra providers or reparse a previous message.
+pub fn swarm(line: &str, auto: bool) -> Result<Option<Request<'_>>> {
+    if line.contains(['\n', '\r']) {
+        return Ok(None);
+    }
+    let (cmd, arg) = crate::split(line);
+    let mut task = intro(line);
+    let mut names = vec![];
+    if cmd == "/swarm" {
+        task = arg;
+        while task.starts_with('@') {
+            let (id, rest) = crate::split(task);
+            names.push(&id[1..]);
+            task = rest;
+        }
+    } else {
+        if strip_phrase(&mut task, &["use a swarm", "summon a swarm", "run a swarm"]) {
+            if take(&mut task, &["with", "using"]).is_some() {
+                while let Some(id) = name(&mut task) {
+                    names.push(id);
+                    take(&mut task, &["and"]);
+                }
+                ensure!(
+                    !names.is_empty(),
+                    "Name a builder and reviewer, e.g. Codex and Claude."
+                );
+            }
+            take(&mut task, &["to"]);
+        } else {
+            let Some(request) = review_task(task, auto) else {
+                return Ok(None);
+            };
+            task = request;
+        }
+        if !edit_verb(task) || declines_edit(task) {
+            return Ok(None);
+        }
+    }
+    ensure!(
+        names.is_empty() || names.len() == 2 && names[0] != names[1] && !names.contains(&""),
+        "Use two distinct profiles in builder, reviewer order, or omit both for the selected model."
+    );
+    ensure!(!task.is_empty(), MissingTask);
+    Ok(Some(Request {
+        task,
+        names,
+        count: 2,
+        assignments: vec![],
+    }))
 }
 
 // Only the leading instruction selects recipients in natural language.
@@ -93,12 +353,7 @@ fn name<'a>(input: &mut &'a str) -> Option<&'a str> {
     Some(id)
 }
 
-pub fn parse(mut line: &str) -> Result<Option<Request<'_>>> {
-    // Never search the body for a trigger. Multiline documents require
-    // an explicit command rather than a natural-language heading.
-    if !line.starts_with("/summon ") && line.contains(['\r', '\n']) {
-        return Ok(None);
-    }
+fn intro(mut line: &str) -> &str {
     for _ in 0..5 {
         if take(
             &mut line,
@@ -126,11 +381,21 @@ pub fn parse(mut line: &str) -> Result<Option<Request<'_>>> {
             break;
         }
     }
+    line
+}
+
+pub fn parse(mut line: &str) -> Result<Option<Request<'_>>> {
+    // Never search the body for a trigger. Multiline documents require
+    // an explicit command rather than a natural-language heading.
+    if !line.starts_with("/summon ") && line.contains(['\r', '\n']) {
+        return Ok(None);
+    }
+    line = intro(line);
     let Some(verb) = take(
         &mut line,
         &[
-            "/summon", "summon", "spawn", "launch", "use", "ask", "have", "run", "spin", "call",
-            "start",
+            "/summon", "summon", "spawn", "launch", "use", "ask", "have", "get", "let", "run",
+            "spin", "call", "start",
         ],
     ) else {
         return Ok(None);
@@ -173,6 +438,7 @@ pub fn parse(mut line: &str) -> Result<Option<Request<'_>>> {
     // "/summon TASK" can include ordinary articles. Only strip a count
     // when it actually describes workers.
     let original = line;
+    let both = !command && take(&mut line, &["both"]).is_some();
     let article = take(&mut line, &["a", "an", "another"]).is_some();
     let first = word(line).0;
     let count = match first.to_ascii_lowercase().as_str() {
@@ -226,6 +492,19 @@ pub fn parse(mut line: &str) -> Result<Option<Request<'_>>> {
     if command && noun.is_none() && names.is_empty() && article {
         line = original;
     }
+    if !command
+        && (!address::assignment(verb, line)
+            || (verb.eq_ignore_ascii_case("use")
+                && noun.is_none()
+                && !names.is_empty()
+                && !address::group_task(line)))
+    {
+        return Ok(None);
+    }
+    ensure!(
+        !both || names.is_empty() || names.len() == 2,
+        "Name both agents or choose two from /agents. Nothing sent."
+    );
     if !command
         && noun.is_none()
         && names.len() < 2
@@ -312,17 +591,34 @@ pub fn parse(mut line: &str) -> Result<Option<Request<'_>>> {
 }
 
 fn strip_phrase(input: &mut &str, phrases: &[&str]) -> bool {
-    for phrase in phrases {
-        if let Some((head, tail)) = input.split_at_checked(phrase.len())
-            && head.eq_ignore_ascii_case(phrase)
-            && (tail.is_empty()
-                || tail.starts_with([' ', ',', ':'])
-                || matches!(tail, "." | "!" | "?"))
+    // Accept extra spaces between instruction words without normalizing the
+    // original task or losing byte offsets in Unicode text.
+    'phrase: for phrase in phrases {
+        let mut rest = *input;
+        for (i, part) in phrase.split(' ').enumerate() {
+            if i > 0 {
+                let tail = rest.trim_start_matches([' ', '\t']);
+                if tail.len() == rest.len() {
+                    continue 'phrase;
+                }
+                rest = tail;
+            }
+            let Some((head, tail)) = rest.split_at_checked(part.len()) else {
+                continue 'phrase;
+            };
+            if !head.eq_ignore_ascii_case(part) {
+                continue 'phrase;
+            }
+            rest = tail;
+        }
+        if rest.is_empty()
+            || rest.starts_with([' ', '\t', ',', ':'])
+            || matches!(rest, "." | "!" | "?")
         {
-            *input = if matches!(tail, "." | "!" | "?") {
+            *input = if matches!(rest, "." | "!" | "?") {
                 ""
             } else {
-                tail.trim_start_matches([' ', ',', ':'])
+                rest.trim_start_matches([' ', '\t', ',', ':'])
             };
             return true;
         }
@@ -418,7 +714,7 @@ impl Request<'_> {
             } else {
                 "Follow only your assigned user task."
             };
-            worker.capabilities.push(format!("You are @{}. Work independently. Follow your assignment if the user names your role or model. Default focus: {focus}",worker.id));
+            worker.capabilities.push(format!("You are @{}. Work independently. {focus} Follow only your own part of the request. Do not answer for other roles.", worker.id));
             ensure!(
                 !workers.iter().any(|a: &Agent| a.id == worker.id),
                 "Choose distinct agent names."
@@ -477,6 +773,10 @@ impl Session {
             .enumerate()
             .map(|(index, worker)| {
                 let mut messages = messages.clone();
+                if !edit {
+                    let system = &mut messages[0]["content"];
+                    *system = json!(format!("{}\nAnswer directly in concise plain text. Skip role labels, headings and introductions. Keep any requested code exact.", system.as_str().unwrap()));
+                }
                 if let Some(mut data) = payload.clone() {
                     data["task"] = json!(assignments[index]);
                     messages.last_mut().unwrap()["content"] = json!(data.to_string());
@@ -521,38 +821,44 @@ impl Session {
             .collect();
         session
             .jobs
-            .watch(session, task, &workers, Some(assignments), async {
-                while let Some((id, answer)) = session.jobs.next_reply(pending.next()).await {
-                    terminal::before_reply();
-                    let seconds = started.elapsed().as_secs_f32();
-                    let title = session.jobs.title(id);
-                    let result = answer.and_then(|(patch, text)| {
-                        if let Some(patch) = patch {
-                            patches.push((id.clone(), patch));
-                        } else {
-                            if session.interactive && totemcli::styled() {
-                                println!("\n  {title}");
-                                terminal::reply::block(&clean(&text))?;
+            .watch(
+                session,
+                task,
+                &workers,
+                crate::jobs::Work::Advice(assignments),
+                async {
+                    while let Some((id, answer)) = session.jobs.next_reply(pending.next()).await {
+                        terminal::before_reply();
+                        let seconds = started.elapsed().as_secs_f32();
+                        let title = session.jobs.title(id);
+                        let result = answer.and_then(|(patch, text)| {
+                            if let Some(patch) = patch {
+                                patches.push((id.clone(), patch));
                             } else {
-                                println!("\n  {title}  ·  {seconds:.1}s\n{}", clean(&text));
+                                if session.interactive && totemcli::styled() {
+                                    println!("\n  {title}");
+                                    terminal::reply::block(&clean(&text))?;
+                                } else {
+                                    println!("\n  {title}  ·  {seconds:.1}s\n{}", clean(&text));
+                                }
+                                replies.push(format!("@{id}\n{text}"));
                             }
-                            replies.push(format!("@{id}\n{text}"));
+                            Ok(())
+                        });
+                        if let Err(e) = result {
+                            if e.is::<futures_util::future::Aborted>() {
+                                stopped += 1;
+                                eprintln!("  {title} · stopped · {seconds:.1}s");
+                            } else {
+                                failed += 1;
+                                eprintln!("  {title} · failed · {}", clean(&format!("{e:#}")));
+                            }
+                        } else if edit {
+                            eprintln!("  {title} · proposed changes · {seconds:.1}s");
                         }
-                        Ok(())
-                    });
-                    if let Err(e) = result {
-                        if e.is::<futures_util::future::Aborted>() {
-                            stopped += 1;
-                            eprintln!("  {title} · stopped · {seconds:.1}s");
-                        } else {
-                            failed += 1;
-                            eprintln!("  {title} · failed · {}", clean(&format!("{e:#}")));
-                        }
-                    } else if edit {
-                        eprintln!("  {title} · proposed changes · {seconds:.1}s");
                     }
-                }
-            })
+                },
+            )
             .await;
         drop(pending);
         if edit && !patches.is_empty() {
@@ -584,7 +890,7 @@ impl Session {
             "{failed} of {count} agents failed. No extra requests made."
         );
         if stopped > 0 {
-            eprintln!("  {stopped} of {count} stopped · /jobs to inspect the remaining results");
+            eprintln!("  {stopped} of {count} stopped");
         } else if !edit && conversational {
             replies.sort();
             self.record_chat(task, replies.join("\n\n"));
@@ -596,6 +902,127 @@ impl Session {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn direct_verified_repair_requires_explicit_swarm_intent() -> Result<()> {
+        let request = swarm("Fix free shipping at $50 using a swarm.", false)?.unwrap();
+        assert_eq!(request.task, "Fix free shipping at $50");
+        assert!(request.names.is_empty());
+        let request = swarm(
+            "Use a swarm with Codex and Claude to fix the $50 cutoff.",
+            false,
+        )?
+        .unwrap();
+        assert_eq!(request.names, ["codex", "claude"]);
+        assert_eq!(request.task, "fix the $50 cutoff.");
+        assert!(pasted_request("Fix this with a swarm.", false));
+        assert!(swarm("Use a swarm with Codex and Codex to fix this", false).is_err());
+        for text in [
+            "Fix the bug",
+            "Don't fix this using a swarm",
+            "Fix it without using a swarm",
+            "Explain 'fix this with a swarm'",
+            "fix this\nusing a swarm",
+            "Use a swarm to review this",
+        ] {
+            assert!(swarm(text, false)?.is_none(), "{text}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn conversational_review_is_direct_and_scoped() -> Result<()> {
+        let first = "working on pickup.py. should we let people book til closing?";
+        assert_eq!(discussion_path(first), Some("pickup.py"));
+        assert!(pasted_request(first, false));
+        for line in [
+            "working on a.py and b.py",
+            "look at ../outside.py",
+            "look at secrets.py",
+            "look at test_example.py",
+            "look at this\nworking on pickup.py",
+            "they said working on pickup.py",
+        ] {
+            assert!(discussion_path(line).is_none(), "{line}");
+        }
+        for (prompt, task) in [
+            ("ok can u fix pickup.py with a swarm", "fix pickup.py"),
+            (
+                "okay, could u pls repair that using a swarm?",
+                "repair that",
+            ),
+            (
+                "ok go ahead and have someone else double check it too",
+                "fix it",
+            ),
+            ("go ahead and ask another agent to review this.", "fix it"),
+            (
+                "fix pickup.py and have someone else double-check it",
+                "fix pickup.py",
+            ),
+        ] {
+            let pair = swarm(prompt, false)?.unwrap();
+            assert!(pair.names.is_empty());
+            assert_eq!(pair.task, task);
+            assert!(pasted_request(prompt, false));
+        }
+        for prompt in [
+            "ok go ahead",
+            "what if i say go ahead and have someone else double check it too",
+            "ok don't fix pickup.py with a swarm",
+            "have someone else double check it too",
+            "can u explain 'fix pickup.py with a swarm'",
+            "ok can u fix pickup.py\nwith a swarm",
+            "fix pickup.py and do not use agents",
+            "fix pickup.py solo and check edge cases",
+            "fix pickup.py",
+            "fix pickup.py and other.py",
+            first,
+        ] {
+            assert!(swarm(prompt, true)?.is_none(), "{prompt}");
+        }
+        let complex = "ok can u fix pickup.py and cover the edge cases";
+        assert!(swarm(complex, false)?.is_none());
+        assert!(swarm(complex, true)?.is_some());
+        assert!(pasted_request(complex, true));
+        Ok(())
+    }
+
+    #[test]
+    fn plain_edits_require_an_action_and_a_concrete_scope() -> Result<()> {
+        for prompt in [
+            "can u fix maths.py",
+            "could you add multiply to maths.py?",
+            "implement the new method in `lib/math.rs`",
+            "extend maths.py to skip empty rows",
+        ] {
+            assert!(solo_change(prompt, false).is_some(), "{prompt}");
+            assert!(pasted_request(prompt, false));
+            assert!(swarm(prompt, false)?.is_none());
+        }
+        assert!(solo_change("add a multiply function", false).is_none());
+        assert!(solo_change("add a multiply function", true).is_some());
+        for text in [
+            "why change maths.py?",
+            "can you explain how to add logging to maths.py",
+            "ok\nfix maths.py",
+            "go ahead",
+            "add 2 and 3",
+            "add logging to maths.py, just plan",
+            "add logging to maths.py but don't edit files",
+            "fix maths.py? no code please",
+            "look at maths.py",
+            "they said 'add validation to maths.py'",
+            "@claude add validation to maths.py",
+        ] {
+            assert!(solo_change(text, true).is_none(), "{text}");
+            assert!(swarm(text, true)?.is_none(), "{text}");
+        }
+        assert!(retry_review("ok retry the review"));
+        assert!(!retry_review("ok\nretry review"));
+        assert!(pasted_request("retry review", false));
+        Ok(())
+    }
+
     #[test]
     fn only_direct_requests_delegate() -> Result<()> {
         for text in [
@@ -612,6 +1039,9 @@ mod tests {
             "summoner agents",
             "fix this\nsummon agents",
             "use agentic tools",
+            "use both values in the calculation",
+            "use both Claude and Codex as examples in the docs",
+            "use Codex and Claude in a sample sentence",
         ] {
             assert!(parse(text)?.is_none(), "{text}");
         }

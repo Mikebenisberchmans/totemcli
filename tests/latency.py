@@ -83,8 +83,10 @@ def run(binary, folder, port):
                 os.write(master, b"test\n")
                 reply = prompt()
                 elapsed = time.perf_counter_ns() - start
-                if b"x" * 6000 not in reply:
-                    raise ValueError("Ready prompt arrived before the full 6,000 deltas")
+                # The composer can repaint between chunks. Only the synthetic
+                # response produces this marker. Catch missing and repeated deltas.
+                if reply.count(b"x") != 6000:
+                    raise ValueError("Expected exactly 6,000 streamed deltas before the prompt")
                 measurements["saved 6k deltas" if args else "6k deltas"] = elapsed
                 return measurements
             finally:

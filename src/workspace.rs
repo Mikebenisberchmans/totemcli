@@ -126,7 +126,7 @@ pub async fn find(needle: &str) -> Result<Vec<String>> {
     Ok(matches)
 }
 
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
 pub struct Source {
     pub path: String,
     pub text: String,
@@ -240,6 +240,8 @@ pub struct Proposal {
     pub checked: Vec<Source>,
     #[serde(default)]
     pub check_failed: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub baseline_passed: bool,
 }
 
 impl Change {
@@ -395,6 +397,10 @@ impl Change {
 }
 
 impl Proposal {
+    pub fn same_sources(&self, files: &[Source]) -> bool {
+        self.files().map(|c| &c.source).eq(files)
+    }
+
     pub fn new(files: &[Source], answer: &str) -> Result<Self> {
         ensure!(!files.is_empty(), "Select a source file");
         let answer = answer.trim();
@@ -449,6 +455,7 @@ impl Proposal {
             others: changes.collect(),
             checked: vec![],
             check_failed: false,
+            baseline_passed: false,
         })
     }
 

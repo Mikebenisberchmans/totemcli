@@ -1,10 +1,12 @@
 //! Interactive-only state. Scripts never see menus, prompts or history.
 mod composer;
 mod connect;
+#[cfg(unix)]
+mod live;
 mod motion;
 pub(crate) mod reply;
 mod speaker;
-use crate::{HELP, Session, images, native::Adapter, provider::clean, split};
+use crate::{HELP, Session, images, native::Adapter, provider::clean, split, summon};
 use anyhow::{Result, ensure};
 pub(crate) use motion::before_reply;
 use rustyline::{
@@ -24,6 +26,7 @@ struct Shortcuts {
     status: String,
     follow_up: bool,
     just_selected: bool,
+    committing: std::cell::Cell<bool>,
     exit: composer::Exit,
     draft: images::Draft,
     logo: motion::Logo,
@@ -55,7 +58,7 @@ impl Completer for Shortcuts {
                     crate::workspace::complete(&self.root, rest),
                 ));
             }
-            Some(("/edit" | "/solve" | "/plan" | "/fix" | "/summon", rest))
+            Some(("/edit" | "/solve" | "/plan" | "/fix" | "/summon" | "/swarm", rest))
                 if rest.starts_with('@') =>
             {
                 pos - rest.len()
@@ -165,6 +168,7 @@ fn editor(
         status: String::new(),
         follow_up: false,
         just_selected: false,
+        committing: std::cell::Cell::new(false),
         exit,
         draft: draft.clone(),
     }));
@@ -182,6 +186,54 @@ impl Session {
 
     fn model_label(&self) -> &str {
         Adapter::display(&self.state.model)
+    }
+
+    // Resolve against the same roster as @name. Never turn a missing CLI
+    // into a server model ID or forward the request to the current worker.
+    fn recipient(&mut self, request: &summon::Address<'_>) -> Result<String> {
+        let id = request.id;
+        let profile = self.profile(id).map_err(|_| {
+            anyhow::anyhow!("@{id} unavailable · check /agents and installed CLIs. Nothing sent.")
+        })?;
+        let mut model = profile.model(&self.state.model);
+        ensure!(!model.is_empty(), "Choose a model first with /model NAME.");
+        let direct = crate::provider::direct_agents().iter().any(|a| a.id == id);
+        if let Some(cli) = Adapter::from_model(model) {
+            ensure!(
+                cli.executable().is_some(),
+                "Install {} and sign in. Nothing sent.",
+                cli.label()
+            );
+            // Keep a version selected with --model when reselecting the same CLI.
+            if direct && Adapter::from_model(&self.state.model).is_some_and(|a| a.id() == cli.id())
+            {
+                model = &self.state.model;
+            }
+        }
+        let pin = format!("@{id}");
+        if request.once {
+            return Ok(pin);
+        }
+        let agent = if direct { String::new() } else { pin };
+        let changed = self.state.model != model || self.state.settings.agent != agent;
+        self.handoff(model.to_owned(), agent);
+        let label = if direct {
+            clean(self.model_label()).into_owned()
+        } else {
+            format!("@{id}")
+        };
+        let verb = if changed {
+            "Switched to"
+        } else {
+            "Already using"
+        };
+        let tick = if totemcli::styled() {
+            "\x1b[38;5;78m✓\x1b[0m"
+        } else {
+            "✓"
+        };
+        println!("  {tick} {verb} {label} for this chat");
+        Ok(String::new())
     }
 
     fn summary(&self, follow_up: bool) -> String {
@@ -211,7 +263,10 @@ impl Session {
         if !follow_up || window != "balanced" {
             label.push_str(&format!("  ·  {window}"));
         }
-        if follow_up && let Some(file) = &self.state.file {
+        if self.auto_review {
+            label.push_str("  ·  auto review");
+        }
+        if follow_up && let Some(file) = self.state.file.as_deref().or_else(|| self.focus()) {
             label.push_str(&format!("  ·  {}", clean(file)));
         }
         if let Some(target) = self.backup_target() {
@@ -307,6 +362,11 @@ impl Session {
                 menu.add("Connect an API", "/connect");
                 menu.add("MCP tools", "/mcp");
                 menu.add("Model pool", "/pool");
+                if self.auto_review {
+                    menu.add("Review only when asked", "/swarm off");
+                } else {
+                    menu.add("Auto-review complex fixes this session", "/swarm auto");
+                }
                 if self.provider.connected() {
                     menu.add("Disconnect API", "/disconnect");
                 }
@@ -409,6 +469,12 @@ impl Session {
             self.agent_label(),
             self.state.settings.window.name()
         );
+        if self.auto_review {
+            println!("  Auto review · this session");
+        }
+        if let Some(path) = self.focus() {
+            println!("  Discussing · {} (read only)", clean(path));
+        }
         if self.provider.uses_tunnel() {
             println!("  AWS router on demand · /route or @auto connects");
         } else if self.provider.router.is_some() {
@@ -451,16 +517,22 @@ impl Session {
         for path in &self.state.guards {
             lines.push(format!("  local guard · {}", clean(path)));
         }
-        if let Some(patch) = &self.state.proposal {
+        if self.state.review_paused() {
+            lines.push(
+                "  Review paused · retry review   ·   show the diff   ·   discard it".to_owned(),
+            );
+        } else if let Some(patch) = &self.state.proposal {
             let status = if patch.check_failed {
                 "test failed or incomplete"
             } else if patch.checked.is_empty() {
                 "untested"
+            } else if patch.baseline_passed {
+                "existing checks passed"
             } else {
                 "test passed"
             };
             lines.push(format!(
-                "  Pending edit · {status} · /diff to review · /discard to drop"
+                "  Pending edit · {status} · show the diff   ·   discard it"
             ));
         }
         lines
@@ -595,6 +667,31 @@ async fn run_desktop(
     }
 }
 
+// Only the next typed answer to our own question can be a bare yes/no.
+// After discussing a patch, require an explicit reference to the edit.
+fn edit_answer(line: &str, just_asked: bool) -> Option<&'static str> {
+    match line
+        .trim_end_matches(['.', '!'])
+        .to_ascii_lowercase()
+        .as_str()
+    {
+        "y" | "yes" if just_asked => Some("/apply"),
+        "n" | "no" if just_asked => Some("/discard"),
+        "apply it"
+        | "apply the change"
+        | "apply the changes"
+        | "yes apply it"
+        | "yes, apply it"
+        | "looks good, apply it"
+        | "go ahead and apply it" => Some("/apply"),
+        "discard it" | "discard the change" | "discard the changes" | "no, discard it" => {
+            Some("/discard")
+        }
+        "show the diff" | "show me the diff" => Some("/diff"),
+        _ => None,
+    }
+}
+
 pub async fn run(mut session: Session, warning: Option<String>) -> Result<()> {
     session.interactive = true;
     let decorated = totemcli::styled() && totemcli::columns() >= 32;
@@ -614,11 +711,14 @@ pub async fn run(mut session: Session, warning: Option<String>) -> Result<()> {
     };
     bind_palette(&mut editor);
     let mut initial = String::new();
+    let mut confirming_edit = false;
     let mut desktop = crate::computer::Desktop::default();
     loop {
         let prompt = if decorated {
             let helper = editor.helper_mut().unwrap();
-            helper.follow_up = !session.state.history.is_empty();
+            helper.follow_up = !session.state.history.is_empty()
+                || session.state.proposal.is_some()
+                || session.state.review_paused();
             helper.status = session.summary(helper.follow_up);
             // Menu and file-drop erasures must reach the terminal before
             // rustyline paints the next prompt through its own writer.
@@ -638,6 +738,7 @@ pub async fn run(mut session: Session, warning: Option<String>) -> Result<()> {
         };
         exit.disarm();
         let pasted = draft.take_paste();
+        let just_asked = std::mem::take(&mut confirming_edit);
         let mut from_menu = false;
         let helper = editor.helper_mut().unwrap();
         // Very small terminals have no guide and skip the final editor repaint.
@@ -693,12 +794,17 @@ pub async fn run(mut session: Session, warning: Option<String>) -> Result<()> {
             from_menu = true;
         }
         initial.clear();
-        if pasted && crate::summon::pasted_request(raw.trim()) {
-            // Keep it in the editor. Only a separate submit can authorize a
-            // pasted instruction that would start additional workers.
-            println!("  Pasted agent request · nothing sent. Enter to run or Esc Esc to clear.");
-            initial = raw;
-            continue;
+        if session.state.proposal.is_some() || session.state.review_paused() {
+            let answer = edit_answer(raw.trim(), just_asked);
+            if pasted && (answer.is_some() || matches!(raw.trim(), "/apply" | "/discard")) {
+                println!("  Pasted reply · Enter to confirm or Esc Esc to clear");
+                initial = raw;
+                confirming_edit = just_asked;
+                continue;
+            }
+            if let Some(command) = answer {
+                raw = command.into();
+            }
         }
         let attachments = match draft.take(&mut raw) {
             Ok(images) => images,
@@ -707,6 +813,22 @@ pub async fn run(mut session: Session, warning: Option<String>) -> Result<()> {
                 continue;
             }
         };
+        if pasted && summon::pasted_request(raw.trim(), session.auto_review) {
+            // Keep it in the editor. Only a separate submit can authorize a
+            // pasted instruction that would start additional workers.
+            if crate::summon::discussion_path(raw.trim()).is_some() {
+                println!("  Include this file? Enter to send or Esc Esc to clear.");
+            } else {
+                println!(
+                    "  Pasted agent request · nothing sent. Enter to run or Esc Esc to clear."
+                );
+            }
+            for image in attachments {
+                initial.push_str(&draft.add(image.bytes)?);
+            }
+            initial.push_str(&raw);
+            continue;
+        }
         if decorated && attachments.is_empty() {
             match raw.trim() {
                 "?" => raw = "/help".into(),
@@ -890,10 +1012,44 @@ pub async fn run(mut session: Session, warning: Option<String>) -> Result<()> {
             && attachments.is_empty()
             && !menu_choice
             && !from_menu;
+        let address = match summon::address(line) {
+            summon::Intent::Chat => None,
+            summon::Intent::Direct(request) => Some(request),
+            summon::Intent::Clarify => {
+                println!("  Choose an agent with @name or /agents · nothing sent.");
+                for image in attachments {
+                    initial.push_str(&draft.add(image.bytes)?);
+                }
+                continue;
+            }
+        };
+        let mut target = String::new();
+        if let Some(request) = &address {
+            target = match session.recipient(request) {
+                Ok(pin) => pin,
+                Err(err) => {
+                    eprintln!("  ! {}", clean(&err.to_string()));
+                    continue;
+                }
+            };
+            if !request.once {
+                desktop = crate::computer::Desktop::default();
+                if request.task.is_empty() {
+                    session.checkpoint("idle")?;
+                    for image in attachments {
+                        initial.push_str(&draft.add(image.bytes)?);
+                    }
+                    continue;
+                }
+            }
+        }
         // Journal before a worker request or write. Local settings only need
         // one durable save, and read-only commands never touch the journal.
         let turn = !action.starts_with('/')
-            || matches!(action, "/edit" | "/solve" | "/apply" | "/fix" | "/summon")
+            || matches!(
+                action,
+                "/edit" | "/solve" | "/apply" | "/fix" | "/summon" | "/swarm"
+            )
             || (action == "/trace" && !arg.is_empty());
         let settings = matches!(
             action,
@@ -932,6 +1088,7 @@ pub async fn run(mut session: Session, warning: Option<String>) -> Result<()> {
                 action,
                 "/edit"
                     | "/summon"
+                    | "/swarm"
                     | "/route"
                     | "/solve"
                     | "/check"
@@ -948,15 +1105,50 @@ pub async fn run(mut session: Session, warning: Option<String>) -> Result<()> {
         let desktop_model = desktop.attached().then(|| session.state.model.clone());
         let departure =
             departure.filter(|_| !action.starts_with('/') || matches!(action, "/edit" | "/summon"));
-        let outcome = tokio::select! {
-            _=tokio::signal::ctrl_c()=> {
-                exit.arm();
-                eprintln!("\n  Interrupted locally. Remote execution may continue.");
-                None
-            },
-            result=motion::during_send(departure, session.command(line))=>Some(result),
+        let had_proposal = session.state.proposal.is_some();
+        let outcome = {
+            #[cfg(unix)]
+            let dock = (waiting && decorated && session.mcp.is_none()).then(|| {
+                let label = if target.is_empty() {
+                    session.summary(true)
+                } else {
+                    format!("{target}  ·  this reply")
+                };
+                (session.jobs.clone(), label)
+            });
+            let work = motion::during_send(
+                departure,
+                Box::pin(async {
+                    if let Some(request) = address {
+                        // The task is data. Never parse a second command or
+                        // delegation from inside a single-recipient instruction.
+                        session
+                            .ask_target(&target, request.task, false, false, false)
+                            .await
+                    } else {
+                        session.command(line).await
+                    }
+                }),
+            );
+            #[cfg(unix)]
+            let work = async {
+                if let Some((jobs, label)) = dock {
+                    live::during(&jobs, &label, work).await
+                } else {
+                    work.await
+                }
+            };
+            tokio::select! {
+                _=tokio::signal::ctrl_c()=> None,
+                result=work=>Some(result),
+            }
         };
+        if outcome.is_none() {
+            exit.arm();
+            eprintln!("\n  Interrupted locally. Remote execution may continue.");
+        }
         session.images.clear();
+        initial = session.jobs.take_draft();
         if desktop_model.is_some_and(|model| model != session.state.model) {
             desktop = crate::computer::Desktop::default();
             eprintln!("  Model changed · desktop detached. Use /computer use APP to reconnect.");
@@ -982,11 +1174,23 @@ pub async fn run(mut session: Session, warning: Option<String>) -> Result<()> {
         }
         match outcome {
             Some(Err(err)) => eprintln!("  ! {}", clean(&format!("{err:#}"))),
-            Some(Ok(None)) if matches!(action, "/edit" | "/solve" | "/fix") => {
-                if action == "/edit" && !session.state.inputs.is_empty() {
-                    println!("  /check pending to test the proposed diff in isolation");
+            Some(Ok(None))
+                if session.state.proposal.is_some() && (!had_proposal || action == "/diff") =>
+            {
+                let patch = session.state.proposal.as_ref().unwrap();
+                if patch.checked.is_empty() {
+                    println!("  Untested change");
+                } else if patch.baseline_passed {
+                    println!(
+                        "  Existing tests also passed before this change. Check the new behavior."
+                    );
                 }
-                println!("  Review only · /apply to write · /discard to drop")
+                if initial.is_empty() {
+                    println!("  Apply this change?  [y] Yes  [n] No");
+                    confirming_edit = true;
+                } else {
+                    println!("  Change ready · ask a question or say “apply it”");
+                }
             }
             _ => {}
         }

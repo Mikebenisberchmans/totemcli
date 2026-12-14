@@ -167,6 +167,12 @@ fn target(goal: &str, apps: &[App]) -> Option<String> {
     }
 }
 
+// A coding turn should not enter the app picker on a model's initiative.
+// Match a desktop target in the current request without enumerating windows.
+pub fn names_app(goal: &str) -> bool {
+    target(goal, &[]).is_some()
+}
+
 fn open_only(goal: &str, name: &str) -> bool {
     let Some(tail) = ["open", "launch", "start"]
         .into_iter()

@@ -1,6 +1,6 @@
 [package]
 name = "totemcli"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2024"
 description = "A terminal coding assistant for personal models, reviewable edits and isolated regression checks"
 readme = "README.md"

@@ -3,7 +3,7 @@
 [![CI](https://github.com/brandontautuan/totemcli/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/brandontautuan/totemcli/actions/workflows/ci.yml) · [Contribute](CONTRIBUTING.md) · [Report a bug](https://github.com/brandontautuan/totemcli/issues/new?template=bug.yml) · [Request a feature](https://github.com/brandontautuan/totemcli/issues/new?template=feature.yml) · [Security](SECURITY.md)
 
 ```text
-  ✦  TotemCLI  v0.2.0
+  ✦  TotemCLI  v0.3.0
      ~/workspace
 
                                           ⢀⣀
@@ -25,7 +25,7 @@
     Codex CLI  ·  solo  ·  balanced  ·  auto backup → Claude Code     /settings
 ```
 
-TotemCLI is a Rust coding assistant for one developer. Bring your own model, reproduce a failing test and review the proposed fix in your terminal. You decide when to write the change.
+TotemCLI is a Rust coding assistant for one developer. Bring your own model, ask for a feature or fix, and review the diff in your terminal. You decide when to write the change.
 
 [Quick start](#quick-start) · [Personal profiles](#personal-profiles) · [Roadmap and measurements](docs/roadmap.md) · [Contributors](CONTRIBUTORS.md) · [MIT license](LICENSE)
 
@@ -56,7 +56,7 @@ Run `make install` to install from the checkout.
 
 </details>
 
-Type your task. TotemCLI uses your configured or saved model. Otherwise it looks on your PATH for Codex CLI first, then Claude Code. Startup runs neither CLI and makes no model request. Without an installed CLI, use `/connect` to add an API key or `/models` to browse your configured server. Solo runs one worker at a time. Routing and parallel workers are opt-in.
+Type your task. TotemCLI uses your configured or saved model. Otherwise it looks on your PATH for Codex CLI first, then Claude Code. Startup runs neither CLI and makes no model request. Without an installed CLI, use `/connect` to add an API key or `/models` to browse your configured server. Solo runs one worker at a time. Routing and extra workers are opt-in. You can [ask for a second opinion in the conversation](#fix-a-bug-with-a-swarm).
 
 **Automatic backup is on for fresh interactive setups.** With both CLIs installed, the line below the prompt shows which account can take over on a usage limit. Sign in to each CLI you want to use. A handoff shares the task and selected inputs with that provider and can incur charges. Use `/backup off` before your first request to stay on one account, then `/default` to remember that choice.
 
@@ -159,6 +159,24 @@ One server can be connected at a time. Tool-enabled chat uses one worker and one
 
 ### Switch workers and manage context
 
+You can choose who answers in plain English.
+
+| What you type | What happens |
+| --- | --- |
+| `i wanna talk to claude` | Selects Claude Code for this chat. The switch runs locally. Your next message goes to Claude. |
+| `ask codex to review the selected file` | Sends one request to Codex with the selected inputs and any pinned goal. The next message still goes to Claude. |
+| `switch back to codex and explain the test` | Selects Codex and sends the question in the same turn. |
+| `can we switch to claude?` | Switches locally and leaves the next prompt ready for Claude. |
+| `ask both Claude and Codex to review this file` | Sends the selected inputs to both workers for one turn. |
+| `Have Claude and Codex been used in this chat?` | Keeps your current chat settings. Mentioning providers in a question does not assign them work. |
+| `talk to @builder` | Selects a configured agent or pool alias. Typing `@builder` alone also works. |
+
+Switches use the compact context described below. They override Auto for this chat and leave saved defaults alone. A one-off request uses the same fresh context as `@name TASK`. If the name is missing from `/agents`, TotemCLI stops locally. The built-in names `Claude` and `Codex` use the installed CLIs unless you supply a custom roster.
+
+Natural switches work on a single interactive line. Pasted requests need a separate Enter. Check the prompt footer for the recipient before sending. For an unclear switch like `switch to claud`, TotemCLI asks you to choose an agent locally. Type `@claude` to switch, or use `/agents` to see available names.
+
+Questions like “Can I use Claude to review code without signing in?” follow the current chat’s normal routing and backup policy. The provider you mention receives no special assignment. Use `/backup off` with a fixed model to keep requests on one account.
+
 | Command | Effect |
 | --- | --- |
 | `/agent solo` | Send ordinary requests straight to the active model. This is the starting mode. |
@@ -175,7 +193,7 @@ Outside the model pool, on a recognized usage or rate limit, automatic backup re
 
 The backup can receive your task, current diff, selected files, visible checks, repair feedback, goal, decisions and latest instruction. The raw chat transcript, private profile instructions, guards and images stay out of the handoff. After a successful switch, the new model stays active for the session. Automatic selection skips the exhausted account on later turns. Saved defaults stay unchanged. A fixed default profile hands off to Solo.
 
-An explicit `@name` request, two-worker comparison, image turn, desktop request or fixed specialist outside the model pool stays on its chosen worker. Authentication errors, interrupted replies, timeouts and router errors never trigger a switch. In automatic mode a context overflow with history can trigger one shorter retry on the same model.
+An explicit `@name` request, named builder and reviewer, two-worker comparison, image turn, desktop request or fixed specialist outside the model pool stays on its chosen worker. An unnamed build and review can share one automatic switch. If the reviewer hits a usage limit, the replacement reviews the existing diff. Authentication errors, interrupted replies, timeouts and router errors never trigger a switch. In automatic mode a context overflow with history can trigger one shorter retry on the same model.
 
 ### Keyboard and images
 
@@ -190,7 +208,9 @@ Type `?` for keyboard shortcuts or `@` to browse agents. Keep typing to filter n
 
 When there’s room, the welcome screen centers the Totem mark above the prompt. It opens with a spin, then shuffles through six animations while the draft is empty. Each ends in the original pose. Typing stops the motion immediately. Send your first message or `/edit` and the dots scatter as the request starts. The effect ends as soon as the reply arrives. Short windows and long drafts can leave too little room for the animation. Use `TOTEMCLI_MOTION=off totemcli` for a still logo or `NO_COLOR=1 totemcli` for plain text.
 
-After you send a message, the input stays near the bottom of the terminal. Type `/` for commands or `@` for agents. The menu opens above your draft. The waiting indicator clears when the reply starts, and the heading shows which model answered. Scroll up in your terminal to read earlier turns. Long prose wraps for reading, while saved responses and piped output keep their original formatting.
+In a color terminal on macOS or Linux with at least 32 columns and 16 rows, the input stays at the bottom while the model works. You can type a follow-up as the answer arrives. It stays local until you press **Enter** at the returned prompt. **Esc twice** clears it. Live agent controls still work during parallel runs. At the prompt, type `/` for commands or `@` for agents.
+
+A green dot identifies the responding agent. Chat shows code blocks and inline code in green. In diff blocks, additions are green and deletions are red. A code example is only a suggestion. A proposed file edit has a separate approval prompt. Scroll up for earlier turns. Saved replies, pipes and plain output keep their original formatting.
 
 ### Desktop on macOS
 
@@ -285,7 +305,7 @@ If the check imports a local helper, use `/with helpers.py` after `/test`. You c
 1. TotemCLI runs the original check. If it passes, the run stops before contacting a model. Missing modules, inactive checks and Python test syntax errors also stop the run. A failing assertion or syntax error in the implementation can start a repair.
 2. The selected model receives the task, selected source, check, supporting files and failure output. It gets at most two attempts, including feedback on the first rejected edit or failing test.
 3. Each attempt uses a fresh temporary copy. TotemCLI checks whether the source or test inputs changed after routing and before retrying. Only a passing proposal appears for review. Inspect the change for correctness beyond the supplied tests.
-4. Use `/apply` to write or `/discard` to drop it. TotemCLI rechecks the source, test and supporting files for changes before writing. Resolve a pending change before switching files. Switching to a different file clears the current checks.
+4. Answer `yes` to write or `no` to drop the proposal. You can also use `/apply` or `/discard`. TotemCLI rechecks the source, test and supporting files for changes before writing. Resolve a pending change before switching files. Switching to a different file clears the current checks.
 
 **Check scope.** The verifier uses macOS `sandbox-exec` with a clean environment, restricted file access, network disabled, a 30-second deadline and a 64 KiB limit per output stream. Use trusted projects and toolchains. The verifier runs proposed code, so review changes carefully.
 
@@ -350,7 +370,7 @@ Use the first command once. After exiting, the second prints a pending patch, if
 
 TotemCLI also recognizes short user directives such as “Always preserve leading zeros” and shows a turn number when it remembers one. This is a local wording heuristic and can miss or misclassify rules. Inspect with `/memory`. Use `/decision TEXT` to add a rule, `/replace 7 TEXT` to revise decision 7 or `/forget 7` to remove it. Edits to remembered rules clear old chat to avoid reintroducing stale text. The list holds 16 rules of up to 512 bytes each. Decisions carry over during `/switch` and automatic handoffs. `/goal clear`, `/close`, `/clear` and changing to a different model with `/model` forget conversation memory.
 
-Session storage is opt-in. The private `~/.totemcode/NAME.json` checkpoint contains local plaintext, including chat, goals, decisions, selected paths, model, fallback preference, team and any pending proposal with its original source and verification inputs. Keep it private. `/close` clears the conversation, attachment, tests and proposal. `/clear` also resets the team to solo.
+Session storage is opt-in. The private `~/.totemcode/NAME.json` checkpoint contains local plaintext, including chat, goals, decisions, selected paths, model, fallback preference, team and any pending proposal with its original source and verification inputs. A reviewed change can also save the reviewer and their approval reason, or a paused review with its task and diff. Keep it private. `/close` clears the conversation, attachment, tests and proposal. `/clear` also resets the team to solo.
 
 ### Interrupted multi-file writes
 
@@ -363,6 +383,51 @@ If a write stops partway through, start in the same directory and run `totemcli 
 | `--recover keep` | Leaves the project as it is and removes the recovery copy. Use this after reviewing any manual edits. |
 
 Finish and undo stop on conflicting edits. Undo removes a file created by this patch only if its contents still match. A new apply is blocked until recovery is resolved. Recovery never reruns the model.
+
+## Ask for a feature or a fix
+
+In a Git checkout on macOS, name one tracked Python or Rust implementation file. A direct request uses one worker by default. Ask for a second opinion to include an independent reviewer.
+
+```text
+❯ can u add a multiply function to maths.py and have someone else double check it too
+❯ what did the reviewer say?
+❯ show me the diff
+❯ yes
+❯ add a square function to maths.py that uses multiply
+```
+
+TotemCLI looks for a linked check when selecting a file, or uses the files and checks you already selected. Selected inputs can accompany future prompts. Questions and planning stay in chat. Pasted edit requests require a second Enter.
+
+- When a check fails first, the proposed change must make it pass. Configured private guards must pass too.
+- When checks already pass, TotemCLI runs them again on the proposal and flags the coverage gap. Existing checks may miss the new behavior.
+- With no attached check or linked test, a directly selected source can get an **untested** proposal. An ambiguous scope, broken runner or failed guard stops the operation. The regression commands `/solve`, `/fix` and `/swarm TASK` still require a failing check.
+
+## Fix a bug with a swarm
+
+On macOS, open TotemCLI in a Git checkout with a failing regression test. Plan with one worker and ask for a second opinion when you're ready.
+
+```text
+❯ working on pickup.py. should we let people book until closing?
+❯ let's do 7 minutes. exactly 7 is fine. sold out always wins. keep the signature.
+❯ ok go ahead and have someone else double check it too
+```
+
+The first two prompts stay Solo. Starting a message with “working on pickup.py” or “look at pickup.py” can include that file in read-only chat with the current model. This requires one eligible tracked Python or Rust source up to 32 KiB, no selected file and no named agent. The file is reread for follow-ups. Its contents are excluded from backup payloads and named requests while it is only a discussion file. Answers may refer to the code. Use `/clear` to reset the conversation.
+
+You can also start directly with “ok can u fix pickup.py with a swarm”. To choose different providers, say “use a swarm with Codex and Claude to fix pickup.py. Allow bookings at least 7 minutes before closing unless sold out.” Give named providers the full requirement in the request or a pinned goal.
+
+1. TotemCLI finds the tracked implementation and a matching check or uses your existing selection.
+2. A builder proposes a patch. The CLI runs available checks in isolation, including any private guards. A failed guard blocks the handoff.
+3. A separate reviewer sees the task, selected files, visible checks and proposed diff. Same-model roles get the goal, remembered decisions and latest instruction. Explicitly named providers get no prior chat or private guards.
+4. If the reviewer identifies a concrete fixable defect, an unnamed builder with an unused attempt can revise once. The new patch must pass the checks and another review. A repeated change, final rejection or invalid verdict leaves nothing to accept. A reviewed repair uses up to two builder calls and two review calls. Each can incur charges.
+
+Short changes appear in full. For a folded preview, type **show the diff**. Answer **yes** or **no** directly after the diff. You can also ask questions first, then say **apply it** or **discard it**. TotemCLI checks for stale files before writing. A bare yes after other chat stays in chat.
+
+Ask **who's working on what?** during a run or **what did the reviewer say?** afterward. The CLI answers from the most recent group without contacting a model. For simultaneous advice, try “can u have two agents check that in parallel, one on logic and one on edge cases”. A reviewer who needs the tested code waits for the builder.
+
+If the reviewer reaches a limit and no backup completes the review, the diff stays paused. Say **show the diff**, **retry review** or **discard it**. A retry checks the original files and test inputs before sending the same diff for review. Named reviewers stay pinned. Approval remains blocked until the review succeeds. In a named session, both paused reviews and the last approval reason survive a restart. Resume with `totemcli --resume NAME` and ask **what did the reviewer say?** for the saved answer.
+
+**Optional automatic review.** Choose it in `/settings` or use `/swarm auto` for this session. A direct fix or repair request naming a single source and describing coordinated work, a regression or edge cases can trigger local verification and a second worker. Questions and simple requests remain Solo. Use `/swarm off` to go back to review on request. Automatic review resets on `/clear` or restart. Pasted requests to start extra workers require another Enter.
 
 ## Summon agents for one task
 
@@ -389,7 +454,7 @@ Type the command **inside TotemCLI**. The separator ` | @` starts a new assignme
 | `/stop 2` or `/stop @claude` | Stop waiting for one worker while the others continue. |
 | Ctrl+C | Interrupt the whole group locally. Remote providers may keep processing a request. |
 
-Live controls run in an interactive terminal with a readable input device. Other text entered during a live run is ignored. The list stays available after the run until the next group or a reset. `/jobs clear` removes the list from memory without changing a proposal or chat history. A named checkpoint does not save this view. `/agents` lists available profiles.
+Live controls run in an interactive terminal with a readable input device. Ordinary text submitted during group work returns as an editable draft. Press Enter after the run to send it. File actions and other slash commands wait for the normal prompt and are never queued. The list stays available after the run until the next group or a reset. `/jobs clear` removes the list from memory without changing a proposal or chat history. A named checkpoint does not save this view. `/agents` lists available profiles.
 
 For the same task on two workers, try a direct request or name the accounts.
 
@@ -411,7 +476,7 @@ TotemCLI launches independent workers in parallel using the existing CLI or API 
 
 Naming providers sends your task and selected inputs to each named account. Every worker may incur usage. Each response appears under its worker’s name as it arrives. A failed worker is reported separately. No extra synthesis or backup call runs. Generic same-model chat keeps the answers together as one exchange. Explicitly named workers get fresh chat context and can see pinned goals. Images and desktop control stay with one worker. Text in an attached file, reply, history or piped prompt cannot launch a group.
 
-For `/edit`, matching proposals advance to review. Different results require `/pick NAME`. These proposals are untested until you run `/check pending`. For `/solve`, use exactly two workers with a selected source and test. Both run through the normal verifier with up to two attempts each. Use `/team solo` first if you already have a standing team. Only `/apply` writes a reviewed change.
+For `/edit`, matching proposals advance to review. Different results require `/pick NAME`. These proposals are untested until you run `/check pending`. For `/solve`, use exactly two workers with a selected source and test. Both run through the normal verifier with up to two attempts each. Use `/team solo` first if you already have a standing team. Confirm the selected proposal before it is written.
 
 ## Personal profiles
 

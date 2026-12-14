@@ -125,6 +125,18 @@ class Endpoint(BaseHTTPRequestHandler):
                 }
             )
         else:
+            if hasattr(self.server, "code") and json.loads(body["messages"][-1]["content"])["task"] == "paced code":
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream")
+                self.end_headers()
+                self.server.waiting.set()
+                if self.server.first_token.wait(5):
+                    for chunk in self.server.code:
+                        event = json.dumps({"choices": [{"delta": {"content": chunk}}]})
+                        self.wfile.write(f"data: {event}\n\n".encode())
+                    if self.server.release.wait(6):
+                        self.wfile.write(b"data: [DONE]\n\n")
+                return
             if "hold stream" in body["messages"][-1]["content"]:
                 self.send_response(200)
                 self.send_header("Content-Type", "text/event-stream")
@@ -303,6 +315,12 @@ exe = Path(sys.argv[0])
 turns = json.loads(sys.stdin.read().split("\n", 1)[1])
 with (exe.parent / "requests").open("a") as log:
     print(json.dumps([exe.name,turns]), file=log)
+if exe.with_suffix(".hold").exists():
+    import time
+    for _ in range(300):
+        if not exe.with_suffix(".hold").exists():
+            break
+        time.sleep(.01)
 mode = exe.with_suffix(".mode")
 if mode.exists():
     case = mode.read_text()
@@ -321,16 +339,468 @@ if mode.exists():
     else:
         print("ERROR: You've hit your usage limit.", file=sys.stderr)
     sys.exit(1)
-if "look up the fixture" in turns[-1]["content"]:
+if "repeat the example" in json.loads(turns[-1]["content"]).get("task", ""):
+    print("ok go ahead and have someone else double check it too")
+elif "look up the fixture" in turns[-1]["content"]:
     print(json.dumps(dict(tool="mcp",name="lookup",arguments={"q":"blue"})))
+elif "Independently review the proposed change" in turns[0]["content"]:
+    if exe.with_suffix(".review_limit").exists():
+        print("ERROR: usage_limit_reached", file=sys.stderr)
+        sys.exit(1)
+    verdict = exe.with_suffix(".verdict")
+    if verdict.exists() and not (exe.with_suffix(".accept").exists() and "right + left" in turns[-1]["content"]):
+        print(verdict.read_text())
+    else:
+        print(json.dumps(dict(approved=True,reason="Adds both operands.")))
+elif "verification" in json.loads(turns[-1]["content"]):
+    print(json.dumps(dict(before="return left + right",after="return left + right\n\ndef multiply(left, right): return left * right")))
 elif "original_failure" in turns[-1]["content"]:
-    print(json.dumps(dict(before="left - right",after="left + right")))
+    after="left + right"
+    if exe.with_suffix(".revise").exists() and "reviewer_feedback" in turns[-1]["content"]:
+        after="right + left"
+    if exe.with_suffix(".long").exists():
+        after += "".join(f"\n# change {i:02}" for i in range(40))
+    print(json.dumps(dict(before="left - right",after=after)))
 else:
     print(exe.name+" answered")
 """
             )
             exe.chmod(0o700)
         return bin_dir
+
+    def handoff_fixture(self, *args):
+        bins = self.mock_native_pair()
+        (self.root / "maths.py").write_text("def add(left, right): return left - right\n")
+        (self.root / "check.py").write_text("from maths import add\nassert add(1,2)==3\n")
+        (self.root / "local.py").write_text("from maths import add\nassert add(3,4)==7, 'local-only'\n")
+        m, p, ask = self.interactive("--file", "maths.py", "--test", "check.py",
+                                     "--guard", "local.py", *args, columns=84)
+        ask()
+        return bins, m, p, ask
+
+    def discussion_fixture(self, *args):
+        (self.root / "maths.py").write_text("def add(left, right): return left - right\n")
+        (self.root / "test_maths.py").write_text("from maths import add\nassert add(1,2)==3\n")
+        for args_git in (["init", "-q"], ["add", "--", "maths.py", "test_maths.py"]):
+            subprocess.run(["git", *args_git], cwd=self.root, env=self.env, check=True)
+        bins = self.mock_native_pair()
+        (bins / "git").symlink_to(shutil.which("git"))
+        self.env.pop("NO_COLOR")
+        self.env["TOTEMCLI_MOTION"] = "off"
+        m, p, ask = self.interactive(*args, columns=68)
+        ask()
+        return bins, m, p, ask
+
+    @unittest.skipUnless(sys.platform == "darwin", "macOS verifier")
+    def test_conversational_review_carries_the_decision_and_a_draft(self):
+        bins, m, p, ask = self.discussion_fixture()
+        query = "working on maths.py. should we add both numbers?"
+        decision = "yeah keep the same signature, always add both"
+        ask(query)
+        ask(decision)
+        self.assertEqual(len((bins / "requests").read_text().splitlines()), 2)
+        hold = bins / "codex.hold"
+        hold.touch()
+        self.wizard(m, b"ok go ahead and have someone else double check it too\r", "Building a fix")
+        live = self.wizard(m, b"who's working on what?\r", "waiting")
+        self.assertIn(b"Builder", live)
+        self.assertNotIn(b"/jobs", live)
+        draft = "why does this work?"
+        self.wizard(m, (draft + "\r").encode(), "Draft saved")
+        self.wizard(m, b"/apply\r", "Input ignored")
+        hold.unlink()
+        result = self.wizard(m, b"", draft)
+        self.assertIn(b"Change ready", result)
+        self.assertIn(b"Reviewer", result)
+        self.assertNotIn(b"/jobs", result)
+        self.assertIn("left - right", (self.root / "maths.py").read_text())
+        calls = [json.loads(line) for line in (bins / "requests").read_text().splitlines()]
+        self.assertEqual([name for name, _ in calls], ["codex"] * 4)
+        payloads = [json.loads(messages[-1]["content"]) for _, messages in calls]
+        for data in payloads[:2]:
+            self.assertIn("left - right", data["discussion_file"]["text"])
+        for data in payloads[2:]:
+            self.assertEqual(data["file"]["path"], "maths.py")
+            self.assertEqual(data["session_goal"], query)
+            self.assertEqual(data["recent_instruction"], decision)
+            self.assertEqual(data["active_decisions"][0]["text"], decision)
+        self.assertIn("left + right", payloads[-1]["proposed_change"])
+        os.write(m, b"\r")
+        ask(wait_for="codex answered")
+        _, messages = json.loads((bins / "requests").read_text().splitlines()[-1])
+        sent = json.loads(messages[-1]["content"])
+        self.assertEqual(sent["task"], draft)
+        self.assertIn("left + right", sent["proposed_change"])
+        self.assertIn("Adds both operands.", ask("what did the reviewer say?"))
+        self.assertEqual(len((bins / "requests").read_text().splitlines()), 5)
+        self.assertIn("codex answered", ask("yes"))
+        self.assertIn("left - right", (self.root / "maths.py").read_text())
+        self.assertIn("Applied", ask("yes, apply it"))
+        self.assertIn("left + right", (self.root / "maths.py").read_text())
+        self.quit(m, p)
+
+    @unittest.skipUnless(sys.platform == "darwin", "macOS verifier")
+    def test_conversational_review_explicit_and_automatic(self):
+        bins, m, p, ask = self.discussion_fixture()
+        self.assertIn("Which file", ask("go ahead and have someone else review it"))
+        self.assertFalse((bins / "requests").exists())
+        reply = ask("ok can u fix maths.py with a swarm")
+        self.assertIn("Apply this change?", reply)
+        self.assertNotIn("/apply", reply)
+        self.assertIn("No pending changes", ask("n"))
+        complex_fix = "fix maths.py and cover the edge cases"
+        solo = ask(complex_fix)
+        self.assertIn("Apply this change?", solo)
+        self.assertNotIn("Reviewer", solo)
+        ask("no")
+        self.assertIn("Auto review", ask("/swarm auto"))
+        self.assertIn("codex answered", ask("should we fix maths.py and change the API?"))
+        self.assertIn("Apply this change?", ask("fix maths.py"))
+        ask("no")
+        self.assertIn("Apply this change?", ask(complex_fix))
+        ask("/clear")
+        solo = ask(complex_fix)
+        self.assertIn("Apply this change?", solo)
+        self.assertNotIn("Reviewer", solo)
+        self.assertEqual(len((bins / "requests").read_text().splitlines()), 8)
+        self.quit(m, p)
+
+    @unittest.skipUnless(sys.platform == "darwin", "macOS verifier")
+    def test_feature_from_chat_with_green_tests_and_a_saved_review(self):
+        bins, m, p, ask = self.discussion_fixture("--session", "green")
+        path = self.root / "maths.py"
+        before = "def add(left, right): return left + right\n"
+        path.write_text(before)
+        ask("working on maths.py. what is there?")
+        ask("keep all existing functions")
+        msg = "ok can u add a multiply function to maths.py and have someone else double check it too"
+        review = ask(msg)
+        for part in ["Builder", "Reviewer", "Existing tests also passed before", "multiply", "Apply this change?"]:
+            self.assertIn(part, review)
+        self.assertEqual(path.read_text(), before)
+        log = bins / "requests"
+        calls = [json.loads(line) for line in log.read_text().splitlines()]
+        self.assertEqual(len(calls), 4)
+        for _, messages in calls[-2:]:
+            data = json.loads(messages[-1]["content"])
+            self.assertIn("already passed", data["verification"])
+            self.assertNotIn("original_failure", data)
+            self.assertEqual(data["recent_instruction"], "keep all existing functions")
+        self.quit(m, p)
+        m, p, ask = self.interactive("--resume", "green", columns=84)
+        ask()
+        for question in ["what did the reviewer say?", "show me the review"]:
+            self.assertIn("Adds both operands.", ask(question))
+        self.assertIn("multiply", ask("show the diff"))
+        self.assertIn("Applied", ask("yes"))
+        self.assertIn("def multiply", path.read_text())
+        self.assertIn("Adds both operands.", ask("what did the reviewer say?"))
+        self.assertEqual(len(log.read_text().splitlines()), 4)
+        self.assertIn("codex answered", ask("what about -1?"))
+        self.assertNotIn("Adds both operands.", log.read_text())
+        ask("/clear")
+        self.assertIn("No saved review", ask("what did the reviewer say?"))
+        self.assertEqual(len(log.read_text().splitlines()), 5)
+        self.quit(m, p)
+
+    def test_conversation_without_tests_is_explicit_and_needs_approval(self):
+        bins, m, p, ask = self.discussion_fixture()
+        (self.root / "test_maths.py").unlink()
+        path = self.root / "maths.py"
+        before = "def add(left, right): return left + right\n"
+        path.write_text(before)
+        self.assertIn("codex answered", ask("should we add a multiply function to maths.py?"))
+        self.assertIn("codex answered", ask("add a multiply function to maths.py, no code yet"))
+        self.assertIn("codex answered", ask("working on maths.py. what is there?"))
+        result = ask("add a multiply function")
+        self.assertIn("Untested change", result)
+        self.assertNotIn("passed", result)
+        self.assertNotIn("Reviewer", result)
+        self.assertIn("multiply", result)
+        self.assertEqual(path.read_text(), before)
+        ask("no")
+        result = ask("use a swarm to add a multiply function to maths.py")
+        self.assertIn("Reviewer", result)
+        self.assertIn("Untested change", result)
+        self.assertNotIn("passed", result)
+        self.assertEqual(path.read_text(), before)
+        self.assertEqual(len((bins / "requests").read_text().splitlines()), 6)
+        self.quit(m, p)
+
+    @unittest.skipUnless(sys.platform == "darwin", "macOS verifier")
+    def test_handoff_backup_only_retries_exhausted_phase(self):
+        for phase, expected in [("review_limit", ["codex", "codex", "claude"]),
+                                ("mode", ["codex", "claude", "claude"])]:
+            with self.subTest(phase=phase):
+                case = Terminal()
+                case.setUp()
+                self.addCleanup(case.doCleanups)
+                bins, m, p, ask = case.handoff_fixture("--backup", "auto")
+                (bins / ("codex." + phase)).write_text("quota")
+                result = ask("can u fix maths.py and get a second opinion")
+                self.assertIn("usage limit", result)
+                self.assertIn("Apply this change?", result)
+                self.assertIn("Claude", result)
+                self.assertIn("Claude", ask("what did the reviewer say?"))
+                log = (bins / "requests").read_text()
+                calls = [json.loads(line) for line in log.splitlines()]
+                self.assertEqual([n for n, _ in calls], expected)
+                self.assertNotIn("local-only", log)
+                self.assertNotIn("local.py", log)
+                self.assertIn("left + right", calls[-1][1][-1]["content"])
+                if phase == "review_limit":
+                    self.assertEqual(calls[1][1][-1], calls[2][1][-1])
+                self.assertIn("left - right", (case.root / "maths.py").read_text())
+                self.assertIn("Applied", ask("apply it"))
+                self.assertIn("claude answered", ask("which files changed?"))
+                case.quit(m, p)
+
+    @unittest.skipUnless(sys.platform == "darwin", "macOS verifier")
+    def test_review_pause_is_not_an_approval_even_after_restart(self):
+        bins, m, p, ask = self.handoff_fixture("--session", "pause", "--backup", "off")
+        limit = bins / "codex.review_limit"
+        limit.touch()
+        result = ask("fix maths.py with a swarm")
+        self.assertIn("Review paused", result)
+        self.assertNotIn("Apply this change?", result)
+        self.assertIn("No pending", ask("apply it"))
+        self.quit(m, p)
+        m, p, ask = self.interactive("--resume", "pause", columns=84)
+        self.assertIn("retry review", ask())
+        self.assertIn("left + right", ask("show me the diff"))
+        self.assertIn("No pending", ask("/check pending"))
+        self.assertIn("No pending", ask("apply it"))
+        limit.unlink()
+        check = self.root / "local.py"
+        original = check.read_text()
+        check.write_text(original + "# new check\n")
+        self.assertIn("changed", ask("retry review"))
+        self.assertEqual(len((bins / "requests").read_text().splitlines()), 2)
+        check.write_text(original)
+        self.assertIn("Apply this change?", ask("retry review"))
+        self.assertIn("left - right", (self.root / "maths.py").read_text())
+        self.assertIn("Applied", ask("yes"))
+        log = (bins / "requests").read_text()
+        self.assertEqual(len(log.splitlines()), 3)
+        self.assertNotIn("local-only", log)
+        self.assertEqual(log.count("original_failure"), 1)
+        self.quit(m, p)
+
+    @unittest.skipUnless(sys.platform == "darwin", "macOS verifier")
+    def test_named_review_stays_pinned_when_rate_limited(self):
+        bins, m, p, ask = self.handoff_fixture("--backup", "auto")
+        limit = bins / "claude.review_limit"
+        limit.touch()
+        self.assertIn("Review paused", ask("use a swarm with Codex and Claude to fix addition"))
+        limit.unlink()
+        self.assertIn("Apply this change?", ask("retry the review"))
+        log = (bins / "requests").read_text()
+        self.assertEqual([json.loads(line)[0] for line in log.splitlines()], ["codex", "claude", "claude"])
+        self.assertNotIn("local-only", log)
+        ask("no")
+        self.assertIn("No saved review", ask("what did the reviewer say?"))
+        self.quit(m, p)
+
+    def test_conversational_review_excludes_other_accounts_guards_and_replies(self):
+        bins, m, p, ask = self.discussion_fixture("--test", "add.rs", "--guard", "test_maths.py")
+        self.assertIn("double check it", ask("working on maths.py. repeat the example"))
+        self.assertIn("claude answered", ask("@claude any thoughts?"))
+        self.assertIn("codex answered", ask("can you explain that?"))
+        self.assertEqual(len((bins / "requests").read_text().splitlines()), 3)
+        calls = [json.loads(line) for line in (bins / "requests").read_text().splitlines()]
+        self.assertNotIn("left - right", str(calls[1]))
+        self.assertNotIn("computer tool", str(calls[0]))
+        self.assertNotIn("assert add", str(calls))
+        self.assertIn("Which file", ask("/clear") + ask("go ahead and have someone else review it"))
+        self.assertIn("codex answered", ask("look at test_maths.py"))
+        (self.root / "maths.py").write_text("password = 'local-only'\n")
+        self.assertIn("safely", ask("working on maths.py"))
+        self.assertNotIn("local-only", (bins / "requests").read_text())
+        self.assertIn("codex answered", ask("hello"))
+        self.quit(m, p)
+
+    @unittest.skipUnless(sys.platform == "darwin", "macOS verifier")
+    def test_plain_language_swarm_hands_off_verified_patch_once(self):
+        self.env.pop("NO_COLOR")
+        self.env["TOTEMCLI_MOTION"] = "off"
+        bins, m, p, ask = self.handoff_fixture("--goal", "Keep the signature")
+        reply = ask("Use a swarm with Codex and Claude to fix addition")
+        for label in ("Builder", "Codex", "1 assertion", "Reviewer", "Claude",
+                      "Adds both operands.", "Apply this change?"):
+            self.assertIn(label, reply)
+        self.assertNotIn("unittest cases 0", reply)
+        self.assertIn("left - right", (self.root / "maths.py").read_text())
+        turns = [json.loads(line) for line in (bins / "requests").read_text().splitlines()]
+        self.assertEqual([name for name, _ in turns], ["codex", "claude"])
+        for _, messages in turns:
+            data = json.loads(messages[-1]["content"])
+            self.assertEqual(data["task"], "fix addition")
+            self.assertEqual(data["session_goal"], "Keep the signature")
+            self.assertNotIn("local-only", str(messages))
+            self.assertNotIn("local.py", str(messages))
+        self.assertIn("left + right", data["proposed_change"])
+        self.assertNotIn("original_failure", data)
+        self.assertIn("left + right", ask("/jobs 1"))
+        self.assertIn("Adds both operands.", ask("/jobs 2"))
+        ask("apply it")
+        self.assertIn("left + right", (self.root / "maths.py").read_text())
+        self.quit(m, p)
+
+    @unittest.skipUnless(sys.platform == "darwin", "macOS verifier")
+    def test_conversational_review_confirmation_is_local_and_stale_safe(self):
+        bins, m, p, ask = self.handoff_fixture()
+        self.assertIn("Apply this change?", ask("ok can u fix maths.py with a swarm"))
+        self.wizard(m, b"\x1b[200~yes\x1b[201~\r", "Pasted reply")
+        self.assertIn("left - right", (self.root / "maths.py").read_text())
+        (self.root / "maths.py").write_text("# in progress\n")
+        os.write(m, b"\r")
+        self.assertIn("maths.py changed", ask(wait_for="maths.py changed"))
+        self.assertEqual((self.root / "maths.py").read_text(), "# in progress\n")
+        ask("discard it")
+        (self.root / "maths.py").write_text("def add(left, right): return left - right\n")
+        ask("fix maths.py with a swarm")
+        self.assertIn("Applied", ask("y"))
+        self.assertIn("left + right", (self.root / "maths.py").read_text())
+        self.assertEqual(len((bins / "requests").read_text().splitlines()), 4)
+        self.quit(m, p)
+
+    @unittest.skipUnless(sys.platform == "darwin", "macOS verifier")
+    def test_conversational_review_one_revision_retested_and_reviewed(self):
+        bins, m, p, ask = self.handoff_fixture()
+        (bins / "codex.verdict").write_text(json.dumps({
+            "approved": False, "revise": True, "reason": "The right operand must appear first."
+        }))
+        request = "fix addition putting the right operand first with a swarm"
+        repeated = ask(request)
+        self.assertIn("repeated the rejected change", repeated)
+        self.assertNotIn("Apply this change?", repeated)
+        self.assertIn("No pending", ask("/diff"))
+        (bins / "codex.revise").touch()
+        (bins / "codex.accept").touch()
+        reply = ask(request)
+        self.assertIn("Reviewer → Builder", reply)
+        self.assertIn("Apply this change?", reply)
+        self.assertEqual(reply.count("1 assertion · 1 guard passed"), 2)
+        calls = [json.loads(line) for line in (bins / "requests").read_text().splitlines()]
+        self.assertEqual(len(calls), 7)
+        self.assertNotIn("local-only", str(calls))
+        data = [json.loads(messages[-1]["content"]) for _, messages in calls[-4:]]
+        self.assertIn("left + right", data[1]["proposed_change"])
+        self.assertIn("right operand", data[2]["retry"]["reviewer_feedback"])
+        self.assertIn("right + left", data[3]["proposed_change"])
+        self.assertIn("left - right", (self.root / "maths.py").read_text())
+        self.assertIn("Applied", ask("yes"))
+        self.assertIn("right + left", (self.root / "maths.py").read_text())
+        self.quit(m, p)
+
+    @unittest.skipUnless(sys.platform == "darwin", "macOS verifier")
+    def test_conversational_review_veto_is_bounded_and_private(self):
+        bins, m, p, ask = self.handoff_fixture()
+        note = json.dumps({"approved": False, "revise": True, "reason": "Private review note."})
+        (bins / "codex.verdict").write_text(note)
+        (bins / "claude.verdict").write_text(note)
+        (bins / "codex.revise").touch()
+        self.assertIn("Review blocked", ask("use a swarm with Codex and Claude to fix addition"))
+        self.assertEqual(len((bins / "requests").read_text().splitlines()), 2)
+        self.assertIn("Review blocked", ask("fix addition with a swarm"))
+        calls = (bins / "requests").read_text().splitlines()
+        self.assertEqual(len(calls), 6)
+        self.assertEqual([i for i, line in enumerate(calls) if 'Private review note.' in line], [4])
+        self.assertIn("No pending", ask("/diff"))
+        self.assertIn("left - right", (self.root / "maths.py").read_text())
+        self.quit(m, p)
+
+    @unittest.skipUnless(sys.platform == "darwin", "macOS verifier")
+    def test_conversational_review_can_expand_long_changes(self):
+        self.env.pop("NO_COLOR")
+        self.env["TOTEMCLI_MOTION"] = "off"
+        bins, m, p, ask = self.handoff_fixture()
+        (bins / "codex.long").touch()
+        termios.tcsetwinsize(m, (24, 56))
+        preview = ask("ok can u fix maths.py with a swarm")
+        self.assertIn("more changed lines", preview)
+        self.assertIn("show the diff", preview)
+        self.assertNotIn("change 19", preview)
+        self.assertIn("change 39", preview)
+        review = json.loads((bins / "requests").read_text().splitlines()[-1])[1]
+        self.assertIn("change 19", json.loads(review[-1]["content"])["proposed_change"])
+        full = ask("show the diff")
+        self.assertIn("change 19", full)
+        self.assertNotIn("more changed lines", full)
+        self.assertIn("Applied", ask("yes"))
+        self.assertIn("change 19", (self.root / "maths.py").read_text())
+        self.assertEqual(len((bins / "requests").read_text().splitlines()), 2)
+        self.quit(m, p)
+
+    @unittest.skipUnless(sys.platform == "darwin" and os.getenv("TC_SLOW_TESTS") == "1",
+                         "long macOS terminal test")
+    def test_conversational_review_120_turns_with_restarts_and_quota(self):
+        bins, m, p, ask = self.handoff_fixture("--session", "long", "--context", "lean",
+                                              "--backup", "auto")
+        goal = "Repair arithmetic without changing callers"
+        rule = "Keep the original function name and argument order"
+        for i in range(1, 121):
+            if i in (34, 72, 110):
+                self.quit(m, p)
+                m, p, ask = self.interactive("--resume", "long", columns=68)
+                ask()
+            if i == 66:
+                (bins / "codex.mode").write_text("quota")
+            line = {1: goal, 17: rule, 120: "Use addition in the current module"}.get(
+                i, f"explain the arithmetic example numbered {i}"
+            )
+            self.assertIn("claude answered" if i >= 66 else "codex answered", ask(line))
+        self.assertIn("Apply this change?", ask("go ahead and have someone else review it"))
+        calls = [json.loads(line) for line in (bins / "requests").read_text().splitlines()]
+        self.assertEqual(len(calls), 123)
+        self.assertEqual([n for n, _ in calls[65:67]], ["codex", "claude"])
+        backup = calls[66][1]
+        self.assertEqual([message["role"] for message in backup], ["system", "user"])
+        self.assertEqual(json.loads(backup[-1]["content"])["recent_instruction"],
+                         "explain the arithmetic example numbered 65")
+        self.assertNotIn("codex answered", str(backup))
+        self.assertNotIn("local-only", str(calls))
+        for name, messages in calls[-2:]:
+            self.assertEqual(name, "claude")
+            data = json.loads(messages[-1]["content"])
+            self.assertEqual(data["session_goal"], goal)
+            self.assertEqual(data["active_decisions"][0]["text"], rule)
+            self.assertEqual(data["recent_instruction"], "Use addition in the current module")
+            self.assertNotIn("numbered 119", str(messages))
+        self.quit(m, p)
+
+    @unittest.skipUnless(sys.platform == "darwin", "macOS verifier")
+    def test_plain_language_swarm_blocks_rejected_or_invalid_reviews(self):
+        bins, m, p, ask = self.handoff_fixture()
+        for response, message in [('{"approved":false,"reason":"Missing case"}', "Missing case"),
+                                  ('Looks good', 'invalid verdict')]:
+            (bins / "codex.verdict").write_text(response)
+            reply = ask("Fix addition using a swarm.")
+            self.assertIn(message, reply)
+            self.assertNotIn("Apply this change?", reply)
+            self.assertIn("No pending", ask("/diff"))
+            self.assertIn("failed", ask("/jobs 2"))
+        (self.root / "local.py").write_text("from maths import add\nassert add(3,4)==8\n")
+        self.assertIn("failed a local guard", ask("Fix addition using a swarm."))
+        self.assertIn("skipped", ask("/jobs 2"))
+        self.assertEqual(len((bins / "requests").read_text().splitlines()), 5)
+        self.quit(m, p)
+
+    @unittest.skipUnless(sys.platform == "darwin", "macOS verifier")
+    def test_plain_language_swarm_discovers_files_and_stops_queued_review(self):
+        bins, m, p, ask = self.discussion_fixture()
+        (bins / "codex.hold").touch()
+        intro = self.wizard(m, b"Use a swarm with Codex and Claude to fix maths\r", "Building a fix")
+        live = self.wizard(m, b"/jobs\r", "waiting")
+        self.assertIn(b"test_maths.py", intro)
+        self.assertIn(b"Reviewer", live)
+        self.wizard(m, b"/stop 2\r", "Stopping @claude")
+        (bins / "codex.hold").unlink()
+        self.assertIn("Review blocked", ask(wait_for="Review blocked"))
+        self.assertIn("stopped", ask("/jobs 2"))
+        self.assertIn("No pending", ask("/diff"))
+        self.assertEqual(len((bins / "requests").read_text().splitlines()), 1)
+        self.quit(m, p)
 
     def test_summon_plain_english_followup_uses_only_user_task(self):
         m, p, ask = self.interactive()
@@ -407,7 +877,8 @@ print(path.name+" finished")
 """)
         m, p, ask = self.interactive(columns=99)
         ask()
-        self.wizard(m, b"ok can u ask codex and claude to review this patch\r", "/stop N")
+        self.wizard(m, b"ok can u ask codex and claude to review this patch\r",
+                    "@codex  @claude" if styled else "/stop N")
         deadline = time.monotonic() + 3
         while len(list(bins.glob("*.started"))) != 2:
             self.assertLess(time.monotonic(), deadline)
@@ -2229,6 +2700,19 @@ else:
         self.assertEqual([p for p, body in self.server.calls], ["/v1/route","/v1/chat/completions"])
         self.quit(master, proc)
 
+    def test_coding_turn_cannot_open_a_model_suggested_app_picker(self):
+        envelope = '{"tool":"computer","app":""}'
+        self.server.streams = {"personal": "data: " + json.dumps(
+            {"choices": [{"delta": {"content": envelope}}]}
+        ) + "\n\ndata: [DONE]\n\n"}
+        master, proc, prompt = self.interactive("--file", "add.rs")
+        prompt()
+        reply = prompt("keep the signature. handle i32 endpoints. no code in chat")
+        self.assertNotIn("Which app?", reply)
+        self.assertNotIn("computer tool", str(self.server.calls[-1]))
+        self.assertIn(envelope, reply)
+        self.quit(master, proc)
+
     def test_streamed_tool_reply_requires_a_complete_interactive_request(self):
         envelope = '{"tool":"computer","app":"Finder"}'
         def events(data):
@@ -2487,13 +2971,87 @@ else:
             check=True,
         )
 
+    def test_live_box_shows_green_code_and_keeps_the_next_message_local(self):
+        self.env.pop("NO_COLOR")
+        self.env["TOTEMCLI_MOTION"] = "off"
+        self.server.first_token = threading.Event()
+        self.addCleanup(self.server.first_token.set)
+        self.server.code = [
+            "Run `play.py`\n`", "``py", "thon\n",
+            "".join(f"print({i})\n" for i in range(60)), "```\n",
+            "```diff\n-old\n+new\n```\n",
+        ]
+        m, proc, prompt = self.interactive(columns=92)
+        prompt()
+        waiting = self.wizard(m, b"paced code\r", "Draft a follow-up")
+        self.assertIn(b"\x1b[38;1H", waiting)
+        self.assertTrue(self.server.waiting.wait(2))
+        self.wizard(m, b"discard me", "discard me")
+        self.wizard(m, b"\x1b\x1b", "Draft a follow-up")
+        self.wizard(m, "use 界".encode(), "use 界")
+        self.server.first_token.set()
+        reply = self.wizard(m, b"", "+new")
+        self.assertIn("\x1b[38;5;78m●".encode(), reply)
+        self.assertIn(b"\x1b[38;5;114mplay.py", reply)
+        self.assertIn(b"\x1b[38;5;114mprint(59)", reply)
+        self.assertIn(b"\x1b[38;5;210m-old", reply)
+        self.assertIn(b"\x1b[38;5;114m+new", reply)
+        self.assertNotIn(b"```", reply)
+        tail = reply.split(b"+new", 1)[1]
+        if "use 界".encode() not in tail:
+            tail += self.wizard(m, b"", "use 界")
+        self.assertIn(b"\x1b[38;1H", tail)
+        termios.tcsetwinsize(m, (22, 71))
+        proc.send_signal(signal.SIGWINCH)
+        self.wizard(m, b"", "\x1b[19;1H")
+        self.wizard(m, b"!!\x7f", "use 界!")
+        self.server.release.set()
+        self.wizard(m, b"", "Enter send")
+        self.assertEqual(len(self.server.calls), 1)
+        self.assertIn("ok ✓", prompt(" please"))
+        messages = self.server.calls[-1][1]["messages"]
+        self.assertEqual(messages[-2]["content"], "".join(self.server.code))
+        self.assertEqual(json.loads(messages[-1]["content"])["task"], "use 界! please")
+        self.assertEqual(len(self.server.calls), 2)
+        self.quit(m, proc, b"\x03\x03")
+
+    def test_live_typing_paste_spans_worker_completion_without_submitting(self):
+        self.env.pop("NO_COLOR")
+        self.env["TOTEMCLI_MOTION"] = "off"
+        self.server.first_token = threading.Event()
+        self.server.first_token.set()
+        self.server.code = ["sample"]
+        m, proc, prompt = self.interactive(columns=80)
+        prompt()
+        self.wizard(m, b"paced code\r", "sample")
+        self.wizard(m, b"\x1b[200~a note", "Pasting")
+        self.server.release.set()
+        self.wizard(m, b"\nsecond line\x1b[201~", "Enter send")
+        self.assertEqual(len(self.server.calls), 1)
+        os.write(m, b"\r")
+        self.assertIn("ok ✓", prompt(wait_for="ok ✓"))
+        messages = self.server.calls[-1][1]["messages"]
+        self.assertEqual(json.loads(messages[-1]["content"])["task"], "a note\nsecond line")
+        self.quit(m, proc)
+
+    def test_green_code_is_terminal_only(self):
+        text = "Run `play.py`\n```py\nprint('hello')\n```"
+        event = json.dumps({"choices": [{"delta": {"content": text}}]})
+        self.server.streams = {"personal": f"data: {event}\n\ndata: [DONE]\n\n"}
+        m, proc, prompt = self.interactive(columns=92)
+        prompt()
+        self.assertIn(text, prompt("show code").replace("\r", ""))
+        self.quit(m, proc)
+        self.env.pop("NO_COLOR")
+        self.assertEqual(self.run_cli("show code").strip(), text)
+
     def test_conversation_dock_and_follow_up_after_two_turns(self):
         self.env.pop("NO_COLOR")
         self.env["TOTEMCLI_MOTION"] = "off"
         master, proc, prompt = self.interactive(columns=200)
         self.assertIn("What should we build?", prompt())
         for message in ("hey", "what next?"):
-            transcript, end, editor = prompt(message).partition("\x1b[?2004h")
+            transcript, end, editor = prompt(message).rpartition("\x1b[?2004h")
             self.assertTrue(end)
             self.assertIn(f"❯ {message}", transcript)
             self.assertNotIn("────", transcript)
@@ -2515,6 +3073,211 @@ else:
         self.assertIn("hey", str(self.server.calls[1][1]["messages"]))
         self.quit(master, proc, b"\x03\x03")
 
+    def test_provider_questions_never_add_a_recipient_or_change_the_next_turn(self):
+        bins = self.mock_native_pair()
+        m, p, ask = self.interactive("--file", self.file.name, columns=106)
+        ask()
+        log = bins / "requests"
+
+        def sent(prompt, *workers):
+            log.write_text("")
+            answer = ask(prompt)
+            calls = [json.loads(s) for s in log.read_text().splitlines()]
+            self.assertCountEqual([worker for worker, _ in calls], workers, prompt)
+            for _, messages in calls:
+                payload = json.loads(messages[-1]["content"])
+                self.assertEqual(payload["file"]["content"], self.original)
+            return answer
+
+        for question in (
+            "Can I use Claude to review code without signing in?",
+            "Could I ask @claude to explain files offline?",
+            "Can I use Claude?",
+            "Have Claude and Codex been used in this chat?",
+            "Have both Codex and Claude reviewed this?",
+            "Have Claude and Codex ever agreed",
+        ):
+            sent(question, "codex")
+            sent("next question", "codex")
+        for typo in ("talk to claud", "switch to clade"):
+            self.assertIn("nothing sent", sent(typo))
+        sent("ask both Claude and Codex to review this file", "claude", "codex")
+        sent("next question", "codex")
+        sent("can we switch to claude?")
+        sent("Can I use Codex to check my code?", "claude")
+        sent("have Codex look at this", "codex")
+        sent("next question", "claude")
+        self.quit(m, p)
+        self.assertFalse(self.server.calls)
+
+    def test_streaming_keeps_an_unchanged_draft_between_words(self):
+        self.env.pop("NO_COLOR")
+        self.env["TOTEMCLI_MOTION"] = "off"
+        self.server.first_token = threading.Event()
+        self.server.first_token.set()
+        step = threading.Event()
+        self.addCleanup(step.set)
+
+        def tokens():
+            yield "first "
+            for token in ("second ", "third ", "fourth ", "fifth ", "sixth "):
+                if not step.wait(4):
+                    return
+                step.clear()
+                yield token
+        self.server.code = tokens()
+        m, p, ask = self.interactive(columns=92)
+        ask()
+        self.wizard(m, b"paced code\r", "first ")
+        # Wait for the keypress frame to finish. The cursor must stay at
+        # the end of this unsent draft between separately delivered words.
+        caret = "\x1b[39;15H\x1b[?2026l"
+        self.assertIn(b"next draft", self.wizard(m, b"next draft", caret))
+        for token in ("second ", "third ", "fourth ", "fifth ", "sixth "):
+            step.set()
+            frame = self.wizard(m, b"", caret)
+            self.assertEqual(frame.count(token.encode()), 1)
+            self.assertNotIn(b"next draft", frame)
+            self.assertNotIn(b"\x1b[J", frame)
+        self.server.release.set()
+        self.wizard(m, b"", "Enter send")
+        self.assertEqual(len(self.server.calls), 1)
+        self.assertIn("ok ✓", ask(" please"))
+        messages = self.server.calls[-1][1]["messages"]
+        self.assertEqual(messages[-2]["content"], "first second third fourth fifth sixth ")
+        self.assertEqual(json.loads(messages[-1]["content"])["task"], "next draft please")
+        self.quit(m, p)
+
+    def test_natural_switch_is_local_sticky_and_resumable(self):
+        bins = self.mock_native_pair()
+        self.env.pop("NO_COLOR")
+        self.env["TOTEMCLI_MOTION"] = "off"
+        m, p, ask = self.interactive("--session", "switch", columns=92)
+        ask()
+        self.assertIn("codex answered", ask("hi"))
+        switched = ask("i wanna talk to claude")
+        self.assertIn("Switched to Claude Code", switched)
+        self.assertIn("Claude Code", switched.rpartition("\x1b[?2004h")[2])
+        self.assertNotIn("answered", switched)
+        self.assertNotIn("working", switched)
+        self.assertIn("claude answered", ask("pick a rover name"))
+        self.assertIn("Already using Claude Code", ask("can I talk to Claude Code?"))
+        self.assertIn("codex answered", ask("ask codex to suggest a second option"))
+        self.assertIn("claude answered", ask("what was your pick?"))
+        self.quit(m, p)
+        m, p, ask = self.interactive("--resume", "switch", columns=92)
+        self.assertIn("Claude Code", ask())
+        self.assertIn("claude answered", ask("continue"))
+        self.assertIn("Switched to Codex CLI", ask("switch back to codex"))
+        self.assertIn("codex answered", ask("what was the last reply?"))
+        self.quit(m, p)
+        m, p, ask = self.interactive(columns=92)
+        self.assertIn("Codex CLI", ask())
+        self.quit(m, p)
+        calls = [json.loads(s) for s in (bins / "requests").read_text().splitlines()]
+        self.assertEqual([c[0] for c in calls],
+                         ["codex", "claude", "codex", "claude", "claude", "codex"])
+        self.assertNotIn("i wanna talk to", str(calls))
+        self.assertIn("codex answered", str(calls[1]))
+        self.assertEqual(len(calls[2][1]), 2)
+        self.assertEqual(json.loads(calls[2][1][-1]["content"])["task"], "suggest a second option")
+        self.assertNotIn("rover name", str(calls[2]))
+        self.assertIn("pick a rover name", str(calls[3]))
+        self.assertNotIn("second option", str(calls[3]))
+        self.assertEqual(len(calls[-1][1]), 4)
+        self.assertIn("continue", str(calls[-1]))
+        self.assertNotIn("rover name", str(calls[-1]))
+        self.assertFalse(self.server.calls)
+
+    def test_natural_switch_missing_cli_and_pasted_instructions(self):
+        bins = self.mock_native_pair()
+        (bins / "claude").unlink()
+        m, p, ask = self.interactive(columns=92)
+        ask()
+        for text in ("i wanna talk to claude", "ask @absent to check this", "ask Claude: hey"):
+            self.assertIn("Nothing sent", ask(text))
+        self.assertFalse((bins / "requests").exists())
+        for text in (b"switch to @review", b"ask codex to explain this"):
+            self.wizard(m, b"\x1b[200~" + text + b"\x1b[201~\r", "Pasted agent request")
+            self.wizard(m, b"\x1b\x1b", "\x1b[4C\x1b[?2026l")
+        self.assertFalse((bins / "requests").exists())
+        self.assertIn("codex answered", ask("continue"))
+        self.quit(m, p)
+        self.assertFalse(self.server.calls)
+
+    def test_natural_route_preview_is_local_and_cancelable(self):
+        bins = self.mock_native_pair()
+        self.env.pop("NO_COLOR")
+        self.env["TOTEMCLI_MOTION"] = "off"
+        m, p, ask = self.interactive(columns=106)
+        ask()
+        self.wizard(m, b"i wanna talk to claude", "Switch to @claude")
+        self.wizard(m, b"\x1b\x1b", "What should we build?")
+        self.wizard(m, b"ask both Claude and Codex to review", "Ask @claude + @codex")
+        self.wizard(m, b"\x1b\x1b", "What should we build?")
+        self.wizard(m, b"ask Claude to review", "Ask @claude once")
+        self.wizard(m, b"\x1b\x1b", "What should we build?")
+        self.assertFalse((bins / "requests").exists())
+        self.assertIn("codex answered", ask("hello"))
+        self.quit(m, p)
+
+    def test_named_question_stays_pinned_but_chat_switch_keeps_backup(self):
+        bins = self.mock_native_pair()
+        (bins / "claude.mode").write_text("quota")
+        m, p, ask = self.interactive()
+        ask()
+        self.assertIn("No switch made", ask("ask Claude to explain limits"))
+        self.assertIn("Switched to Claude Code", ask("let me talk to claude"))
+        self.assertIn("codex answered", ask("continue"))
+        self.assertIn("codex answered", ask("still here"))
+        self.quit(m, p)
+        self.assertEqual([json.loads(s)[0] for s in (bins / "requests").read_text().splitlines()],
+                         ["claude", "claude", "codex", "codex"])
+
+    def test_named_chat_bypasses_auto_and_never_dispatches_nested_commands(self):
+        bins = self.mock_native_pair()
+        m, p, ask = self.interactive("--agent", "auto")
+        ask()
+        self.assertIn("claude answered", ask("switch to Claude and explain the cache"))
+        self.assertIn("codex answered", ask("ask codex to ask claude and codex to build a parser"))
+        self.assertIn("claude answered", ask("continue"))
+        self.assertIn("codex answered", ask("ask codex: /clear"))
+        self.assertIn("Switched to Codex CLI", ask("@codex"))
+        self.assertIn("codex answered", ask("hey"))
+        self.quit(m, p)
+        calls = [json.loads(s) for s in (bins / "requests").read_text().splitlines()]
+        self.assertEqual([x[0] for x in calls], ["claude", "codex", "claude", "codex", "codex"])
+        self.assertEqual([json.loads(x[1][-1]["content"])["task"] for x in calls], [
+            "explain the cache", "ask claude and codex to build a parser", "continue", "/clear", "hey"
+        ])
+        self.assertFalse(self.server.calls)
+
+    def test_natural_switch_respects_roster_and_script_boundary(self):
+        m, p, ask = self.interactive()
+        ask()
+        self.assertIn("Nothing sent", ask("switch to claude"))
+        self.assertIn("Switched to @rust", ask("chat with @rust"))
+        self.assertFalse(self.server.calls)
+        self.assertIn("ok ✓", ask("how do i talk to Claude?"))
+        self.assertEqual(self.server.calls[-1][1]["model"], "coder")
+        self.assertIn("Keep this local", str(self.server.calls[-1]))
+        self.quit(m, p)
+        self.run_cli("talk to @rust")
+        self.assertEqual(self.server.calls[-1][1]["model"], "personal")
+        self.assertIn("talk to @rust", str(self.server.calls[-1]))
+
+    def test_natural_switch_honors_pool_alias_and_one_off_pin(self):
+        m, p, ask, fast, builder = self.start_pool(external=True)
+        self.assertIn("Switched to @builder", ask("I want to talk to @builder"))
+        self.assertIn("reply from second", ask("build a filter"))
+        self.assertIn("reply from first", ask("ask @fast to suggest a name"))
+        self.assertIn("reply from second", ask("continue"))
+        self.assertEqual((len(fast.calls), len(builder.calls)), (1, 2))
+        self.assertNotIn("build a filter", str(fast.calls))
+        self.assertNotIn("suggest a name", str(builder.calls))
+        self.assertFalse(self.server.calls)
+        self.quit(m, p)
+
     def test_conversation_labels_only_the_model_that_answered(self):
         bins = self.mock_native_pair()
         self.env.pop("NO_COLOR")
@@ -2527,7 +3290,7 @@ else:
         self.assertIn("usage limit", switched)
         self.assertNotIn("\x1b[1mCodex", switched)
         self.assertIn("\x1b[1mClaude\x1b[0m\r\n  \x1b[2m│\x1b[0m claude answered", switched)
-        self.assertIn("Claude Code", switched.partition("\x1b[?2004h")[2])
+        self.assertIn("Claude Code", switched.rpartition("\x1b[?2004h")[2])
         self.quit(master, proc)
 
     def test_cancel_clears_the_live_wait_before_an_answer(self):
@@ -2579,7 +3342,7 @@ else:
         self.assertNotIn("Summoning", result)
         self.assertNotIn("0.0s", result)
         self.assertNotIn("Prioritize a concrete", result)
-        self.assertIn("/jobs", result)
+        self.assertNotIn("/jobs", result)
         self.assertIn("builder result", prompt("/jobs 1"))
         self.assertIn("review result", prompt("/jobs 2"))
         mixed = prompt("/summon @codex plan | @claude review")
@@ -2605,17 +3368,23 @@ else:
                 self.assertTrue(select.select([master], [], [], remaining)[0], output[-120:])
                 output += os.read(master, 8192)
 
-        until(b"\x1b8")
+        until(b"\x1b[0m\x1b8")
         self.assertTrue(self.server.waiting.wait(2))
         self.server.first_token.set()
         until(b"partial-text")
-        self.assertIn(b"\x1b8\x1b[J", output)
+        self.assertIn(b"\x1b8\x1b[J", output.partition(b"\x1b[?2004l")[2])
         self.assertIn("personal\x1b[0m\r\n  \x1b[2m│\x1b[0m partial-text".encode(), output)
-        self.assertFalse(select.select([master], [], [], 0.15)[0])
+        until(b"partial-text\x1bD")
+        remaining = output.split(b"partial-text", 1)[1]
+        while b"\x1b[?2026l" not in remaining:
+            self.assertTrue(select.select([master], [], [], 1)[0])
+            remaining += os.read(master, 8192)
+        self.assertIn(b"Draft a follow-up", remaining)
+        self.assertNotIn(b"\x1b[0m\x1b8", remaining)
         proc.send_signal(signal.SIGINT)
         self.assertIn("Interrupted locally", prompt())
         self.assertEqual(len(self.server.calls), 1)
-        self.assertNotIn("\x1b7", prompt("next task").partition("\x1b[?2004h")[0])
+        self.assertNotIn("\x1b[0m\x1b8", prompt("next task").rpartition("\x1b[?2004h")[0])
         self.quit(master, proc)
 
     def test_send_burst_runs_once_while_the_worker_is_busy(self):
@@ -2624,15 +3393,16 @@ else:
         master, proc, prompt = self.interactive(columns=100)
         prompt()
         # Inspect the foreground request, between the two editor sessions.
-        result = prompt("a normal prompt").partition("\x1b[?2004l")[2].partition("\x1b[?2004h")[0]
-        frames, clear, answer = result.partition("\x1b[J")
+        result = prompt("a normal prompt").partition("\x1b[?2004l")[2].rpartition("\x1b[?2004h")[0]
+        frames, clear, answer = result.partition("\x1b8\x1b[J")
         self.assertTrue(clear)
-        self.assertGreater(frames.count("\x1b7"), 2)
-        self.assertEqual(frames.count("\x1b7"), frames.count("\x1b8"))
+        self.assertGreater(frames.count("\x1b[0m\x1b8"), 2)
+        self.assertEqual(result.count("\x1b7"), result.count("\x1b8"))
         self.assertIn("worker reply", answer)
-        self.assertNotIn("\x1b7", answer)
+        self.assertNotIn("\x1b[0m\x1b8", answer)
+        self.assertIn("Draft a follow-up", frames)
         self.assertIn("Ctrl+C to stop", result)
-        self.assertIn("\r\x1b[2K\r\n  \x1b[2m●\x1b[0m \x1b[1mpersonal", result)
+        self.assertIn("\r\x1b[2K\r\n  \x1b[38;5;78m●\x1b[0m \x1b[1mpersonal", result)
         self.assertNotIn("elapsed", result)
         self.assertEqual(len(self.server.calls), 1)
         body = self.server.calls[0][1]["messages"][-1]["content"]
@@ -2710,8 +3480,8 @@ else:
         self.quit(master, proc, b"\x03\x03")
         master, proc, prompt = self.interactive(columns=100)
         prompt()
-        result = prompt("send without motion").partition("\x1b[?2004h")[0]
-        self.assertNotIn("\x1b7", result)
+        result = prompt("send without motion").partition("\x1b[?2004l")[2]
+        self.assertNotIn("\x1b[0m\x1b8", result)
         self.quit(master, proc)
 
     def test_welcome_guides_are_local_and_match_the_agent_list(self):

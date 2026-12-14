@@ -20,6 +20,42 @@ pub struct Check {
     pub guard_failed: bool,
 }
 
+impl Check {
+    pub fn summary(&self) -> String {
+        let (primary, guards) = self
+            .evidence
+            .split_once(" · guard ")
+            .unwrap_or((&self.evidence, ""));
+        let mut summary = primary
+            .split(" · ")
+            .filter_map(|part| {
+                let Some((label, count)) = part.rsplit_once(' ') else {
+                    return Some(part.to_owned());
+                };
+                if count.parse::<usize>().is_err() {
+                    return Some(part.to_owned());
+                }
+                (count != "0").then(|| {
+                    format!(
+                        "{count} {}",
+                        if count == "1" {
+                            label.trim_end_matches('s')
+                        } else {
+                            label
+                        }
+                    )
+                })
+            })
+            .collect::<Vec<_>>()
+            .join(" · ");
+        if !guards.is_empty() {
+            let n = 1 + guards.matches(" · guard ").count();
+            summary.push_str(&format!(" · {n} guard{}", if n == 1 { "" } else { "s" }));
+        }
+        summary
+    }
+}
+
 fn executable(name: &str) -> Result<PathBuf> {
     std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default())
         .filter(|p| p.is_absolute())

@@ -33,8 +33,21 @@ impl Plan {
             self.target.path
         );
         eprintln!("  Test · {}", self.checks[0].path);
+        self.describe_helpers();
+    }
+
+    pub fn describe_pair(&self) {
+        if let Some(check) = self.checks.first() {
+            eprintln!("  {}   ·   {}", self.target.path, check.path);
+        } else {
+            eprintln!("  {}   ·   No linked test found", self.target.path);
+        }
+        self.describe_helpers();
+    }
+
+    fn describe_helpers(&self) {
         warn_untracked(&self.untracked);
-        for f in &self.checks[1..] {
+        for f in self.checks.iter().skip(1) {
             eprintln!("  Read only · {}", f.path);
         }
     }
@@ -94,6 +107,31 @@ fn safe_read(root: &Path, name: &str) -> Option<Source> {
         "sk-proj-",
     ];
     (!private.iter().any(|m| text.contains(m))).then_some(src)
+}
+
+// Accept one concrete implementation path, never guess among multiple files.
+pub fn source_names(text: &str) -> impl Iterator<Item = &str> {
+    text.split_whitespace()
+        .map(|word| {
+            let word = word
+                .trim_end_matches(['.', ',', ':', '!', '?'])
+                .trim_matches(['`', '"', '\'']);
+            word.strip_prefix("./").unwrap_or(word)
+        })
+        .filter(|word| word.ends_with(".py") || word.ends_with(".rs"))
+}
+
+pub fn one_source(text: &str) -> Option<&str> {
+    let mut paths = source_names(text);
+    let path = paths.next()?;
+    (paths.next().is_none() && eligible(path) && !read_only(path)).then_some(path)
+}
+
+pub async fn discussion(root: &Path, name: &str, guards: &[String]) -> Option<Source> {
+    if !inventory(root, guards).await.ok()?.contains(name) {
+        return None;
+    }
+    safe_read(root, name).filter(|s| s.text.len() <= 32 * 1024)
 }
 
 fn python_imports(text: &str, parent: &Path, mut add: impl FnMut(&Path, &str)) {
@@ -257,6 +295,16 @@ fn score(name: &str, body: &str, terms: &BTreeSet<String>) -> usize {
 }
 
 pub async fn discover(root: &Path, task: &str, guards: &[String]) -> Result<Plan> {
+    discover_target(root, task, guards, None).await
+}
+
+// Only a direct, exact file choice can produce a proposal without a linked test.
+pub async fn discover_target(
+    root: &Path,
+    task: &str,
+    guards: &[String],
+    requested: Option<&str>,
+) -> Result<Plan> {
     ensure!(
         !task.is_empty() && task.len() <= 32_000,
         "Provide a task with a function, file or test name."
@@ -296,10 +344,16 @@ pub async fn discover(root: &Path, task: &str, guards: &[String]) -> Result<Plan
         .take(16)
         .collect();
     ensure!(
-        !terms.is_empty(),
+        requested.is_some() || !terms.is_empty(),
         "Name the failing check or function, or use /open and /test."
     );
     let known = inventory(root, guards).await?;
+    if let Some(path) = requested {
+        ensure!(
+            known.contains(path) && !read_only(path),
+            "Choose a tracked project source. I can't edit that path."
+        );
+    }
     let mut entries: Vec<_> = known.iter().filter(|s| entry(s)).collect();
     entries.sort_by_cached_key(|s| std::cmp::Reverse(score(s, "", &terms)));
     let mut cache = BTreeMap::new();
@@ -336,19 +390,36 @@ pub async fn discover(root: &Path, task: &str, guards: &[String]) -> Result<Plan
         let targets: Vec<_> = ordered.iter().skip(1).filter(|s| !read_only(s)).collect();
         let test_score = score(test, &cache[test].text, &terms);
         for name in &targets {
+            if requested.is_some_and(|path| path != name.as_str()) {
+                continue;
+            }
             let target_score = score(name, &cache[*name].text, &terms);
-            if target_score == 0 && (targets.len() > 1 || test_score == 0) {
+            if requested.is_none() && target_score == 0 && (targets.len() > 1 || test_score == 0) {
                 continue;
             }
             let rank = target_score * 2 + test_score;
             let current = best.as_ref().map_or(0, |(n, _, _)| *n);
-            if rank > current {
+            if best.is_none() || rank > current {
                 best = Some((rank, (*name).clone(), ordered.clone()));
                 tie = false;
             } else if rank == current {
                 tie = true;
             }
         }
+    }
+    if best.is_none()
+        && guards.is_empty()
+        && let Some(path) = requested
+    {
+        let target = safe_read(root, path)
+            .filter(|s| s.text.len() <= 32 * 1024)
+            .context("Can't read this tracked source safely. Select the file explicitly.")?;
+        return Ok(Plan {
+            task: task.into(),
+            target,
+            checks: Vec::new(),
+            untracked: BTreeSet::new(),
+        });
     }
     let (_, target, ids) = best.context(
         "No linked regression found. Name a tracked Python or Rust test, or use /open and /test.",

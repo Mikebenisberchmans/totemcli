@@ -16,6 +16,7 @@ use std::{
     time::{Duration, Instant},
 };
 use totemcli::{BAR, DOCK_HINT, DOCK_PROMPT, columns, dimensions, fit, footer};
+use unicode_width::UnicodeWidthStr;
 
 // Stay inside readline on the first press. This preserves the cursor, pasted
 // images and draft, even when both keys arrive in a single terminal read.
@@ -69,12 +70,37 @@ impl rustyline::highlight::Highlighter for Shortcuts {
             && !matches!(crate::split(line.trim()).0, "/image" | "/paste")
         {
             self.logo.finish();
+            self.committing.set(true);
         }
         false
     }
 
     fn highlight<'a>(&self, line: &'a str, _: usize) -> Cow<'a, str> {
         let text = self.draft.highlight(line);
+        if self.committing.replace(false)
+            && !line.contains(['\n', '\t'])
+            && !line.starts_with('/')
+            && matches!(text, Cow::Borrowed(_))
+        {
+            // Wrap only the committed transcript. The editor and provider
+            // keep the exact bytes, including spaces and indentation.
+            let width = columns().saturating_sub(6).clamp(1, 100);
+            if line.width() > width {
+                let mut out = String::new();
+                let mut used = 0;
+                for word in line.split_inclusive(' ') {
+                    let n = word.width();
+                    if used > 0 && used + n > width {
+                        out.push_str("\n    ");
+                        used = 0;
+                    }
+                    out.push_str(word);
+                    used += n;
+                }
+                out.push_str("\x1b[0m");
+                return Cow::Owned(out);
+            }
+        }
         if self.logo.docked() {
             Cow::Owned(format!("{text}\x1b[48;5;236m\x1b[K\x1b[0m"))
         } else {
@@ -423,12 +449,63 @@ impl Hinter for Shortcuts {
             let style = if docked { DOCK_HINT } else { "\x1b[2m" };
             text.insert_str(0, &format!("{style}{label}\x1b[0m"));
         }
-        let status = footer(width, &self.status, action);
+        // Preview the same recipients as dispatch, with no model discovery
+        // on keystrokes. At narrow widths prioritize who will see the input.
+        let route = if !line.is_empty() && line.len() <= 512 && self.picker.is_none() {
+            self.route_hint(line.trim())
+        } else {
+            None
+        };
+        let status = if let Some(hint) = route {
+            let room = width.saturating_sub(hint.width() + 12);
+            if room < 10 {
+                format!("    {}", fit(&hint, width - 6))
+            } else {
+                footer(width, &fit(&self.status, room), &hint)
+            }
+        } else {
+            footer(width, &self.status, action)
+        };
         if docked {
             write!(text, "\n{BAR}\x1b[0m\n{status}").unwrap();
         } else {
             write!(text, "\n\x1b[2m{status}\x1b[0m").unwrap();
         }
         (!text.is_empty()).then_some(Guide(text))
+    }
+}
+
+impl Shortcuts {
+    fn route_hint(&self, line: &str) -> Option<String> {
+        use crate::summon::{self, Intent};
+        let known = |id: &str| {
+            self.agents
+                .iter()
+                .any(|(n, _)| n.strip_prefix('@') == Some(id))
+        };
+        match summon::address(line) {
+            Intent::Clarify => Some("Choose an agent · /agents".into()),
+            Intent::Direct(address) => {
+                let id = address.id;
+                Some(if !known(id) {
+                    format!("@{id} unavailable")
+                } else if address.once {
+                    format!("Ask @{id} once")
+                } else {
+                    format!("Switch to @{id}")
+                })
+            }
+            Intent::Chat if !line.starts_with(['/', '@']) => {
+                let group = summon::parse(line).ok()??;
+                if group.names.len() < 2 {
+                    return None;
+                }
+                if let Some(id) = group.names.iter().find(|id| !known(id)) {
+                    return Some(format!("@{} unavailable", crate::provider::clean(id)));
+                }
+                Some(format!("Ask @{}", group.names.join(" + @")))
+            }
+            _ => None,
+        }
     }
 }
