@@ -17,10 +17,14 @@ The latency test measures startup, a saved session's `/status` command and a syn
 ## Connections, delegation and cancellation
 
 ```sh
-TC_BUILD=debug python3 tests/terminal.py -v -k connect -k summon -k ctrl_c
+TC_BUILD=debug python3 tests/terminal.py -v -k connect -k summon -k ctrl_c -k slash -k mcp
 ```
 
 The default suite uses local HTTP fixtures and temporary Codex and Claude executables. It checks the hidden paste prompt, rejected credentials, manual model selection, key isolation, two concurrent requests, partial failure, cancellation, draft preservation, and one-shot editing and repair. The HTTP concurrency test synchronizes the first two requests with a barrier so sequential calls cannot pass.
+
+The slash-menu tests press `/` without Enter, scroll through the commands, filter and complete a command and check a fresh prompt. The MCP tests use temporary personal configuration files, a local Python server and loopback HTTP. They check that discovery starts nothing, disabled tools stay hidden, redirects are rejected and cancellations cannot replay a call. They also check the tool picker, Codex app-server protocol, CLI and streaming model approvals and isolation from backups and checkpoints. These tests use synthetic accounts and do not verify third-party OAuth sessions.
+
+For a manual check with a trusted test server, type `/` and select `/mcp`, choose the server and check the destination. Use `/tools` to select a read-only tool. Decline the first request and verify the server received no call. Approve the second one, then run `/mcp off` and confirm that `/tools` asks you to reconnect.
 
 On macOS, add `TC_TEST_KEYSTORE=1` to include a disposable login keychain under a temporary home directory. This checks save, relaunch, endpoint overrides and removal with a synthetic key. The optional test also works on Linux with an unlocked Secret Service and `/usr/bin/secret-tool`, where it creates and removes a temporary entry for a unique loopback URL.
 

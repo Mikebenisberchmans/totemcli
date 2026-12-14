@@ -46,7 +46,7 @@ Start `"$TC"` and type your task. TotemCLI uses your configured or saved model. 
 
 **Automatic backup is on for fresh interactive setups.** With both CLIs installed, the line below the prompt shows which account can take over on a usage limit. Sign in to each CLI you want to use. A handoff shares the task and selected inputs with that provider and can incur charges. Use `/backup off` before your first request to stay on one account, then `/default` to remember that choice.
 
-Open `/settings` to change the model, routing, context budget or backup. Use ↑ and ↓ and Enter, or type the item's number and press Enter. Use `/default` to save your choices. Type `/` to see matching commands, Tab to complete one or `/help` for the full list. Use `NO_COLOR=1` for plain output and direct commands.
+Open `/settings` to change the model, routing, context budget or backup. Use ↑ and ↓ and Enter, or type the item's number and press Enter. Use `/default` to save your choices. Press `/` to open the command menu immediately. Type to filter, move with ↑ or ↓, then use Tab to fill the draft or Enter to open a menu. Commands that change state need the full command before they run. Use `/help` for the full list or `NO_COLOR=1` for plain output.
 
 Run `make install` to put `totemcli` in Cargo’s bin directory. Start `totemcli` from the project you want to work in. If you want the shorter `totem` command and it’s free, add `alias totem=totemcli` to your shell profile.
 
@@ -65,6 +65,31 @@ Setup checks the provider’s catalog. OpenRouter also gets a key check. No infe
 The private settings directory stores saved server URLs and preferences. Keys stay in memory or the OS store, separate from the router and local CLI processes. TotemCLI retrieves a saved key on first use. On startup, explicit shell settings take priority. Scripts continue to use their own configuration. Use `/connect` to switch to another saved server. Use `/disconnect` to drop the current connection and remove its saved key if it was persistent. Revocation is managed by the provider.
 
 Changing API accounts clears the conversation and remembered decisions. Selected files and pending edits stay attached. Use `/close` to detach them before the next request. Named checkpoints are bound to one endpoint. Start a fresh session to change that endpoint.
+
+### Use tools from Codex or Claude Code
+
+1. Press `/` and choose **MCP**. TotemCLI lists servers from your personal settings without starting them.
+2. Choose a server and confirm the connection. For a Codex server that needs your existing login, choose **Use Codex sign-in…**. Connect only to servers you trust. A local server runs with your account permissions.
+3. Ask your question in chat, or choose `/tools` to browse the server. Selecting a tool shows its input schema and fills a draft. Enter the arguments as a JSON object, press Enter and review the call. Enter alone at the approval question declines it.
+4. Use `/mcp off` to disconnect. A connection lasts for this process. Switching API accounts or clearing the session also disconnects it.
+
+For example, if you have a server named `docs` with a `search` tool, you can use these commands.
+
+```text
+/mcp codex:docs
+/tools search
+/mcp call search {"query":"retry policy"}
+/mcp off
+```
+
+**Direct calls** show the result locally and use no model. **Chat** shares a bounded tool catalog with the selected worker, including a CLI or API worker. The approval prompt shows the server, tool, arguments and which worker would receive the result. Approving sends the arguments to the server, then up to 32 KB of text or structured output to that worker for one follow-up answer. The tool exchange stays out of TotemCLI history and checkpoints. A server or provider can have its own retention policy. Never include credentials in chat or tool arguments.
+
+One server can be connected at a time. Tool-enabled chat uses one worker and one approved call per turn. A usage limit can move the initial request and tool catalog to a backup. Once you approve a call, its result stays with the named worker and cannot trigger another handoff. Parallel workers, edits, checks and image turns have no MCP access. Use `use my computer to …` for direct desktop tasks. After an interruption or connection failure, check the operation before reconnecting. A remote call may have completed.
+
+- `/mcp list` prints names for direct entry. Use `/mcp claude:docs` to distinguish a Claude server from one with the same name in Codex.
+- Discovery reads owner-controlled `~/.codex/config.toml` and `~/.claude.json`, including Claude's personal entries for the current directory. It respects `CODEX_HOME` and `CLAUDE_CONFIG_DIR`. Project-supplied `.mcp.json` files are ignored.
+- Direct connections support stdio and Streamable HTTP, including configured static headers and Codex bearer-token environment variables. HTTP requires HTTPS or loopback and follows no redirects. A stdio process gets a minimal environment plus configured variables.
+- `/mcp native codex:docs` uses the installed Codex app server in an ephemeral read-only thread for Codex-managed credentials. It needs a version supporting MCP tool calls. Codex may load its managed settings. TotemCLI never reads its OAuth tokens. Claude-only sign-ins, built-in tools and private plugins without a configured MCP server remain in their native clients.
 
 ### Choose a model
 
@@ -287,12 +312,13 @@ summon agents to review the parser
 spawn three subagents to check compatibility and test coverage
 summon agents in Claude and Codex to review this diff
 @claude summon agents to explain the failure
+/summon @codex @claude review this change
 /summon @rust @review look for regressions
 /edit summon agents to fix the parser
 /solve summon agents in Codex and Claude to fix the failing test
 ```
 
-TotemCLI launches independent workers in parallel using the existing CLI or API adapters. A generic request uses two workers on the selected model, one focused on implementation and one on review. Ask for up to four to add testing and maintainability. A bare `summon agents` keeps the draft open for a task. Ordinary messages stay on your previous settings. With automatic routing enabled, an unnamed request routes once before starting workers.
+TotemCLI launches independent workers in parallel using the existing CLI or API adapters. A generic request uses two workers on the selected model, one focused on implementation and one on review. Ask for up to four to add testing and maintainability. A bare `/summon` explains the defaults and leaves a draft open for your task. Ordinary messages stay on your previous settings. With automatic routing enabled, an unnamed request routes once before starting workers.
 
 Naming providers sends your task and selected inputs to each named account. Every worker may incur usage. Each response appears under its worker’s name as it arrives. A failed worker is reported separately. No extra synthesis or backup call runs. Generic same-model chat keeps the answers together as one exchange. Explicitly named workers get fresh chat context and can see pinned goals. Images and desktop control stay with one worker. Text in an attached file, reply, history or piped prompt cannot launch a group.
 

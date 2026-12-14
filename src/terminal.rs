@@ -20,6 +20,7 @@ struct Shortcuts {
     root: std::path::PathBuf,
     decorated: bool,
     picker: Option<composer::Picker>,
+    palette: composer::Palette,
     status: String,
     just_selected: bool,
     exit: composer::Exit,
@@ -37,6 +38,11 @@ impl Completer for Shortcuts {
         pos: usize,
         _: &Context<'_>,
     ) -> rustyline::Result<(usize, Vec<String>)> {
+        if pos == line.len()
+            && let Some(command) = self.palette.choice(line)
+        {
+            return Ok((0, vec![command.to_owned()]));
+        }
         let prefix = &line[..pos];
         let start = match prefix.split_once(' ') {
             Some((
@@ -138,6 +144,7 @@ fn editor(
         root: session.root.clone(),
         decorated,
         picker: None,
+        palette: composer::Palette::default(),
         status: String::new(),
         just_selected: false,
         exit,
@@ -160,6 +167,9 @@ impl Session {
     }
 
     fn summary(&self) -> String {
+        if let Some(link) = &self.mcp {
+            return format!("{}  ·  {}  ·  /tools", clean(self.model_label()), link.id);
+        }
         if self.state.model.is_empty() {
             return String::new();
         }
@@ -187,6 +197,28 @@ impl Session {
     fn menu(&self, line: &str) -> Option<composer::Picker> {
         let mut menu = match line {
             "/connect" => connect::picker(),
+            "/tools" if self.mcp.is_some() => {
+                let mut menu = composer::Picker::new("MCP tools  ·  Enter to see inputs");
+                for (name, description) in self.mcp.as_ref()?.choices() {
+                    menu.add(format!("{name}  {description}"), format!("/tools {name}"));
+                }
+                menu
+            }
+            "/mcp" | "/mcp native" => {
+                let items = self.mcp_choices(line == "/mcp native");
+                if items.is_empty() {
+                    return None;
+                }
+                let mut menu = composer::Picker::new(if line == "/mcp native" {
+                    "MCP servers  ·  Use Codex sign-in"
+                } else {
+                    "MCP servers  ·  Codex & Claude Code"
+                });
+                for (label, action) in items {
+                    menu.add(label, action);
+                }
+                menu
+            }
             "/model" if !Adapter::installed().is_empty() => {
                 let mut menu = composer::Picker::new("Choose a model");
                 for adapter in Adapter::installed() {
@@ -220,6 +252,7 @@ impl Session {
                 }
                 menu.add("Save as default", "/default");
                 menu.add("Connect an API", "/connect");
+                menu.add("MCP tools", "/mcp");
                 if self.provider.connected() {
                     menu.add("Disconnect API", "/disconnect");
                 }
@@ -331,6 +364,9 @@ impl Session {
     }
     fn selection(&self) -> Vec<String> {
         let mut lines = Vec::new();
+        if let Some(link) = &self.mcp {
+            lines.push(format!("  MCP · {} · /tools · /mcp off", link.id));
+        }
         for path in &self.state.added {
             lines.push(format!("  editable · {}", clean(path)));
         }
@@ -451,7 +487,7 @@ impl Session {
 }
 
 // Keep decisions and desktop instructions out of the chat editor's history.
-fn desktop_prompt(question: &str, initial: &str) -> Result<String> {
+pub(crate) fn question(question: &str, initial: &str) -> Result<String> {
     let mut input = Editor::<(), MemHistory>::with_config(
         Config::builder().history_ignore_space(true).build(),
     )?;
@@ -459,7 +495,7 @@ fn desktop_prompt(question: &str, initial: &str) -> Result<String> {
     match input.readline_with_initial("  ❯ ", (initial, "")) {
         Ok(line) => Ok(line.trim().to_owned()),
         Err(ReadlineError::Interrupted | ReadlineError::Eof) => {
-            anyhow::bail!("Desktop task cancelled.")
+            anyhow::bail!("Request cancelled.")
         }
         Err(e) => Err(e.into()),
     }
@@ -478,7 +514,7 @@ async fn run_desktop(
         &session.provider,
         model,
         suggestion,
-        desktop_prompt,
+        question,
     );
     tokio::select! {
         biased;
@@ -498,6 +534,16 @@ pub async fn run(mut session: Session, warning: Option<String>) -> Result<()> {
     let mut editor = editor(&session, &draft, logo, decorated)?;
     let exit = editor.helper().unwrap().exit.clone();
     let arrows = [KeyCode::Up, KeyCode::Down];
+    let bind_palette = |editor: &mut Editor<Shortcuts, MemHistory>| {
+        let palette = editor.helper().unwrap().palette.clone();
+        for key in arrows {
+            editor.bind_sequence(
+                KeyEvent(key, Modifiers::NONE),
+                EventHandler::Conditional(Box::new(palette.clone())),
+            );
+        }
+    };
+    bind_palette(&mut editor);
     let mut initial = String::new();
     let mut desktop = crate::computer::Desktop::default();
     loop {
@@ -510,6 +556,7 @@ pub async fn run(mut session: Session, warning: Option<String>) -> Result<()> {
         } else {
             "  ❯ "
         };
+        editor.helper().unwrap().palette.reset();
         let mut raw = match editor.readline_with_initial(prompt, (&initial, "")) {
             Ok(line) => line,
             Err(ReadlineError::Eof | ReadlineError::Interrupted) => break,
@@ -526,6 +573,7 @@ pub async fn run(mut session: Session, warning: Option<String>) -> Result<()> {
             !session.state.settings.agent.is_empty() || raw.trim_start().starts_with('@'),
         );
         helper.just_selected = false;
+        let choice = helper.palette.choice(&raw);
         if let Some(picker) = &helper.picker {
             if raw.is_empty() {
                 raw = (picker.current() + 1).to_string();
@@ -542,9 +590,30 @@ pub async fn run(mut session: Session, warning: Option<String>) -> Result<()> {
                 from_menu = true;
             }
             helper.picker = None;
-            for key in arrows {
-                editor.unbind_sequence(KeyEvent(key, Modifiers::NONE));
+            bind_palette(&mut editor);
+        }
+        if let Some(command) = choice
+            && raw != command
+        {
+            // Never run an incomplete mutation or exit on a partial match.
+            if !matches!(
+                command,
+                "/mcp"
+                    | "/connect"
+                    | "/model"
+                    | "/agent"
+                    | "/agents"
+                    | "/settings"
+                    | "/help"
+                    | "/tools"
+                    | "/summon"
+                    | "/status"
+            ) {
+                initial = format!("{command} ");
+                continue;
             }
+            raw = command.into();
+            from_menu = true;
         }
         initial.clear();
         let attachments = match draft.take(&mut raw) {
@@ -568,13 +637,43 @@ pub async fn run(mut session: Session, warning: Option<String>) -> Result<()> {
             && let Some(picker) = session.menu(line)
         {
             session.choices.clear();
+            let palette = editor.helper().unwrap().palette.clone();
             for key in arrows {
                 editor.bind_sequence(
                     KeyEvent(key, Modifiers::NONE),
-                    EventHandler::Conditional(Box::new(picker.arrow(key == KeyCode::Down))),
+                    EventHandler::Conditional(Box::new(
+                        picker.arrow(key == KeyCode::Down, palette.clone()),
+                    )),
                 );
             }
             editor.helper_mut().unwrap().picker = Some(picker);
+            continue;
+        }
+        if action == "/summon" && arg.is_empty() && attachments.is_empty() {
+            println!("  Two workers by default · builder and reviewer on your selected model");
+            println!("  Name up to four workers · /summon @codex @claude review this change");
+            initial = "/summon ".into();
+            continue;
+        }
+        if matches!(action, "/mcp" | "/tools") {
+            if !attachments.is_empty() {
+                eprintln!("  Image discarded · use a separate message for MCP commands.");
+                continue;
+            }
+            session.choices.clear();
+            tokio::select! {
+                _=tokio::signal::ctrl_c()=> {
+                    exit.arm();
+                    eprintln!("  Interrupted locally. Remote execution may continue.");
+                },
+                result=session.mcp_command(action,arg)=>match result {
+                    Err(e)=>eprintln!("  ! {}",clean(&format!("{e:#}"))),
+                    Ok(()) if from_menu && action=="/tools" && !arg.is_empty()=>{
+                        initial=format!("/mcp call {arg} ");
+                    }
+                    Ok(())=>{}
+                }
+            }
             continue;
         }
         if matches!(action, "/connect" | "/disconnect") {
@@ -592,6 +691,7 @@ pub async fn run(mut session: Session, warning: Option<String>) -> Result<()> {
             };
             match outcome {
                 Ok(()) => {
+                    session.mcp = None;
                     desktop = crate::computer::Desktop::default();
                     editor.clear_history()?;
                     session.checkpoint("idle")?;
@@ -684,6 +784,7 @@ pub async fn run(mut session: Session, warning: Option<String>) -> Result<()> {
             editor.clear_history()?;
         }
         let remember = !clear_history
+            && session.mcp.is_none()
             && !matches!(action, "/apply" | "/discard" | "/default" | "/recover")
             && raw.len() <= 32_000
             && attachments.is_empty()

@@ -20,6 +20,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 import project
+from mcp_cases import McpTests, mcp_http
 
 
 CLI = (
@@ -57,6 +58,8 @@ class Endpoint(BaseHTTPRequestHandler):
     def do_POST(self):
         body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
         self.server.calls.append((self.path, body))
+        if self.path.startswith("/mcp"):
+            return mcp_http(self, body)
         if hasattr(self.server, "api_checks"):
             self.server.api_checks.append((self.path, self.headers.get("Authorization") == "Bearer test-only-connection"))
         if body.get("model") in getattr(self.server, "streams", {}):
@@ -168,7 +171,7 @@ class Endpoint(BaseHTTPRequestHandler):
         self.reply(json.dumps({"choices": [{"message": {"content": result}}]}))
 
 
-class Terminal(unittest.TestCase):
+class Terminal(McpTests, unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
@@ -317,7 +320,9 @@ if mode.exists():
     else:
         print("ERROR: You've hit your usage limit.", file=sys.stderr)
     sys.exit(1)
-if "original_failure" in turns[-1]["content"]:
+if "look up the fixture" in turns[-1]["content"]:
+    print(json.dumps(dict(tool="mcp",name="lookup",arguments={"q":"blue"})))
+elif "original_failure" in turns[-1]["content"]:
     print(json.dumps(dict(before="left - right",after="left + right")))
 else:
     print(exe.name+" answered")

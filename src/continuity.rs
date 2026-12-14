@@ -267,6 +267,10 @@ impl Turn {
             next: None,
         }
     }
+    pub fn compacted(&self) -> bool {
+        self.next.is_some()
+    }
+
     pub fn model<'a>(&'a self, primary: &'a str) -> &'a str {
         self.next.as_deref().unwrap_or(primary)
     }

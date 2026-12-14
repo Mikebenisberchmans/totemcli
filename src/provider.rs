@@ -21,19 +21,28 @@ pub enum Output {
     Silent,
     Text,
     WithTools,
+    WithMcp,
 }
 
 impl Output {
     fn print(self, text: &str) {
         crate::terminal::before_reply();
-        if self != Self::Silent && !(self == Self::WithTools && Call::parse(text).is_some()) {
+        if self != Self::Silent
+            && !(self == Self::WithTools && Call::parse(text).is_some())
+            && !(self == Self::WithMcp && crate::mcp::Call::parse(text).is_some())
+        {
             println!("{}", clean(text));
         }
     }
 
     // Hold only a possible short tool envelope. Prose streams immediately.
     fn pending(self, text: &str) -> bool {
-        if self != Self::WithTools || text.len() > Call::LIMIT {
+        let cap = match self {
+            Self::WithTools => Call::LIMIT,
+            Self::WithMcp => crate::mcp::Call::LIMIT,
+            _ => return false,
+        };
+        if text.len() > cap {
             return false;
         }
         let start = text.trim_start();
@@ -56,7 +65,7 @@ pub fn clean(text: &str) -> Cow<'_, str> {
     }
 }
 
-fn endpoint(url: &str) -> Result<Url> {
+pub(crate) fn endpoint(url: &str) -> Result<Url> {
     let u = Url::parse(url).context("Invalid endpoint")?;
     let local = matches!(u.host_str(), Some("localhost" | "127.0.0.1" | "[::1]"));
     ensure!(
@@ -478,7 +487,7 @@ fn decision<'a>(agents: &'a [Agent], value: &Value, native: bool) -> Result<Opti
     ))
 }
 
-async fn read_json(mut response: Response) -> Result<Value> {
+pub(crate) async fn read_json(mut response: Response) -> Result<Value> {
     wait_for("response body", async {
         let mut buf = Vec::new();
         while let Some(bytes) = response.chunk().await? {

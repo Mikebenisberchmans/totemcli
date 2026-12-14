@@ -129,9 +129,9 @@ pub const DOCK_HINT: &str = "\x1b[48;5;236m\x1b[38;5;250m";
 
 pub fn shortcuts(columns: usize) -> &'static str {
     match columns {
-        115.. => "@ agents    ? shortcuts    /settings",
-        94.. => "? shortcuts   /settings",
-        _ => "/settings",
+        115.. => "/ commands    @ agents    /settings",
+        94.. => "/ commands   /settings",
+        _ => "/ commands",
     }
 }
 

@@ -385,6 +385,11 @@ fn configure_codex(cmd: &mut Command) {
         "--color",
         "never",
     ]);
+    restricted_features(cmd);
+    cmd.args(["-c", "model_reasoning_effort=\"low\""]);
+}
+
+pub(crate) fn restricted_features(cmd: &mut Command) {
     for key in [
         "features.shell_tool",
         "features.unified_exec",
@@ -402,7 +407,5 @@ fn configure_codex(cmd: &mut Command) {
         "web_search=\"disabled\"",
         "-c",
         "project_doc_max_bytes=0",
-        "-c",
-        "model_reasoning_effort=\"low\"",
     ]);
 }
