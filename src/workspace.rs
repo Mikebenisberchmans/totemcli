@@ -5,7 +5,6 @@ use std::{
     fs,
     io::{Read, Write},
     path::{Component, Path},
-    process::Command,
 };
 
 const MAX_FILE: usize = 128 * 1024;
@@ -39,28 +38,48 @@ fn allowed(path: &str) -> bool {
         })
 }
 
-pub fn find(needle: &str) -> Result<()> {
+pub async fn find(needle: &str) -> Result<Vec<String>> {
+    use tokio::{
+        io::{AsyncBufReadExt, BufReader},
+        process::Command,
+    };
     ensure!(!needle.is_empty(), "Usage: /find literal text");
-    let output = Command::new("git")
+    let mut child = Command::new("git")
         .args(["grep", "--no-color", "-IlFz", "-e", needle, "--", "."])
-        .output()?;
-    ensure!(
-        output.status.success() || output.status.code() == Some(1),
-        "Search needs a Git working tree"
-    );
+        .kill_on_drop(true)
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .context("Install Git to use /find")?;
+    let mut paths = BufReader::new(child.stdout.take().unwrap()).split(0);
+    let mut matches = Vec::new();
     let mut count = 0;
-    for bytes in output.stdout.split(|&b| b == 0) {
-        if let Ok(path) = std::str::from_utf8(bytes)
+    while let Some(bytes) = paths.next_segment().await? {
+        if let Ok(path) = std::str::from_utf8(&bytes)
             && allowed(path)
+            && super::provider::clean(path) == path
         {
-            if count < 30 {
-                println!("  {path}");
-            }
             count += 1;
+            if count <= 30 {
+                println!("  #{count}  {path}");
+                matches.push(path.to_owned());
+            }
         }
     }
-    println!("  {count} matching files · first 30 shown at most · /open PATH to attach");
-    Ok(())
+    let status = child.wait().await?;
+    ensure!(
+        status.success() || status.code() == Some(1),
+        "Search needs a Git working tree"
+    );
+    if count == 0 {
+        println!("  No matches in tracked files. Try a shorter phrase or /open PATH.");
+    } else {
+        println!(
+            "  {count} matching files · showing {} · /open #1 to attach the first",
+            matches.len()
+        );
+    }
+    Ok(matches)
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -77,7 +96,12 @@ impl Source {
             "Select a project-relative source file. Private and hidden paths are excluded."
         );
         let path = root.join(name);
-        ensure!(path.canonicalize()? == path, "Symlinks are excluded");
+        ensure!(
+            path.canonicalize().with_context(|| format!(
+                "Cannot open {name}. Use /find TEXT or a path relative to this directory."
+            ))? == path,
+            "Symlinks are excluded"
+        );
         let meta = path.symlink_metadata()?;
         ensure!(
             meta.is_file() && meta.len() <= MAX_FILE as u64,

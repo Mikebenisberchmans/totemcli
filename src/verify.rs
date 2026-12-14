@@ -3,6 +3,7 @@ use crate::{provider::clean, workspace::Source};
 use anyhow::{Context, Result, bail, ensure};
 use std::{
     fs,
+    io::Write,
     path::{Path, PathBuf},
     process::Stdio,
     time::Duration,
@@ -138,8 +139,9 @@ async fn run(source: &Source, inputs: &[Source]) -> Result<Check> {
     for input in inputs.iter().chain([source]) {
         let path = work.join(&input.path);
         fs::create_dir_all(path.parent().unwrap())?;
-        fs::File::create_new(&path).context("Duplicate test, input or source file")?;
-        fs::write(&path, &input.text)?;
+        fs::File::create_new(&path)
+            .context("Duplicate test, input or source file")?
+            .write_all(input.text.as_bytes())?;
     }
     let entry = work.join(&test.path);
     if test.path.ends_with(".py") {
@@ -176,11 +178,19 @@ os.write(1, marker.encode())
         return capture(&mut cmd, 1, Some(&marker)).await;
     }
     if test.path.ends_with(".rs") {
-        let root = tool_path("rustc", &["--print", "sysroot"], &work).await?;
-        let cc = tool_path("xcrun", &["--find", "clang"], &work).await?;
-        let sdk = tool_path("xcrun", &["--show-sdk-path"], &work).await?;
+        static TOOLS: tokio::sync::OnceCell<(PathBuf, PathBuf, PathBuf)> =
+            tokio::sync::OnceCell::const_new();
+        let (root, cc, sdk) = TOOLS
+            .get_or_try_init(|| async {
+                tokio::try_join!(
+                    tool_path("rustc", &["--print", "sysroot"], &work),
+                    tool_path("xcrun", &["--find", "clang"], &work),
+                    tool_path("xcrun", &["--show-sdk-path"], &work)
+                )
+            })
+            .await?;
         let bin = work.join(".build/check");
-        let mut rustc = isolated(&work, &root.join("bin/rustc"), &root, true);
+        let mut rustc = isolated(&work, &root.join("bin/rustc"), root, true);
         rustc
             .env("SDKROOT", sdk)
             .args([

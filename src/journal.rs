@@ -22,6 +22,8 @@ pub struct State {
     pub history: Vec<Value>,
     pub inputs: Vec<String>,
     pub team: Vec<String>,
+    #[serde(default)]
+    pub race: bool,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -54,33 +56,18 @@ impl Journal {
                     .all(|c| c.is_ascii_alphanumeric() || b"_-".contains(&c)),
             "Session names accept up to 64 letters, digits, hyphens or underscores"
         );
-        let home = env::var_os("HOME").context("No private home directory")?;
-        let dir = PathBuf::from(home).canonicalize()?.join(".totemcode");
+        let dir = private_dir()?;
         ensure!(
             !dir.starts_with(root),
             "The session directory must be outside the project"
         );
-        let mut builder = fs::DirBuilder::new();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::DirBuilderExt;
-            builder.mode(0o700);
-        }
-        if !dir.exists() {
-            builder.create(&dir)?;
-        }
-        ensure!(
-            dir.is_dir() && !dir.is_symlink(),
-            "Expected a private session directory"
-        );
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            ensure!(
-                dir.metadata()?.permissions().mode() & 0o077 == 0,
-                "Restrict ~/.totemcode to your user only"
-            );
-        }
+        ensure_private(&dir, true)?;
+        // Older sessions with no custom profiles used an empty roster.
+        let profiles = if profiles.first().is_some_and(|a| a.model.is_empty()) {
+            &[][..]
+        } else {
+            profiles
+        };
         let binding = serde_json::to_vec(&(
             1,
             root,
@@ -106,6 +93,7 @@ impl Journal {
             .truncate(false)
             .open(lock_path)?;
         lock.try_lock().context("Session already active")?;
+        let mut needs_save = !resume;
         if resume {
             let file = File::open(&path).context("Session missing")?;
             ensure!(
@@ -118,6 +106,7 @@ impl Journal {
                 "Workspace, provider or agent profiles changed. Open a new session."
             );
             *state = record.state;
+            needs_save = record.operation != "idle";
             if record.operation == "apply"
                 && let Some(p) = &state.proposal
                 && Source::read(root, &p.source.path)?.text == p.revised
@@ -149,26 +138,118 @@ impl Journal {
             binding,
             _lock: lock,
         };
-        journal.save(state, "idle")?;
+        if needs_save {
+            journal.save(state, "idle")?;
+        }
         Ok(journal)
     }
 
     pub fn save(&self, state: &State, operation: &str) -> Result<()> {
-        let dir = self.path.parent().unwrap();
-        let mut tmp = tempfile::NamedTempFile::new_in(dir)?;
-        serde_json::to_writer(
-            &mut tmp,
+        write_private(
+            &self.path,
             &Record {
                 binding: self.binding.clone(),
                 operation: operation.into(),
                 state,
             },
-        )?;
-        tmp.flush()?;
-        tmp.as_file().sync_all()?;
-        tmp.persist(&self.path)?;
-        #[cfg(unix)]
-        File::open(dir)?.sync_all()?;
-        Ok(())
+        )
     }
+}
+
+fn private_dir() -> Result<PathBuf> {
+    let home = env::var_os("HOME").context("No private home directory")?;
+    let home = PathBuf::from(home);
+    ensure!(home.is_absolute(), "Expected an absolute HOME directory");
+    Ok(home.canonicalize()?.join(".totemcode"))
+}
+
+fn ensure_private(dir: &Path, create: bool) -> Result<()> {
+    if create && !dir.exists() {
+        let mut builder = fs::DirBuilder::new();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            builder.mode(0o700);
+        }
+        builder.create(dir)?;
+    }
+    ensure!(
+        dir.is_dir() && !dir.is_symlink(),
+        "Expected a private settings directory"
+    );
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        ensure!(
+            dir.metadata()?.permissions().mode() & 0o077 == 0,
+            "Restrict ~/.totemcode to your user only"
+        );
+    }
+    Ok(())
+}
+
+fn write_private(path: &Path, value: &impl Serialize) -> Result<()> {
+    let dir = path.parent().unwrap();
+    let mut tmp = tempfile::NamedTempFile::new_in(dir)?;
+    serde_json::to_writer(&mut tmp, value)?;
+    tmp.flush()?;
+    tmp.as_file().sync_all()?;
+    tmp.persist(path)?;
+    #[cfg(unix)]
+    File::open(dir)?.sync_all()?;
+    Ok(())
+}
+
+// This preference is interactive only. A new HTTP endpoint requires a fresh choice.
+#[derive(Serialize, Deserialize)]
+struct Preference {
+    model: String,
+    endpoint: String,
+}
+
+pub fn default_model(base: &str) -> Result<Option<String>> {
+    let dir = private_dir()?;
+    if !dir.exists() {
+        return Ok(None);
+    }
+    ensure_private(&dir, false)?;
+    let path = dir.join("default-model");
+    if !path.exists() {
+        return Ok(None);
+    }
+    let meta = path.symlink_metadata()?;
+    ensure!(
+        meta.is_file() && meta.len() < 8192,
+        "Invalid default model file"
+    );
+    let pref: Preference =
+        serde_json::from_reader(File::open(path)?).context("Invalid default model file")?;
+    ensure!(
+        !pref.model.is_empty() && !pref.model.chars().any(char::is_control),
+        "Invalid saved model"
+    );
+    Ok((pref.endpoint == format!("{:x}", Sha256::digest(base))).then_some(pref.model))
+}
+
+pub fn set_default(base: &str, model: Option<&str>) -> Result<()> {
+    let dir = private_dir()?;
+    ensure_private(&dir, true)?;
+    let path = dir.join("default-model");
+    ensure!(!path.is_symlink(), "Settings links are not allowed");
+    if let Some(model) = model {
+        ensure!(
+            !model.is_empty() && model.len() <= 512 && !model.chars().any(char::is_control),
+            "Choose a model first with /model"
+        );
+        write_private(
+            &path,
+            &Preference {
+                endpoint: format!("{:x}", Sha256::digest(base)),
+                model: model.to_owned(),
+            },
+        )?;
+    } else if path.exists() {
+        fs::remove_file(path)?;
+    }
+    Ok(())
 }

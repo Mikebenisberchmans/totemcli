@@ -9,6 +9,18 @@ A routine task should use a single model. Extra calls should answer a specific q
 3. **Keep long requests responsive.** Test a delayed first token, a dropped connection, a rate limit and a crash during apply. Show what finished, what was interrupted and whether the provider may still be running. Require a deliberate retry for any action that could repeat a write or incur a charge.
 4. **Measure when delegation helps.** Compare the solo model, one specialist and two independent proposals on the same tasks and budget. Report extra calls, elapsed time, wrong assignments and regression failures. Keep delegation opt-in.
 
+## Release build measurements
+
+On 13 December 2026, [the latency test](../tests/latency.py) alternated the initial release build at `30bc0ee` with the updated release build on the same Mac. Each column uses 50 samples after three warm-ups per binary, with an 82-column pseudo-terminal and a preselected model. The loopback stream delivers 6,000 one-character events. Its timing includes two durable session checkpoints and terminal output. These measurements exclude model inference.
+
+| Local task | Initial median | Updated median | Initial p95 | Updated p95 |
+| --- | ---: | ---: | ---: | ---: |
+| Process start to first prompt | 6.57 ms | 4.47 ms | 8.79 ms | 6.01 ms |
+| Saved session `/status` | 10.69 ms | 0.08 ms | 12.92 ms | 0.17 ms |
+| Loopback stream to next prompt | 30.71 ms | 15.51 ms | 35.97 ms | 19.63 ms |
+
+See the [testing guide](testing.md) for the three-way comparison and router scorecard. The earlier two-way sample below predates the new runner.
+
 ## What the initial measurements cover
 
 On 13 December 2026, 30 warm debug launches on a development Mac after five warm-ups took a median 7.50 ms and a 95th percentile 10.61 ms from process start to the first ready prompt in an 82-column pseudo-terminal. These measurements exclude compilation, model loading and inference. A separate loopback test interrupted a 30-second stall and returned to the prompt in 1.62 ms.
@@ -27,10 +39,10 @@ The [live comparison](../tests/compare.py) used six synthetic single-file Python
 
 TotemCode received the selected file and check directly, ran isolated verification and returned a patch that the benchmark applied. Direct Codex used workspace tools to inspect, edit and test each fixture. The order alternated by task. Timing excluded the final held-out grading step. The small sample and different workflows limit what these times can tell us about other projects. No cost data was collected.
 
-To repeat this comparison on macOS, use a signed-in Codex CLI and run the following from the repository root. **This runs 12 live tasks and may incur charges.**
+To run the current two-way comparison on macOS, use a signed-in Codex CLI and run the following from the repository root. **This runs 12 live tasks and may incur charges.**
 
 ```sh
-cargo build --locked
+cargo build --release --locked
 python3 tests/compare.py --live
 ```
 

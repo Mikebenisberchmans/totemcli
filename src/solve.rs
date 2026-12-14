@@ -21,10 +21,10 @@ struct Job<'a> {
 impl Job<'_> {
     async fn candidate(&self, agent: Option<&Agent>) -> Result<Proposal> {
         let (name, model, role) = match agent {
-            None => ("solo", &self.session.state.model, String::new()),
+            None => ("solo", self.session.state.model.as_str(), String::new()),
             Some(a) => (
                 a.id.as_str(),
-                &a.model,
+                a.model(&self.session.state.model),
                 format!("{}: {}", a.capabilities.join(", "), a.instructions),
             ),
         };
@@ -132,22 +132,47 @@ impl Session {
         let mut best = if let [one, two] = self.state.team.as_slice() {
             let first = self.profile(one)?;
             let second = self.profile(two)?;
-            eprintln!("  comparing @{one} and @{two} independently");
-            let (a, b) = tokio::join!(job.candidate(Some(first)), job.candidate(Some(second)));
-            let (id, change) = match (a, b) {
-                (Ok(a), Ok(b)) if b.preview().len() < a.preview().len() => (two, b),
-                (Ok(a), Ok(_)) => (one, a),
-                (Ok(a), Err(err)) => {
-                    eprintln!("  {two} · {err}");
-                    (one, a)
+            let a = job.candidate(Some(first));
+            let b = job.candidate(Some(second));
+            let (id, change) = if self.state.race {
+                eprintln!("  racing @{one} and @{two} · first passing diff");
+                tokio::pin!(a, b);
+                // Dropping the other future stops local work and kills any local child.
+                // A remote server may continue processing an in-flight request.
+                tokio::select! {
+                    first = &mut a => match first {
+                        Ok(change) => (one, change),
+                        Err(e) => (two, b.await.with_context(|| format!("Neither candidate passed. {e}"))?),
+                    },
+                    second = &mut b => match second {
+                        Ok(change) => (two, change),
+                        Err(e) => (one, a.await.with_context(|| format!("Neither candidate passed. {e}"))?),
+                    }
                 }
-                (Err(err), Ok(b)) => {
-                    eprintln!("  {one} · {err}");
-                    (two, b)
+            } else {
+                eprintln!("  comparing @{one} and @{two} independently");
+                match tokio::join!(a, b) {
+                    (Ok(a), Ok(b)) if b.preview().len() < a.preview().len() => (two, b),
+                    (Ok(a), Ok(_)) => (one, a),
+                    (Ok(a), Err(err)) => {
+                        eprintln!("  {two} · {err}");
+                        (one, a)
+                    }
+                    (Err(err), Ok(b)) => {
+                        eprintln!("  {one} · {err}");
+                        (two, b)
+                    }
+                    (Err(a), Err(b)) => bail!("Neither candidate passed. {a}\n{b}"),
                 }
-                (Err(a), Err(b)) => bail!("Neither candidate passed. {a}\n{b}"),
             };
-            eprintln!("  selected @{id} · shortest passing diff");
+            eprintln!(
+                "  selected @{id} · {}",
+                if self.state.race {
+                    "first passing diff"
+                } else {
+                    "shortest passing diff"
+                }
+            );
             change
         } else {
             let worker = self.select(pin, task).await?;

@@ -9,20 +9,10 @@ pub fn columns() -> usize {
         return width;
     }
     #[cfg(unix)]
+    if let Ok(size) = rustix::termios::tcgetwinsize(std::io::stdout())
+        && size.ws_col != 0
     {
-        use std::process::{Command, Stdio};
-        if let Ok(size) = Command::new("stty")
-            .arg("size")
-            .stdin(Stdio::inherit())
-            .output()
-            && size.status.success()
-            && let Some(width) = String::from_utf8_lossy(&size.stdout)
-                .split_whitespace()
-                .nth(1)
-            && let Ok(width) = width.parse()
-        {
-            return width;
-        }
+        return usize::from(size.ws_col);
     }
     80
 }

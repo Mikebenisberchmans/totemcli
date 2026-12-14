@@ -23,9 +23,12 @@ cargo build --locked
 cargo test --locked --all-targets
 cargo clippy --locked --all-targets -- -D warnings
 python3 tests/terminal.py -v
+cargo build --locked --release
+TC_BUILD=release python3 tests/terminal.py -v
+python3 tests/latency.py -n 30 target/release/totemcode
 ```
 
-The terminal suite uses a pseudo-terminal and a local HTTP fixture. It does not contact a model provider or require an API key. Isolated repair tests require macOS with `sandbox-exec` and the Xcode command line tools. The live benchmark is separate and can incur charges.
+The terminal suite uses a pseudo-terminal and a local HTTP fixture. It does not contact a model provider or require an API key. Isolated repair tests require macOS with `sandbox-exec` and the Xcode command line tools. The [live benchmark](docs/testing.md) is separate and can incur charges.
 
 ## Protecting user data
 

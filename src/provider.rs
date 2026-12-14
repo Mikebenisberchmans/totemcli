@@ -2,8 +2,13 @@ use anyhow::{Context, Result, bail, ensure};
 use reqwest::{Client, Response, Url};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::process::Stdio;
-use std::{env, io::Write, time::Duration};
+use std::{
+    env,
+    io::{IsTerminal, Write},
+    process::Stdio,
+    sync::LazyLock,
+    time::Duration,
+};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 pub const DEFAULT_BASE: &str = "http://127.0.0.1:11434/v1";
@@ -34,9 +39,23 @@ fn endpoint(url: &str) -> Result<Url> {
 }
 
 pub struct Provider {
-    http: Client,
+    http: LazyLock<reqwest::Result<Client>>,
     pub base: String,
     pub router: Option<String>,
+}
+
+// Keep the same in-flight request. A slow response never triggers a new call.
+async fn wait_for<T>(service: &str, request: impl Future<Output = T>) -> T {
+    if std::io::stderr().is_terminal() {
+        tokio::pin!(request);
+        if let Ok(reply) = tokio::time::timeout(Duration::from_secs(12), &mut request).await {
+            return reply;
+        }
+        eprintln!("  Waiting for {service} · 12s elapsed · Ctrl+C to stop");
+        request.await
+    } else {
+        request.await
+    }
 }
 
 impl Provider {
@@ -55,20 +74,26 @@ impl Provider {
                 })
             })
             .transpose()?;
-        let http = Client::builder()
-            .no_proxy()
-            .redirect(reqwest::redirect::Policy::none())
-            .connect_timeout(Duration::from_secs(8))
-            .read_timeout(Duration::from_secs(300))
-            .timeout(Duration::from_secs(1800))
-            .build()?;
+        let http: LazyLock<reqwest::Result<Client>> = LazyLock::new(|| {
+            Client::builder()
+                .no_proxy()
+                .redirect(reqwest::redirect::Policy::none())
+                .connect_timeout(Duration::from_secs(8))
+                .read_timeout(Duration::from_secs(300))
+                .timeout(Duration::from_secs(1800))
+                .build()
+        });
         Ok(Self { http, base, router })
     }
 
     async fn request(&self, url: &str, key: &str, body: Option<Value>) -> Result<Response> {
+        let http = self
+            .http
+            .as_ref()
+            .map_err(|err| anyhow::anyhow!("HTTP client unavailable: {err}"))?;
         let mut req = match body {
-            Some(data) => self.http.post(url).json(&data),
-            None => self.http.get(url),
+            Some(data) => http.post(url).json(&data),
+            None => http.get(url),
         };
         if let Ok(token) = env::var(key)
             && !token.is_empty()
@@ -79,7 +104,20 @@ impl Provider {
             );
             req = req.bearer_auth(token);
         }
-        let response = req.send().await.context("Could not reach endpoint")?;
+        let service = if key == "TOTEMCODE_ROUTER_KEY" {
+            "router"
+        } else {
+            "model server"
+        };
+        let response = wait_for(service, req.send()).await.with_context(|| {
+            format!("Could not reach the {service}. Check /status and the server connection.")
+        })?;
+        if matches!(response.status().as_u16(), 401 | 403) {
+            bail!("Access denied by the {service}. Check {key} in your environment.");
+        }
+        if response.status().as_u16() == 429 {
+            bail!("The {service} is rate limited. Wait before retrying.");
+        }
         ensure!(
             response.status().is_success(),
             "Endpoint returned HTTP {}",
@@ -106,10 +144,12 @@ impl Provider {
             "Choose a model with /model NAME or set TOTEMCODE_MODEL"
         );
         if model == "codex" || model.starts_with("codex:") {
-            let answer =
-                tokio::time::timeout(Duration::from_secs(300), native_codex(model, &messages))
-                    .await
-                    .context("Codex timed out after five minutes")??;
+            let answer = tokio::time::timeout(
+                Duration::from_secs(300),
+                wait_for("Codex", native_codex(model, &messages)),
+            )
+            .await
+            .context("Codex timed out after five minutes")??;
             if stream {
                 println!("{}", clean(&answer));
             }
@@ -277,9 +317,31 @@ pub struct Agent {
     pub instructions: String,
 }
 
+impl Agent {
+    pub fn display_model<'a>(&'a self, active: &'a str) -> &'a str {
+        match self.model(active) {
+            "" => "selected model",
+            model => model,
+        }
+    }
+
+    pub fn model<'a>(&'a self, active: &'a str) -> &'a str {
+        if self.model.is_empty() {
+            active
+        } else {
+            &self.model
+        }
+    }
+}
+
 pub fn agents() -> Result<Vec<Agent>> {
-    let Ok(path) = env::var("TOTEMCODE_AGENTS") else {
-        return Ok(vec![]);
+    let Some(path) = env::var_os("TOTEMCODE_AGENTS") else {
+        // Built-ins always follow the selected model, including after /model or /resume.
+        let mut agents: Vec<Agent> = serde_json::from_str(include_str!("../examples/agents.json"))?;
+        for agent in &mut agents {
+            agent.model.clear();
+        }
+        return Ok(agents);
     };
     let agents: Vec<Agent> =
         serde_json::from_slice(&std::fs::read(path).context("Cannot open TOTEMCODE_AGENTS file")?)?;
@@ -343,43 +405,41 @@ fn content(value: &Value) -> Result<&str> {
         .context("No text response")
 }
 
-async fn stream_text(mut r: Response, display: bool) -> Result<String> {
+// Consume complete lines directly from the current HTTP chunk. Only a line
+// split across chunks needs a copy. One terminal write per chunk keeps typing fast.
+async fn stream_text(mut response: Response, display: bool) -> Result<String> {
     let mut pending = Vec::new();
     let mut text = String::new();
     let mut total = 0;
     let mut stopped = false;
-    'stream: while let Some(bytes) = r.chunk().await? {
+    while let Some(bytes) = response.chunk().await? {
         total += bytes.len();
         ensure!(total <= LIMIT, "Stream too large");
-        pending.extend_from_slice(&bytes);
-        while let Some(end) = pending.iter().position(|b| *b == b'\n') {
-            let line: Vec<_> = pending.drain(..=end).collect();
-            let Some(data) = std::str::from_utf8(&line)?.trim().strip_prefix("data:") else {
+        let start = text.len();
+        for part in bytes.split_inclusive(|&b| b == b'\n') {
+            if part.last() != Some(&b'\n') {
+                pending.extend_from_slice(part);
                 continue;
+            }
+            let line = if pending.is_empty() {
+                part
+            } else {
+                pending.extend_from_slice(part);
+                &pending
             };
-            if data.trim() == "[DONE]" {
-                stopped = true;
-                break 'stream;
+            stopped = stream_line(line, &mut text)?;
+            pending.clear();
+            if stopped {
+                break;
             }
-            if data.trim().is_empty() {
-                continue;
-            }
-            let record: Value = serde_json::from_str(data)?;
-            ensure!(record.get("error").is_none(), "Provider reported an error");
-            let part = &record["choices"][0];
-            if let Some(s) = part["delta"]["content"].as_str() {
-                if display {
-                    print!("{}", clean(s));
-                    std::io::stdout().flush()?;
-                }
-                text.push_str(s);
-            }
-            if let Some(reason) = part["finish_reason"].as_str() {
-                if reason != "stop" {
-                    bail!("Model stopped before completing the response")
-                }
-                stopped = true;
-            }
+        }
+        if display && text.len() != start {
+            let mut out = std::io::stdout().lock();
+            out.write_all(clean(&text[start..]).as_bytes())?;
+            out.flush()?;
+        }
+        if stopped {
+            break;
         }
     }
     if display {
@@ -390,4 +450,28 @@ async fn stream_text(mut r: Response, display: bool) -> Result<String> {
         "Incomplete or empty model stream"
     );
     Ok(text)
+}
+
+fn stream_line(line: &[u8], text: &mut String) -> Result<bool> {
+    let Some(data) = std::str::from_utf8(line)?.trim().strip_prefix("data:") else {
+        return Ok(false);
+    };
+    let data = data.trim();
+    if data.is_empty() {
+        return Ok(false);
+    }
+    if data == "[DONE]" {
+        return Ok(true);
+    }
+    let record: Value = serde_json::from_str(data)?;
+    ensure!(record.get("error").is_none(), "Provider reported an error");
+    let choice = &record["choices"][0];
+    if let Some(s) = choice["delta"]["content"].as_str() {
+        text.push_str(s);
+    }
+    match choice["finish_reason"].as_str() {
+        None => Ok(false),
+        Some("stop") => Ok(true),
+        Some(_) => bail!("Model stopped before completing the response"),
+    }
 }
