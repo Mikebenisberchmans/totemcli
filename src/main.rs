@@ -5,6 +5,7 @@ use continuity::{Turn, Window};
 mod jobs;
 mod journal;
 mod mcp;
+mod memory;
 mod native;
 use journal::{Journal, State};
 mod provider;
@@ -57,7 +58,8 @@ TotemCLI    totemcli [--model NAME] [--file PATH] [--edit | --solve] [PROMPT]
   /summon TASK     Start parallel agents for one task
   /tools [FILTER]  Browse tools on the connected MCP server
   /pool            Add and manage models for automatic routing
-  /model [NAME]    Choose a CLI, @alias or server model
+  /model [NAME]    Choose Codex or Claude, then a model · /model claude sonnet
+  /models          Fetch the configured server’s models
   /jobs [N]        Inspect the latest parallel run or one worker · /jobs clear
   /agent [NAME]    Select Solo, automatic routing or a profile
   Talk to Claude   Switch this chat · ask Claude to … for one message
@@ -85,7 +87,8 @@ TotemCLI    totemcli [--model NAME] [--file PATH] [--edit | --solve] [PROMPT]
   /agents          Show personal profiles
   /stop N          Stop one active worker · Ctrl+C stops the whole run
   /goal TEXT       Pin a goal across files · /goal clear to forget chat and goal
-  /memory          Inspect the goal, decisions and recent instruction
+  /memory          View project notes · on, off, reload or clear
+  /remember TEXT   Remember a project decision without sending a prompt
   /decision TEXT   Keep a session rule alongside automatically captured decisions
   /replace N TEXT  Revise the decision from turn N and clear old chat
   /forget N        Remove a decision and clear old chat
@@ -121,8 +124,11 @@ struct Session {
     provider: Provider,
     mcp: Option<mcp::Connection>,
     profiles: Vec<Agent>,
+    direct: Vec<Agent>,
+    model_source: &'static str,
     state: State,
     journal: Option<Journal>,
+    memory: Option<memory::Project>,
     choices: Vec<String>,
     matches: Vec<String>,
     interactive: bool,
@@ -275,7 +281,7 @@ impl Session {
             .get(id)
             .map(|m| &m.agent)
             .or_else(|| self.profiles.iter().find(|a| a.id == id))
-            .or_else(|| provider::direct_agents().iter().find(|a| a.id == id))
+            .or_else(|| self.direct.iter().find(|a| a.id == id))
             .context("Unknown profile. Use /agents.")
     }
 
@@ -510,8 +516,17 @@ impl Session {
     }
 
     async fn command(&mut self, line: &str) -> Result<Option<Invocation>> {
-        let (action, arg) = split(line);
+        let (mut action, mut arg) = split(line);
         if self.interactive && self.images.is_empty() {
+            if action == "/remember" {
+                action = "/decision";
+            } else if action.eq_ignore_ascii_case("remember")
+                && let Some(text) = arg.strip_prefix("that ")
+                && !text.ends_with('?')
+            {
+                action = "/decision";
+                arg = text;
+            }
             if summon::retry_review(line) {
                 Box::pin(self.retry_review()).await?;
                 return Ok(None);
@@ -628,11 +643,13 @@ impl Session {
                     println!("  Stop on abstention.");
                 }
             }
+            "/memory" if !arg.is_empty() => self.memory_command(arg)?,
             "/goal" if arg == "clear" => {
                 self.jobs.clear();
                 self.state.review = None;
                 self.discussion = None;
                 self.state.forget();
+                self.save_memory();
                 println!("  Cleared goal, decisions, recent instruction and chat.");
             }
             "/goal" | "/memory" | "/decision" | "/forget" | "/replace" => {
@@ -648,6 +665,10 @@ impl Session {
                     self.state.pinned = true;
                     self.state.latest.clear();
                 }
+                if action != "/memory" && !(action == "/goal" && arg.is_empty()) {
+                    self.save_memory();
+                }
+                println!("  {}", self.memory_status());
                 println!("  Goal · {}", clean(&self.state.goal));
                 for d in &self.state.decisions {
                     println!("  Turn {} · {}", d.turn, clean(&d.text));
@@ -696,7 +717,8 @@ impl Session {
                 );
             }
             "/status" => self.status(),
-            "/model" | "/models" if arg.is_empty() => self.list_models().await,
+            "/model" if arg.is_empty() => self.list_local_models(),
+            "/models" if arg.is_empty() => self.list_models().await,
             "/model" => self.set_model(arg)?,
             "/default" => {
                 let scope = journal::preference_scope(&self.provider, &self.profiles)?;
@@ -852,7 +874,7 @@ impl Session {
                         clean(&a.capabilities.join(", "))
                     );
                 }
-                for a in provider::direct_agents() {
+                for a in &self.direct {
                     println!(
                         "  @{}  ·  {}  ·  direct only",
                         a.id,
@@ -1293,7 +1315,7 @@ impl Session {
                     .send(self, receiver, role, continuation, Output::Text, || Ok(()))
                     .await?;
             }
-            turn.finish(&mut self.state);
+            turn.finish(self);
             return Ok(None);
         }
         if output == Output::WithTools
@@ -1314,7 +1336,7 @@ impl Session {
             }));
         }
         let recipient = pooled_chat.then(|| turn.model(model).to_owned());
-        turn.finish(&mut self.state);
+        turn.finish(self);
         if edit {
             let change = Proposal::new(&files, &answer)?;
             change.validate_base(&self.root)?;
@@ -1326,6 +1348,8 @@ impl Session {
             {
                 self.state.history.clear();
                 self.state.model = worker;
+                self.model_source = "pool routing";
+                self.memory = None;
             }
             self.record_chat(task, answer);
         }
@@ -1333,7 +1357,12 @@ impl Session {
     }
 
     fn record_chat(&mut self, task: &str, answer: String) {
-        self.state.remember(task);
+        let previous = self.state.decisions.len();
+        let first = self.state.goal.is_empty();
+        self.state.remember(task, self.memory_on());
+        if self.state.decisions.len() != previous || (first && self.memory_on()) {
+            self.save_memory();
+        }
         self.state
             .history
             .push(json!({"role":"user","content":task}));
@@ -1590,6 +1619,16 @@ fn main() -> Result<()> {
         provider: Provider::new()?,
         mcp: None,
         profiles: provider::agents()?,
+        direct: provider::direct_agents().to_vec(),
+        model_source: if explicit_model {
+            "--model"
+        } else if model.is_empty() {
+            "no model selected"
+        } else if env::var_os("TOTEMCLI_MODEL").is_some() {
+            "TOTEMCLI_MODEL"
+        } else {
+            "TOTEMCODE_MODEL"
+        },
         state: State {
             model,
             fallback_solo: fallback,
@@ -1599,6 +1638,7 @@ fn main() -> Result<()> {
             ..Default::default()
         },
         journal: None,
+        memory: None,
         matches: Vec::new(),
         interactive: false,
         images: vec![],
@@ -1700,6 +1740,7 @@ fn main() -> Result<()> {
             Ok(Some((model, settings, fallback_solo)))
                 if !explicit_model && session.state.model.is_empty() =>
             {
+                session.model_source = "saved default · /default clear to reset";
                 session.state.model = model;
                 session.state.settings = settings;
                 session.state.fallback_solo |= fallback_solo;
@@ -1719,15 +1760,10 @@ fn main() -> Result<()> {
         && session.state.model.is_empty()
         && let Some(first) = native::Adapter::installed().first()
     {
+        session.model_source = "installed CLI · /model to choose a version";
         session.state.model = first.id().to_owned();
     }
-    if interactive
-        && !resuming
-        && session.state.model.is_empty()
-        && let Some(first) = session.provider.pool.members.first()
-    {
-        session.state.model = first.agent.model.clone();
-    }
+    session.sync_native();
     if let Some(agent) = agent {
         session.choose_agent(&agent)?;
     }
@@ -1748,6 +1784,10 @@ fn main() -> Result<()> {
             &session.profiles,
             &mut session.state,
         )?);
+        if resume {
+            session.model_source = "resumed session";
+            session.sync_native();
+        }
         if !resume && (interactive || check) {
             session.checkpoint("idle")?;
         }

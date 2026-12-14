@@ -399,6 +399,11 @@ impl Hinter for Shortcuts {
             if self.just_selected {
                 action = "/default to save";
             }
+        } else if line.starts_with("/model ") {
+            if matches!(line, "/model codex " | "/model claude ") {
+                label = "Enter a model ID".into();
+            }
+            action = "Enter select";
         } else if self.draft.images_only(line) {
             label = "Ask about this image…".into();
             action = "⌫ remove";

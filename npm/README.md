@@ -1,0 +1,18 @@
+# TotemCLI
+
+Use Codex, Claude Code and your own models from one terminal. Review a proposed diff, run checks or ask another agent for a second opinion.
+
+## Start in a project
+
+    npx totemcli
+
+For a permanent install, run `npm install --global totemcli` and start with `totemcli` or `totem`. The package contains the native Rust binaries for macOS and Linux on Apple Silicon, Intel and 64-bit ARM. No Rust installation, postinstall script or model download is required.
+
+- **Choose a model.** Run /model, pick Codex or Claude Code and select a version. Or use /model claude sonnet or /model codex followed by an exact ID. Run /default to save your settings.
+- **Bring an API.** Use /connect for the hidden key prompt. /models lists the configured server. The default server address is local. You choose a model before any server chat.
+- **Remember project decisions.** Use /remember followed by a rule. /memory shows project notes. /memory off clears saved notes and turns off persistence for the current project and worker.
+- **Control sharing.** Fresh interactive sessions can use the other installed coding CLI when a usage limit is reached. This can share the task and selected context and incur charges. Use /backup off and /default to disable it.
+
+Use your own accounts. No hosted router, credentials or weights are included. Some features, including isolated verification and desktop control, require macOS.
+
+[Full guide](https://github.com/brandontautuan/totemcli#readme) · [MIT license](https://github.com/brandontautuan/totemcli/blob/main/LICENSE)

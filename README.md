@@ -3,7 +3,7 @@
 [![CI](https://github.com/brandontautuan/totemcli/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/brandontautuan/totemcli/actions/workflows/ci.yml) · [Contribute](CONTRIBUTING.md) · [Report a bug](https://github.com/brandontautuan/totemcli/issues/new?template=bug.yml) · [Request a feature](https://github.com/brandontautuan/totemcli/issues/new?template=feature.yml) · [Security](SECURITY.md)
 
 ```text
-  ✦  TotemCLI  v0.3.2
+  ✦  TotemCLI  v0.4.0
      ~/workspace
 
                                           ⢀⣀
@@ -55,6 +55,8 @@ TC="$PWD/target/release/totemcli"
 Run `make install` to install from the checkout.
 
 </details>
+
+With a packaged release, run `npm install -g ./totemcli-0.4.0.tgz` to install both `totemcli` and `totem`. It bundles native macOS and Linux executables for arm64 and x64. No install script or Rust toolchain is needed.
 
 Type your task. TotemCLI uses your configured or saved model. Otherwise it looks on your PATH for Codex CLI first, then Claude Code. Startup runs neither CLI and makes no model request. Without an installed CLI, use `/connect` to add an API key or `/models` to browse your configured server. Solo runs one worker at a time. Routing and extra workers are opt-in. You can [ask for a second opinion in the conversation](#fix-a-bug-with-a-swarm).
 
@@ -152,8 +154,20 @@ One server can be connected at a time. Tool-enabled chat uses one worker and one
 
 ### Choose a model
 
+Run `/model`, select **Codex CLI** or **Claude Code**, then pick a version or **Enter exact model ID**. The picker reads Codex's personal config and visible entries in its local model cache only when requested. Claude offers aliases including Sonnet, Opus and Haiku. Availability depends on the signed-in account. Use `/model codex default` or `/model claude default` to remove a pin.
+
+```text
+/model claude sonnet
+/model codex YOUR_MODEL_ID
+/default
+```
+
+The last command saves both choices, with Codex active in this example. Direct mentions, named team members and automatic CLI backups use those choices. Custom profiles and pool aliases retain their own IDs.
+
+If a surprising model appears, check `/status` for the selection source. A shell override (`TOTEMCLI_MODEL` or legacy `TOTEMCODE_MODEL`) takes precedence over a saved preference. Use `/default clear` to forget a saved default. Fresh installs never pick an arbitrary server model. Only `/models` or an explicit connection browses a server. No model weights or hosted router access ship with the CLI.
+
 - Select `codex` or `codex:MODEL_ID` for an ephemeral read-only Codex request in an empty temporary directory. Responses are buffered. The CLI uses low reasoning effort and a five-minute deadline. Requests use your account and may incur charges.
-- Select `cli:claude` or `cli:claude:sonnet` to use your installed Claude Code account. TotemCLI requests restricted safe mode, no tools, no MCP servers and no session persistence. This requires a Claude Code version with these options. Managed organization policies still apply. Requests are buffered with a five-minute deadline and may incur charges. A model named `claude` still uses the HTTP endpoint.
+- Select `cli:claude` or `cli:claude:sonnet` to use your installed Claude Code account. TotemCLI requests restricted safe mode, no tools, no MCP servers and no session persistence. This requires a Claude Code version with these options. Managed organization policies still apply. Requests are buffered with a five-minute deadline and may incur charges. For compatibility, `--model claude` in a shell still means an HTTP model. Use `--model cli:claude:sonnet` for the installed CLI.
 - For an OpenAI-compatible server, set `TOTEMCLI_BASE_URL` to the API root including `/v1` and `TOTEMCLI_MODEL` to its model ID. The default endpoint is local Ollama at `http://127.0.0.1:11434/v1`. Use `/models` to list HTTP models and `/model NAME` to switch. Supply `TOTEMCLI_API_KEY` through a secret manager if needed and explicitly set the base URL. Use HTTPS outside loopback. HTTP chat supports streaming, with a five-minute read timeout and a 30-minute request limit.
 - Use `/default` to save the active setup, or `/default codex` to select and save an installed CLI directly. `/default clear` removes it. The preference is local and applies to new interactive sessions on the same endpoint. A saved agent, backup or routing policy also requires the same router and profiles. Explicit model flags, environment model settings and resumes take precedence.
 
@@ -360,6 +374,16 @@ Explain how the compact logo is selected.
 
 ## Save and recover
 
+### Project memory
+
+Ordinary interactive sessions carry short coding goals and decisions across restarts. Try `remember that public IDs must stay strings` or `/remember Keep ID formats stable`. These save a rule locally without a model call. `/memory` shows the current notes. `/memory clear` removes saved notes and clears active chat. `/memory off` does the same and disables saving until `/memory on`. If another terminal saved first, `/memory reload` discards your current chat and reloads the saved notes.
+
+Notes live in private, unencrypted files under `~/.totemcode/memory`, outside the checkout. They are scoped to the Git root (or current directory), worker and configured providers. Versions of the same native CLI share notes. A fresh `/model` selection loads the destination’s notes. A compact handoff carries active context for the current session. Use `/memory reload` to start from the new worker's own notes. Automatic project memory stays off in your home directory, shell scripts and named checkpoints.
+
+The first short project task, such as “Build an inventory editor”, can become a saved goal. Ordinary chat transcripts, code attachments, test output and assistant replies are excluded. Keep secrets out of notes. A local filter excludes common credential patterns and multiline text, but it cannot recognize every secret. Remembered text can be sent with later requests. For a full transcript and pending patch recovery, start a named session.
+
+### Named checkpoints
+
 ```sh
 "$TC" --model codex --session parser
 "$TC" --resume parser --diff
@@ -368,11 +392,11 @@ Explain how the compact logo is selected.
 
 Use the first command once. After exiting, the second prints a pending patch, if any. The third restores the session in the same working directory with the same provider endpoints and agent profiles. A lock prevents concurrent use. After a crash, TotemCLI restores the last checkpoint without replaying a request or reapplying a change. There is no background worker or mid-response continuation.
 
-`/memory` shows your session goal, recent instruction and active decisions. The first successful ordinary chat request becomes the goal. The latest instruction follows into repairs even when chat rolls off. Both are limited to 4,096 characters. `/goal TEXT` pins a requirement for all selected workers, including other models.
+`/memory` shows your session goal, recent instruction and active decisions. The first ordinary chat request can supply a temporary goal. The latest instruction follows into repairs even when chat rolls off. Both are limited to 4,096 characters. `/goal TEXT` pins a requirement for all selected workers, including other models.
 
-TotemCLI also recognizes short user directives such as “Always preserve leading zeros” and shows a turn number when it remembers one. This is a local wording heuristic and can miss or misclassify rules. Inspect with `/memory`. Use `/decision TEXT` to add a rule, `/replace 7 TEXT` to revise decision 7 or `/forget 7` to remove it. Edits to remembered rules clear old chat to avoid reintroducing stale text. The list holds 16 rules of up to 512 bytes each. Decisions carry over during `/switch` and automatic handoffs. `/goal clear`, `/close`, `/clear` and changing to a different model with `/model` forget conversation memory.
+TotemCLI also recognizes short user directives such as “Always preserve leading zeros” and shows a turn number when it remembers one. This is a local wording heuristic and can miss or misclassify rules. Inspect with `/memory`. Use `/decision TEXT` to add a rule, `/replace 7 TEXT` to revise decision 7 or `/forget 7` to remove it. Edits to remembered rules clear old chat to avoid reintroducing stale text. The list holds 16 rules of up to 512 bytes each. Decisions carry over during `/switch` and automatic handoffs. `/goal clear` also removes saved project notes for the active worker. `/close` and `/clear` reset the current session.
 
-Session storage is opt-in. The private `~/.totemcode/NAME.json` checkpoint contains local plaintext, including chat, goals, decisions, selected paths, model, fallback preference, team and any pending proposal with its original source and verification inputs. A reviewed change can also save the reviewer and their approval reason, or a paused review with its task and diff. Keep it private. `/close` clears the conversation, attachment, tests and proposal. `/clear` also resets the team to solo.
+Full checkpoint storage is opt-in. The private `~/.totemcode/NAME.json` checkpoint contains local plaintext, including chat, goals, decisions, selected paths, model, fallback preference, team and any pending proposal with its original source and verification inputs. A reviewed change can also save the reviewer and their approval reason, or a paused review with its task and diff. Keep it private. `/close` clears the conversation, attachment, tests and proposal. `/clear` also resets the team to solo.
 
 ### Interrupted multi-file writes
 

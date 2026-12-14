@@ -160,9 +160,6 @@ fn server(arg: &str) -> Result<(String, bool)> {
 }
 
 fn choose_model(models: &[String]) -> Result<String> {
-    if let [only] = models {
-        return Ok(only.clone());
-    }
     let mut filter = String::new();
     loop {
         let list = models
@@ -241,6 +238,8 @@ impl Session {
         self.state.forget();
         self.jobs.clear();
         self.state.model = model;
+        self.model_source = "/connect";
+        self.load_memory();
         self.state.settings.agent.clear();
         self.state.settings.backup.clear();
         self.state.exhausted.clear();
@@ -323,7 +322,11 @@ impl Session {
                     .members
                     .first()
                     .map(|m| m.agent.model.clone())
-                    .or_else(|| Adapter::installed().first().map(|c| c.id().to_owned()))
+                    .or_else(|| {
+                        Adapter::installed()
+                            .first()
+                            .map(|c| self.state.settings.preferred(*c).to_owned())
+                    })
                     .unwrap_or_default();
                 self.reset_account(next);
             }
@@ -346,8 +349,11 @@ impl Session {
             "This session is bound to its server. Disconnect outside the checkpoint."
         );
         self.provider.disconnect()?;
-        let model = Adapter::installed().first().map_or("", |cli| cli.id());
+        let model = Adapter::installed()
+            .first()
+            .map_or("", |cli| self.state.settings.preferred(*cli));
         self.reset_account(model.to_owned());
+        self.model_source = "API disconnected";
         println!("  Disconnected · use /connect or /model to choose a worker.");
         Ok(())
     }
@@ -399,7 +405,12 @@ impl Session {
                 );
                 (
                     Provider::new()?,
-                    Spec::new(id, String::new(), cli.id().into(), true),
+                    Spec::new(
+                        id,
+                        String::new(),
+                        self.state.settings.preferred(cli).into(),
+                        true,
+                    ),
                 )
             } else {
                 let (base, saved) = server(service)?;
@@ -432,6 +443,8 @@ impl Session {
         self.provider.pool.add(spec, client, save)?;
         if self.state.model.is_empty() {
             self.state.model = alias.to_owned();
+            self.model_source = "connected pool member";
+            self.load_memory();
         }
         println!(
             "  Connected {alias} · {} · /agent auto to route · /pool list to inspect",
@@ -488,6 +501,7 @@ impl Session {
                 {
                     self.state.forget();
                     self.jobs.clear();
+                    self.load_memory();
                     println!("  Model changed · earlier conversation cleared.");
                 }
                 println!("  {}", self.provider.pool.get(id).unwrap().summary());

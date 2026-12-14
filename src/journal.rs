@@ -281,6 +281,23 @@ pub(crate) fn ensure_private(dir: &Path, create: bool) -> Result<()> {
     Ok(())
 }
 
+pub(crate) fn personal_file(path: &Path) -> Result<Option<Vec<u8>>> {
+    ensure!(path.is_absolute(), "Use an absolute configuration path.");
+    if !path.try_exists()? {
+        return Ok(None);
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let meta = path.symlink_metadata()?;
+        ensure!(
+            meta.uid() == rustix::process::geteuid().as_raw() && meta.mode() & 0o022 == 0,
+            "Expected an owner-controlled configuration file."
+        );
+    }
+    read_bounded(path, 8 * 1024 * 1024).map(Some)
+}
+
 pub(crate) fn read_bounded(path: &Path, limit: u64) -> Result<Vec<u8>> {
     let meta = path.symlink_metadata()?;
     ensure!(

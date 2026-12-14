@@ -1,6 +1,6 @@
 //! Read personal configuration only after /mcp. Never run a CLI, a project
 //! .mcp.json, or a credentials helper during discovery.
-use crate::{journal::read_bounded, provider::endpoint};
+use crate::provider::endpoint;
 use anyhow::{Context, Result, bail, ensure};
 use serde_json::Value;
 use std::{
@@ -64,20 +64,9 @@ impl Server {
 }
 
 fn read(path: &Path, is_toml: bool) -> Result<Value> {
-    ensure!(path.is_absolute(), "Use an absolute configuration path.");
-    if !path.try_exists()? {
+    let Some(bytes) = crate::journal::personal_file(path)? else {
         return Ok(Value::Null);
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        let meta = path.symlink_metadata()?;
-        ensure!(
-            meta.uid() == rustix::process::geteuid().as_raw() && meta.mode() & 0o022 == 0,
-            "Expected an owner-controlled configuration file."
-        );
-    }
-    let bytes = read_bounded(path, 8 * 1024 * 1024)?;
+    };
     // Parser diagnostics can include a line of the user's configuration.
     if is_toml {
         toml::from_str(std::str::from_utf8(&bytes)?).map_err(|_| anyhow::anyhow!("Invalid TOML"))

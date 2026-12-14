@@ -1,0 +1,19 @@
+{
+  "name": "totemcli",
+  "version": "0.4.0",
+  "description": "A Rust coding assistant for your terminal. Use Codex, Claude Code or your own models and review their changes together.",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/brandontautuan/totemcli.git",
+    "directory": "npm"
+  },
+  "homepage": "https://github.com/brandontautuan/totemcli#readme",
+  "bugs": { "url": "https://github.com/brandontautuan/totemcli/issues" },
+  "keywords": ["cli", "coding-agent", "rust", "codex", "claude-code"],
+  "os": ["darwin", "linux"],
+  "cpu": ["arm64", "x64"],
+  "bin": { "totemcli": "bin/run", "totem": "bin/run" },
+  "files": ["bin/run", "bin/*/totemcli"],
+  "publishConfig": { "access": "public", "registry": "https://registry.npmjs.org/" }
+}

@@ -1,0 +1,238 @@
+"""Exercise model selection and project memory through the real terminal."""
+import json
+import os
+import subprocess
+
+
+class Preferences:
+    def test_no_implicit_server_model_or_qwen(self):
+        for key in ("TOTEMCODE_MODEL", "TOTEMCODE_AGENTS"):
+            self.env.pop(key)
+        self.env.update(HOME=str(self.root.parent), PATH=str(self.root.parent))
+        self.server.catalog = [{"id": "qwen-local"}]
+        for color in (False, True):
+            if color:
+                self.env.pop("NO_COLOR")
+            master, proc, ask = self.interactive(columns=82)
+            self.assertIn("No active model", ask())
+            self.assertNotIn("qwen", ask("/model"))
+            self.assertIn("no model selected", ask("/status"))
+            self.assertFalse(self.server.calls)
+            self.quit(master, proc)
+        m, p, ask = self.interactive(columns=82)
+        ask()
+        self.enter_endpoint(m)
+        output = self.wizard(m, b"test-only-connection\r", "Model number")
+        self.assertIn(b"qwen-local", output)
+        os.write(m, b"\r")
+        self.assertIn("cancelled", ask(wait_for="cancelled"))
+        self.assertIn("no model selected", ask("/status"))
+        self.assertEqual(len(self.server.calls), 1)
+        self.quit(m, p)
+
+    def test_native_picker_only_shows_safe_visible_models(self):
+        bins = self.mock_native_pair()
+        self.env.pop("NO_COLOR")
+        cache = self.root.parent / ".codex"
+        cache.mkdir()
+        ids = ["gpt-test-a", "gpt-test-b", "--flag", "evil\n/quit", "gpt-test-a"]
+        (cache / "models_cache.json").write_text(json.dumps(dict(models=[
+            *[dict(visibility="list", slug=v) for v in ids],
+            dict(visibility="hide", slug="hidden-version") ])))
+        m, p, ask = self.interactive(columns=99)
+        ask()
+        self.assertIn("Codex CLI", ask("/model"))
+        view = ask("1")
+        self.assertIn("gpt-test-b", view)
+        for key in ["hidden-version", "--flag", "evil"]:
+            self.assertNotIn(key, view)
+        ask("3")
+        self.assertIn("codex:gpt-test-b", ask("/status"))
+        self.assertFalse((bins / "requests").exists())
+        self.assertFalse(self.server.calls)
+        ask("hi")
+        self.assertIn("codex gpt-test-b", (bins / "models").read_text())
+        self.assertIn("valid", ask("/model codex --bad"))
+        self.assertIn("codex:gpt-test-b", ask("/status"))
+        self.quit(m, p)
+
+    def test_specific_models_follow_mentions_swarm_defaults_and_auto_backup(self):
+        bins = self.mock_native_pair()
+        m, p, ask = self.interactive()
+        ask()
+        ask("/model claude opus")
+        ask("/model codex gpt-fixture")
+        self.assertIn("cli:claude:opus", ask("/backup"))
+        ask("/default")
+        self.quit(m, p)
+        m, p, ask = self.interactive()
+        self.assertIn("codex:gpt-fixture", ask())
+        self.assertIn("saved default", ask("/status"))
+        ask("@claude what changed")
+        ask("@codex what changed")
+        self.assertEqual((bins / "models").read_text().splitlines(),
+                         ["claude opus", "codex gpt-fixture"])
+        ask("use codex and claude in parallel to review this")
+        self.assertCountEqual((bins / "models").read_text().splitlines()[2:],
+                              ["claude opus", "codex gpt-fixture"])
+        (bins / "codex.mode").write_text("quota")
+        self.assertIn("claude answered", ask("finish the implementation"))
+        self.assertEqual((bins / "models").read_text().splitlines()[-2:],
+                         ["codex gpt-fixture", "claude opus"])
+        self.assertFalse(self.server.calls)
+        self.quit(m, p)
+
+    def test_project_memory_restarts_forget_compact_and_isolation(self):
+        self.env["HOME"] = str(self.root.parent)
+        subprocess.run(["git", "init", "-q"], cwd=self.root, check=True)
+        m, p, ask = self.interactive()
+        ask()
+        ask("/goal Ship the editor")
+        ask("Always preserve byte offsets")
+        ask("remember that IDs start at one")
+        ask("random conversation text")
+        self.assertEqual(len(self.server.calls), 2)
+        folder = self.root.parent / ".totemcode" / "memory"
+        path, = folder.glob("*.json")
+        self.assertEqual(path.stat().st_mode & 0o777, 0o600)
+        self.assertNotIn("random conversation", path.read_text())
+        old = path.stat().st_mtime_ns
+        for i in range(16):
+            ask(f"status update {i}")
+        self.assertEqual(old, path.stat().st_mtime_ns)
+        p.kill()
+        p.wait()
+        project = self.root
+        self.root = project / "lib"
+        self.root.mkdir()
+        m, p, ask = self.interactive("--context", "lean")
+        self.assertIn("Project memory restored", ask())
+        ask("/compact")
+        ask("continue")
+        payload = str(self.server.calls[-1])
+        for text in ["Ship the editor", "preserve byte offsets", "IDs start at one"]:
+            self.assertIn(text, payload)
+        self.assertNotIn("random conversation", payload)
+        ask("/replace 2 IDs start at zero")
+        ask("/forget 1")
+        self.quit(m, p)
+        self.root = project
+        m, p, ask = self.interactive()
+        ask()
+        ask("go on")
+        data = str(self.server.calls[-1])
+        self.assertIn("IDs start at zero", data)
+        self.assertNotIn("byte offsets", data)
+        self.assertNotIn("IDs start at one", data)
+        self.quit(m, p)
+        m, p, ask = self.interactive("--model", "unrelated")
+        ask()
+        self.assertNotIn("IDs start", ask("/memory"))
+        self.quit(m, p)
+        self.root = project.parent / "another"
+        self.root.mkdir()
+        m, p, ask = self.interactive()
+        ask()
+        self.assertNotIn("Ship the editor", ask("/memory"))
+        self.quit(m, p)
+
+    def test_project_memory_clear_off_secret_filter_and_concurrent_tabs(self):
+        self.env["HOME"] = str(self.root.parent)
+        m, p, ask = self.interactive()
+        ask()
+        n, q, other = self.interactive()
+        other()
+        ask("/remember Use crates only")
+        self.assertIn("Another session changed", other("/decision stale"))
+        other("/memory reload")
+        self.assertIn("Use crates only", other("/memory"))
+        self.quit(n, q)
+        ask("/decision My password is private-value")
+        path, = (self.root.parent / ".totemcode" / "memory").glob("*.json")
+        self.assertNotIn("private-value", path.read_text())
+        ask("/memory clear")
+        self.assertNotIn("Use crates only", path.read_text())
+        ask("/memory off")
+        ask("/decision do not store this")
+        self.quit(m, p)
+        m, p, ask = self.interactive()
+        ask()
+        output = ask("/memory")
+        self.assertIn("memory off", output)
+        self.assertNotIn("do not store", output)
+        ask("/memory on")
+        ask("/remember now enabled")
+        self.assertIn("now enabled", path.read_text())
+        self.quit(m, p)
+
+    def test_implicit_build_goal_restart_directive_stress_and_off(self):
+        bins = self.mock_native_pair()
+        m, p, ask = self.interactive()
+        ask()
+        ask("Build a CLI for exporting events")
+        ask("We decided to store times in UTC")
+        for i in range(16):
+            ask(f"/decision Preserve rule {i}")
+        self.assertIn("Review /memory", ask("/remember not enough space"))
+        self.quit(m, p)
+        m, p, ask = self.interactive("--model", "codex:test-model")
+        self.assertIn("Project memory restored", ask())
+        ask("continue")
+        turn = json.loads((bins / "requests").read_text().splitlines()[-1])[1]
+        self.assertIn("exporting events", str(turn))
+        self.assertIn("times in UTC", str(turn))
+        self.assertNotIn("not enough space", str(turn))
+        ask("/model claude opus")
+        self.assertNotIn("exporting events", ask("/memory"))
+        ask("/model codex default")
+        self.assertIn("times in UTC", ask("/memory"))
+        ask("/memory off")
+        ask("/remember dormant")
+        ask("/memory on")
+        ask("/remember visible")
+        self.quit(m, p)
+        m, p, ask = self.interactive()
+        ask()
+        notes = ask("/memory")
+        self.assertIn("visible", notes)
+        self.assertNotIn("dormant", notes)
+        self.assertNotIn("times in UTC", notes)
+        self.quit(m, p)
+
+    def test_private_memory_bad_data_and_unsafe_catalog_are_ignored(self):
+        bins = self.mock_native_pair()
+        cache = self.root.parent / ".codex"
+        cache.mkdir()
+        fake = self.root / "untrusted.json"
+        fake.write_text('{"models":[{"slug":"fake-model","visibility":"list"}]}')
+        (cache / "models_cache.json").symlink_to(fake)
+        m, p, ask = self.interactive()
+        ask()
+        self.assertNotIn("fake-model", ask("/model"))
+        ask("/goal My editor")
+        self.quit(m, p)
+        path, = (self.root.parent / ".totemcode" / "memory").glob("*.json")
+        path.write_text("broken data")
+        m, p, ask = self.interactive()
+        self.assertIn("Project memory unavailable", ask())
+        ask("/decision should not overwrite data")
+        self.assertEqual(path.read_text(), "broken data")
+        self.assertFalse((bins / "requests").exists())
+        self.quit(m, p)
+
+    def test_model_picker_exact_id_and_custom_credential_free(self):
+        bins = self.mock_native_pair()
+        self.env.pop("NO_COLOR")
+        m, p, ask = self.interactive(columns=68)
+        ask()
+        self.assertIn("Enter exact model ID", ask("/model codex"))
+        self.wizard(m, b"2\r", "/model codex ")
+        ask("gpt-local")
+        self.assertIn("codex:gpt-local", ask("/status"))
+        ask("/model claude:my-exact-id")
+        self.assertIn("cli:claude:my-exact-id", ask("/status"))
+        self.assertFalse((bins / "requests").exists())
+        self.assertFalse(self.server.calls)
+        ask("hello")
+        self.assertEqual((bins / "models").read_text().splitlines(), ["claude my-exact-id"])
+        self.quit(m, p)

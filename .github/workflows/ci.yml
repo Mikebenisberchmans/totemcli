@@ -30,7 +30,7 @@ jobs:
           - os: ubuntu-latest
             name: Linux checks
             target: check
-          - os: macos-latest
+          - os: macos-15-intel
             name: macOS release and verifier
             target: check-release
     steps:
@@ -57,6 +57,14 @@ jobs:
           pytest --version
       - name: Run local checks
         run: make ${{ matrix.target }}
+      - name: Check npm launcher on the native host
+        run: |
+          sh -n npm/run
+          sh -n npm/pack.sh
+          sh -n npm/smoke.sh
+          rust_build=debug
+          if [ "$RUNNER_OS" = macOS ]; then rust_build=release; fi
+          node npm/test-launcher.cjs "target/$rust_build/totemcli"
 
   audit:
     name: Dependencies and workflows

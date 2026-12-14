@@ -49,9 +49,26 @@ pub struct Settings {
     pub backup: String,
     pub auto_backup: bool,
     pub window: Window,
+    #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub native_models: std::collections::BTreeMap<String, String>,
 }
 
-#[derive(Serialize, Deserialize)]
+impl Settings {
+    pub fn preferred(&self, cli: native::Adapter) -> &str {
+        self.native_models
+            .get(cli.program())
+            .map(String::as_str)
+            .filter(|model| {
+                model
+                    .strip_prefix(cli.id())
+                    .and_then(|tail| tail.strip_prefix(':'))
+                    .is_some_and(native::Adapter::valid_id)
+            })
+            .unwrap_or(cli.id())
+    }
+}
+
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
 pub struct Decision {
     pub turn: u64,
     pub text: String,
@@ -79,6 +96,9 @@ fn directive(task: &str) -> bool {
         " convention:",
         " requirement:",
         " we use ",
+        " we decided ",
+        " our convention ",
+        " we agreed ",
         " prefer ",
     ]
     .iter()
@@ -87,12 +107,13 @@ fn directive(task: &str) -> bool {
 }
 
 impl State {
-    pub fn remember(&mut self, task: &str) {
+    pub fn remember(&mut self, task: &str, project: bool) {
         self.turn += 1;
         self.latest = task.chars().take(4096).collect();
-        if self.goal.is_empty() {
+        let rule = directive(task);
+        if self.goal.is_empty() && !(project && rule) {
             self.goal.clone_from(&self.latest);
-        } else if directive(task)
+        } else if rule
             && !self.goal.contains(task)
             && !self.decisions.iter().any(|d| d.text == task)
         {
@@ -423,13 +444,16 @@ impl Turn {
         Ok(answer)
     }
 
-    pub fn finish(self, state: &mut State) {
+    pub fn finish(self, session: &mut Session) {
+        let state = &mut session.state;
         if let Some(next) = self.next {
             if self.pooled_auto {
                 return;
             }
             state.history.clear();
             if next != state.model {
+                session.memory = None;
+                session.model_source = "backup after a worker limit";
                 let previous = std::mem::replace(&mut state.model, next);
                 if state.settings.auto_backup {
                     let key = native::Adapter::from_model(&previous)
@@ -458,6 +482,11 @@ impl Session {
         if self.state.model != model {
             self.state.trim_history(Window::Lean);
             self.state.model = model;
+            // A compact handoff can use earlier context, but must never
+            // persist it to the destination's private notes automatically.
+            self.memory = None;
+            self.model_source = "chat handoff";
+            self.sync_native();
             self.state.settings.backup.clear();
             self.discussion = None;
         }
@@ -495,7 +524,7 @@ impl Session {
             return native::Adapter::installed()
                 .iter()
                 .find(|other| other.id() != active.id() && available(other.id()))
-                .map(|other| other.id());
+                .map(|other| state.settings.preferred(*other));
         }
         // Keep server workloads on their configured endpoint. Never enumerate
         // the server, guess a model ID, or copy a local server task to a CLI.
@@ -535,9 +564,7 @@ impl Session {
         let mut direct = false;
         if !matches!(agent, "auto" | "solo") {
             let profile = self.profile(agent)?;
-            direct = crate::provider::direct_agents()
-                .iter()
-                .any(|a| a.id == profile.id);
+            direct = self.direct.iter().any(|a| a.id == profile.id);
             let model = profile.model(&self.state.model).to_owned();
             ensure!(!model.is_empty(), "Choose a model first with /model NAME.");
             if model != self.state.model {
@@ -545,6 +572,10 @@ impl Session {
                     self.state.forget();
                 }
                 self.state.model = model;
+                self.model_source = "selected agent";
+                if self.interactive {
+                    self.load_memory();
+                }
                 self.state.settings.backup.clear();
             }
         }

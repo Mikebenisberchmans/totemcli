@@ -528,7 +528,7 @@ impl Session {
             patch.checked = job.tests;
             let by = turn.model(&reviewer.model).to_owned();
             let pinned = job.named.then(|| reviewer.id.clone());
-            turn.finish(&mut self.state);
+            turn.finish(self);
             return self.finish_review(patch, verdict, task, &by, pinned);
         } else if let Some((first, second)) = pair {
             let (one, two) = (&first.id, &second.id);
@@ -628,8 +628,9 @@ impl Session {
         };
         best.checked = job.tests;
         best.validate_base(&self.root)?;
-        turn.finish(&mut self.state);
+        turn.finish(self);
         if conversational {
+            self.remember_task(task);
             best.show_review();
         } else {
             best.show();

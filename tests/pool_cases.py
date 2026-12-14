@@ -76,7 +76,8 @@ class PoolTests:
         else:
             self.wizard(master, f"/connect custom @{alias}\r".encode(), "API root including")
         self.wizard(master, (endpoint.url + "\r").encode(), "API key (hidden)")
-        send = (endpoint.key + "\r").encode()
+        self.wizard(master, (endpoint.key + "\r").encode(), "Model number")
+        send = b"1\r"
         out = ""
         if not endpoint.key or sys.platform == "darwin" or Path("/usr/bin/secret-tool").is_file():
             out = self.wizard(master, send, "[y/N]").decode()

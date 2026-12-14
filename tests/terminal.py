@@ -23,6 +23,7 @@ from pathlib import Path
 import project
 from mcp_cases import McpTests, mcp_http
 from pool_cases import PoolTests
+from preferences import Preferences
 
 
 CLI = (
@@ -185,7 +186,7 @@ class Endpoint(BaseHTTPRequestHandler):
         self.reply(json.dumps({"choices": [{"message": {"content": result}}]}))
 
 
-class Terminal(PoolTests, McpTests, unittest.TestCase):
+class Terminal(Preferences, PoolTests, McpTests, unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
@@ -313,6 +314,8 @@ class Terminal(PoolTests, McpTests, unittest.TestCase):
 import json,sys
 from pathlib import Path
 exe = Path(sys.argv[0])
+with (exe.parent / "models").open("a") as log:
+    print(exe.name, sys.argv[sys.argv.index("--model") + 1] if "--model" in sys.argv else "default", file=log)
 turns = json.loads(sys.stdin.read().split("\n", 1)[1])
 with (exe.parent / "requests").open("a") as log:
     print(json.dumps([exe.name,turns]), file=log)
@@ -3593,6 +3596,10 @@ else:
         os.write(master, b"\x1b[B")
         self.assertIn("\x1b[7m 2 ", prompt())
         os.write(master, b"\r")
+        submenu = prompt(wait_for="Claude Code  ·  Choose a model")
+        self.assertIn("sonnet", submenu)
+        self.assertIn("Enter exact model ID", submenu)
+        os.write(master, b"\r")
         chosen = prompt(wait_for="What should we build?")
         self.assertIn("Claude Code  ·  solo  ·  balanced", chosen)
         self.assertIn("\x1b[38;1H", chosen)
@@ -3709,7 +3716,8 @@ else:
         self.assertIn("personal", prompt("/status"))
         del self.server.api_reject
         self.enter_endpoint(master)
-        self.finish_connection(master, prompt, b"test-only-connection\r")
+        self.wizard(master, b"test-only-connection\r", "Model number")
+        self.finish_connection(master, prompt, b"1\r")
         self.assertIn("local-model", prompt("/status"))
         self.assertIn("Disconnected", prompt("/disconnect"))
         prompt("/model previous")
@@ -3739,7 +3747,8 @@ else:
         prompt()
         self.wizard(master, b"/connect custom\r", "API root including")
         self.wizard(master, (base + "\r").encode(), "API key (hidden)")
-        result = self.finish_connection(master, prompt, b"test-only-connection\r", remember=True)
+        self.wizard(master, b"test-only-connection\r", "Model number")
+        result = self.finish_connection(master, prompt, b"1\r", remember=True)
         self.assertIn("Saved", result)
         self.quit(master, proc)
         folder = self.root.parent / ".totemcode"
@@ -3869,7 +3878,9 @@ else:
         self.assertIn("codex", prompt("/sta\t"))
         self.assertIn("Codex CLI", prompt("\x1b[A"))
         self.assertEqual(self.server.calls, [])
-        self.assertIn("2  local-model", prompt("/model"))
+        self.assertIn("/models for server models", prompt("/model"))
+        self.assertFalse(self.server.calls)
+        self.assertIn("2  local-model", prompt("/models"))
         self.assertIn("Choose a listed number", prompt("0"))
         self.assertIn("local-model", prompt("2"))
         self.assertIn("Saved local-model", prompt("/default"))

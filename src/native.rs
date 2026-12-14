@@ -177,6 +177,78 @@ impl Adapter {
         &LOCAL
     }
 
+    pub fn valid_id(id: &str) -> bool {
+        !id.is_empty()
+            && id.len() <= 240
+            && !id.starts_with(['-', '@'])
+            && id.bytes().all(|b| b.is_ascii_graphic())
+    }
+
+    // Local hints only. Never run either client, fetch a catalog, or read a
+    // project file while the user is browsing providers.
+    pub fn variants(self, current: &str) -> Vec<String> {
+        let mut models = Vec::new();
+        let mut add = |id: &str| {
+            if Self::valid_id(id) && id != "default" && !models.iter().any(|s| s == id) {
+                models.push(id.to_owned());
+            }
+        };
+        if let Some(id) = current
+            .strip_prefix(self.id())
+            .and_then(|s| s.strip_prefix(':'))
+        {
+            add(id);
+        }
+        match self {
+            Self::Claude => {
+                for id in ["sonnet", "opus", "haiku", "fable"] {
+                    add(id);
+                }
+            }
+            Self::Codex => {
+                let dir = env::var_os("CODEX_HOME")
+                    .map(PathBuf::from)
+                    .or_else(|| env::var_os("HOME").map(|h| PathBuf::from(h).join(".codex")));
+                if let Some(dir) = &dir
+                    && let Ok(Some(data)) = crate::journal::personal_file(&dir.join("config.toml"))
+                    && let Ok(text) = std::str::from_utf8(&data)
+                    && let Ok(config) = toml::from_str::<Value>(text)
+                    && let Some(id) = config["model"].as_str()
+                {
+                    add(id);
+                }
+                if let Some(dir) = dir
+                    && let Ok(Some(data)) =
+                        crate::journal::personal_file(&dir.join("models_cache.json"))
+                    && let Ok(cache) = serde_json::from_slice::<Value>(&data)
+                    && let Some(list) = cache["models"].as_array()
+                {
+                    for entry in list.iter().take(128) {
+                        if entry["visibility"] == "list"
+                            && let Some(id) = entry["slug"].as_str()
+                        {
+                            add(id);
+                        }
+                    }
+                }
+            }
+        }
+        models
+    }
+
+    pub fn selection(self, id: &str) -> Result<String> {
+        ensure!(
+            Self::valid_id(id),
+            "Expected a valid {} model ID.",
+            self.label()
+        );
+        Ok(if id == "default" {
+            self.id().into()
+        } else {
+            format!("{}:{id}", self.id())
+        })
+    }
+
     pub fn display(model: &str) -> &str {
         match Self::from_model(model) {
             Some(adapter) if model == adapter.id() => adapter.label(),
@@ -280,12 +352,7 @@ impl Adapter {
             }
         }
         if let Some(id) = model[self.id().len()..].strip_prefix(':') {
-            ensure!(
-                !id.is_empty()
-                    && !id.starts_with('-')
-                    && !id.chars().any(|c| c.is_whitespace() || c.is_control()),
-                "Expected a valid {label} model ID"
-            );
+            ensure!(Self::valid_id(id), "Expected a valid {label} model ID");
             cmd.args(["--model", id]);
         }
         if matches!(self, Self::Codex) {

@@ -137,7 +137,7 @@ impl Session {
         let Some(SavedReview::Paused { patch, .. }) = self.state.review.take() else {
             unreachable!()
         };
-        turn.finish(&mut self.state);
+        turn.finish(self);
         self.finish_review(*patch, verdict, &task, &by, pinned)
     }
 }

@@ -96,7 +96,8 @@ fn agent_hints(session: &Session) -> Vec<(String, String)> {
             .map(|m| (m.agent.model.clone(), m.agent.name.clone())),
     );
     agents.extend(
-        crate::provider::direct_agents()
+        session
+            .direct
             .iter()
             .chain(&session.profiles)
             .filter(|p| session.provider.pool.get(&p.id).is_none())
@@ -177,6 +178,26 @@ fn editor(
 }
 
 impl Session {
+    // Keep one native selection per provider. A named worker, reviewer or
+    // automatic backup must use the same ID shown in the picker.
+    pub(crate) fn sync_native(&mut self) {
+        let settings = &mut self.state.settings;
+        if let Some(cli) = Adapter::from_model(&self.state.model) {
+            if self.state.model == cli.id() {
+                settings.native_models.remove(cli.program());
+            } else {
+                settings
+                    .native_models
+                    .insert(cli.program().into(), self.state.model.clone());
+            }
+        }
+        for agent in &mut self.direct {
+            if let Some(cli) = Adapter::from_model(&agent.model) {
+                agent.model = settings.preferred(cli).to_owned();
+            }
+        }
+    }
+
     pub fn agent_label(&self) -> &str {
         if self.state.settings.agent.is_empty() {
             "solo"
@@ -198,7 +219,7 @@ impl Session {
         })?;
         let mut model = profile.model(&self.state.model);
         ensure!(!model.is_empty(), "Choose a model first with /model NAME.");
-        let direct = crate::provider::direct_agents().iter().any(|a| a.id == id);
+        let direct = self.direct.iter().any(|a| a.id == id);
         if let Some(cli) = Adapter::from_model(model) {
             ensure!(
                 cli.executable().is_some(),
@@ -323,18 +344,57 @@ impl Session {
                 }
                 menu
             }
-            "/model"
-                if !Adapter::installed().is_empty() || !self.provider.pool.members.is_empty() =>
-            {
+            "/model codex" | "/model claude" => {
+                let cli = if line.ends_with("codex") {
+                    Adapter::Codex
+                } else {
+                    Adapter::Claude
+                };
+                let mut menu = composer::Picker::new(match cli {
+                    Adapter::Codex => "Codex CLI  ·  Choose a model",
+                    Adapter::Claude => "Claude Code  ·  Choose a model",
+                });
+                menu.add("Use CLI default", format!("{line} default"));
+                let selected = self.state.settings.preferred(cli);
+                for id in cli.variants(selected) {
+                    let active = if selected
+                        .strip_prefix(cli.id())
+                        .and_then(|s| s.strip_prefix(':'))
+                        == Some(&id)
+                    {
+                        "  ✓"
+                    } else {
+                        ""
+                    };
+                    menu.add(format!("{id}{active}"), format!("{line} {id}"));
+                }
+                menu.add("Enter exact model ID…", format!("{line} "));
+                menu.add("Back", "/model");
+                return Some(menu);
+            }
+            "/model" => {
                 let mut menu = composer::Picker::new("Choose a model");
-                for adapter in Adapter::installed() {
-                    menu.add(adapter.label(), format!("/model {}", adapter.id()));
+                for cli in Adapter::installed() {
+                    let chosen = self.state.settings.preferred(*cli);
+                    let name = chosen
+                        .strip_prefix(cli.id())
+                        .and_then(|s| s.strip_prefix(':'))
+                        .unwrap_or("default");
+                    menu.add(
+                        format!("{}  ·  {name}  ›", cli.label()),
+                        format!("/model {}", cli.program()),
+                    );
                 }
                 for m in &self.provider.pool.members {
                     menu.add(m.summary(), format!("/model {}", m.agent.model));
                 }
-                menu.add("Browse server models", "/models");
-                menu.add("Connect an API", "/connect");
+                if menu.items.is_empty() {
+                    menu.add("Connect an API", "/connect");
+                    menu.add("Browse server models  ·  local or configured", "/models");
+                } else {
+                    menu.add("Browse server models", "/models");
+                    menu.add("Connect an API", "/connect");
+                }
                 menu
             }
             "/settings" => {
@@ -393,9 +453,13 @@ impl Session {
         if let Some(warning) = warning {
             details.push(clean(&warning).into_owned());
         }
+        if self.memory_on() && (!self.state.goal.is_empty() || !self.state.decisions.is_empty()) {
+            details.push("  Project memory restored · /memory to review".into());
+        }
         if self.state.model.is_empty() {
             details.push(
-                "  No active model · /connect for an API key · /model to choose a model".into(),
+                "  No active model · install Codex or Claude Code, or use /connect for an API key"
+                    .into(),
             );
         } else if !decorated {
             details.push(format!("  {}", self.summary(false)));
@@ -465,11 +529,13 @@ impl Session {
             "  {provider}  ·  {}",
             clean(self.state.file.as_deref().unwrap_or("no file attached"))
         );
+        println!("  Selected by {}", self.model_source);
         println!(
             "  Agent · {} · {} context",
             self.agent_label(),
             self.state.settings.window.name()
         );
+        println!("  {}", self.memory_status());
         if self.auto_review {
             println!("  Auto review · this session");
         }
@@ -548,6 +614,25 @@ impl Session {
         }
     }
 
+    pub fn list_local_models(&mut self) {
+        self.choices.clear();
+        for cli in Adapter::installed() {
+            self.choices.push(cli.id().into());
+            println!("  {}  {} · CLI default", self.choices.len(), cli.label());
+            for id in cli.variants(self.state.settings.preferred(*cli)) {
+                self.choices.push(format!("{}:{id}", cli.id()));
+                println!("  {}    {} · {id}", self.choices.len(), cli.label());
+            }
+        }
+        for member in &self.provider.pool.members {
+            self.choices.push(member.agent.model.clone());
+            println!("  {}  {}", self.choices.len(), member.summary());
+        }
+        println!(
+            "  /model codex ID  ·  /model claude ID  ·  /models for server models  ·  /connect for an API"
+        );
+    }
+
     pub async fn list_models(&mut self) {
         self.show_local_choices();
         for m in &self.provider.pool.members {
@@ -590,7 +675,20 @@ impl Session {
     }
 
     pub fn set_model(&mut self, arg: &str) -> Result<()> {
-        let name = if let Ok(n) = arg.parse::<usize>()
+        let canonical;
+        let (provider, id) = split(arg);
+        let name = if let Some(cli) = Adapter::ALL
+            .into_iter()
+            .find(|a| a.program() == provider && !id.is_empty())
+        {
+            canonical = cli.selection(id)?;
+            canonical.as_str()
+        } else if let Some(id) = arg.strip_prefix("claude:") {
+            canonical = Adapter::Claude.selection(id)?;
+            canonical.as_str()
+        } else if arg == "claude" {
+            Adapter::Claude.id()
+        } else if let Ok(n) = arg.parse::<usize>()
             && !self.choices.is_empty()
         {
             n.checked_sub(1)
@@ -600,9 +698,24 @@ impl Session {
             arg
         };
         ensure!(
-            !name.is_empty() && !name.chars().any(char::is_control),
-            "Use /model NAME"
+            !name.is_empty()
+                && name.len() <= 512
+                && !name.chars().any(|c| c.is_control() || c.is_whitespace()),
+            "Use /model NAME, /model codex ID or /model claude ID"
         );
+        if let Some(cli) = Adapter::from_model(name) {
+            ensure!(
+                cli.executable().is_some(),
+                "Install {} and sign in. Nothing sent.",
+                cli.label()
+            );
+            if name != cli.id() {
+                ensure!(
+                    Adapter::valid_id(&name[cli.id().len() + 1..]),
+                    "Expected a valid model ID."
+                );
+            }
+        }
         if let Some(id) = name.strip_prefix('@') {
             ensure!(
                 self.provider.pool.get(id).is_some(),
@@ -615,11 +728,15 @@ impl Session {
             }
             self.state.forget();
             self.state.model = name.to_owned();
+            self.load_memory();
             self.state.settings.agent.clear();
             self.state.settings.backup.clear();
+            self.state.exhausted.clear();
         } else if self.state.settings.agent == "@auto" {
             self.state.settings.agent.clear();
         }
+        self.model_source = "/model";
+        self.sync_native();
         self.choices.clear();
         if !totemcli::styled() || totemcli::columns() < 32 {
             println!("  ✓ {}    /default to remember", clean(self.model_label()));
@@ -707,6 +824,7 @@ fn edit_answer(line: &str, just_asked: bool) -> Option<&'static str> {
 
 pub async fn run(mut session: Session, warning: Option<String>) -> Result<()> {
     session.interactive = true;
+    session.load_memory();
     let decorated = totemcli::styled() && totemcli::columns() >= 32;
     let logo = session.welcome(decorated, warning);
     let draft = images::Draft::default();
@@ -780,6 +898,10 @@ pub async fn run(mut session: Session, warning: Option<String>) -> Result<()> {
             }
             helper.picker = None;
             bind_palette(&mut editor);
+            if from_menu && raw.starts_with("/model ") && raw.ends_with(' ') {
+                initial = raw;
+                continue;
+            }
         }
         if let Some(command) = choice
             && raw != command
@@ -1013,6 +1135,7 @@ pub async fn run(mut session: Session, warning: Option<String>) -> Result<()> {
         };
         let (action, arg) = split(line);
         let clear_history = matches!(action, "/clear" | "/close" | "/forget" | "/replace")
+            || action == "/memory" && matches!(arg, "clear" | "off" | "reload")
             || action == "/goal" && arg == "clear";
         if clear_history {
             editor.clear_history()?;
@@ -1083,6 +1206,7 @@ pub async fn run(mut session: Session, warning: Option<String>) -> Result<()> {
                 | "/pick"
                 | "/goal"
                 | "/decision"
+                | "/remember"
                 | "/replace"
                 | "/forget"
                 | "/fallback"
@@ -1091,7 +1215,8 @@ pub async fn run(mut session: Session, warning: Option<String>) -> Result<()> {
                 | "/clear"
                 | "/close"
                 | "/discard"
-        ) || (action == "/model" && !arg.is_empty())
+        ) || (action == "/memory" && !arg.is_empty())
+            || (action == "/model" && !arg.is_empty())
             || (action == "/recover" && arg == "finish");
         if turn {
             session.checkpoint(if action == "/apply" { "apply" } else { "turn" })?;
