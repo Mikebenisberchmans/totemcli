@@ -56,7 +56,9 @@ def run(binary, folder, port):
 
     def prompt():
         buf = bytearray()
-        while "❯ ".encode() not in buf:
+        # A guide can redraw the prompt on every keystroke. Wait for readline
+        # to start a new turn and finish placing the cursor in the empty draft.
+        while b"\x1b[?2004h" not in buf or not buf.endswith(b"\r\x1b[4C\x1b[?2026l"):
             if not select.select([master], [], [], 10)[0]:
                 raise TimeoutError("No ready prompt")
             buf.extend(os.read(master, 8192))
@@ -81,7 +83,8 @@ def run(binary, folder, port):
                 os.write(master, b"test\n")
                 reply = prompt()
                 elapsed = time.perf_counter_ns() - start
-                assert b"x" * 6000 in reply
+                if b"x" * 6000 not in reply:
+                    raise ValueError("Ready prompt arrived before the full 6,000 deltas")
                 measurements["saved 6k deltas" if args else "6k deltas"] = elapsed
                 return measurements
             finally:

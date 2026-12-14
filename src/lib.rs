@@ -1,33 +1,58 @@
-//! TotemCLI welcome screen. Rendering needs no model, network, or filesystem.
+//! Monochrome startup and composer. No provider calls or filesystem scans.
+use std::{env, io::IsTerminal};
+use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
-use std::env;
+pub fn styled() -> bool {
+    std::io::stdout().is_terminal()
+        && env::var_os("NO_COLOR").is_none()
+        && env::var("TERM").as_deref() != Ok("dumb")
+}
 
 pub fn columns() -> usize {
-    if let Ok(width) = env::var("COLUMNS")
-        && let Ok(width) = width.parse()
-    {
-        return width;
-    }
     #[cfg(unix)]
     if let Ok(size) = rustix::termios::tcgetwinsize(std::io::stdout())
         && size.ws_col != 0
     {
         return usize::from(size.ws_col);
     }
-    80
+    env::var("COLUMNS")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(80)
 }
 
-use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
+// Scroll the previous command into history once. Never erase the scrollback
+// or switch to an alternate screen that would hide the session on exit.
+pub fn start_page() {
+    #[cfg(unix)]
+    if styled()
+        && let Ok(size) = rustix::termios::tcgetwinsize(std::io::stdout())
+        && (16..=300).contains(&size.ws_row)
+    {
+        print!("{}\x1b[H", "\n".repeat(usize::from(size.ws_row - 1)));
+    }
+}
 
-const MARK: [&str; 5] = [
-    "      ▟▌  ",
-    "  ✦  ▟█   ",
-    " ▄▟████▙  ",
-    "    ▜██▀▀▘",
-    "     ▛    ",
+const MARK: [&str; 7] = [
+    "       ⢀⣿",
+    "       ⣾⡇",
+    "      ⣸⣿⠁",
+    "⣀⡀ ⢀⣠⣴⣿⣿",
+    "⠈⠙⠻⣿⣿⣿⣿⣿⣧⡀",
+    "   ⠘⣿⣿⣿⡿⠿⠿⠷⠦",
+    "    ⢿⡿⠁",
 ];
 
-fn fit(s: &str, n: usize) -> String {
+const WORD: [&str; 3] = [
+    "⣀⣿⣇⡀ ⢀⣀⣀  ⣀⣿⣇⡀ ⢀⣀⣀  ⣀⣀⣀ ⣀⣀",
+    "⠛⣿⡟⠃⢰⣿⠛⢻⣷ ⠛⣿⡟⠃⢰⣿⣛⣻⣷ ⣿⡟⢹⣿⠟⢻⣧",
+    " ⠿⣷⡆⠈⠿⣶⡾⠏  ⠿⣷⡆⠈⠿⣶⡶⠆ ⣿⡇⢸⣿ ⢸⣿",
+];
+
+pub fn fit(s: &str, n: usize) -> String {
+    if n == 0 {
+        return String::new();
+    }
     let mut text = String::new();
     let mut used = 0;
     for ch in s.chars().filter(|c| !c.is_control()) {
@@ -45,59 +70,70 @@ fn fit(s: &str, n: usize) -> String {
     text
 }
 
-pub fn header(columns: usize, project: &str, model: &str, agent: &str, context: &str) -> String {
-    if columns < 34 {
-        return format!(
-            "{}\n{}\n",
-            fit("TotemCLI", columns.saturating_sub(1)),
-            fit(model, columns.saturating_sub(1))
-        );
-    }
-    let width = columns.saturating_sub(4).min(74);
-    let mark = width >= 58;
-    let inner = width - 4;
-    let room = inner - if mark { 12 } else { 0 };
-    let rule = "─".repeat(width - 2);
-    let title = format!("TotemCLI  v{}", env!("CARGO_PKG_VERSION"));
-    let mut screen = format!("\n  ╭{rule}╮\n");
-    for (row, (label, value, hint)) in [
-        ("", &title[..], ""),
-        ("project  ", project, ""),
-        ("model    ", model, "/model"),
-        ("agent    ", agent, "/agent"),
-        ("context  ", context, "/context"),
-    ]
-    .iter()
-    .enumerate()
+fn folder(project: &str, room: usize) -> String {
+    if project.width() > room
+        && let Some((_, name)) = project.rsplit_once('/')
     {
-        let logo = if mark { MARK[row] } else { "" };
-        let gap = if mark { 2 } else { 0 };
-        let hint = if room >= 38 { *hint } else { "" };
-        let value = fit(
-            value,
-            room - label.len() - hint.len() - usize::from(!hint.is_empty()) * 2,
-        );
-        let pad = room - label.len() - value.width() - hint.len();
-        screen.push_str(&format!(
-            "  │ {logo}{}{label}{value}{}{hint} │\n",
-            " ".repeat(gap),
-            " ".repeat(pad)
-        ));
+        return fit(&format!("…/{name}"), room);
     }
-    screen.push_str(&format!("  ╰{rule}╯\n"));
-    screen
+    fit(project, room)
+}
+
+pub fn header(columns: usize, project: &str, decorated: bool) -> String {
+    let version = env!("CARGO_PKG_VERSION");
+    let room = columns.saturating_sub(3);
+    if !decorated || columns < 50 {
+        let title = fit(&format!("TotemCLI  v{version}"), room);
+        let folder = folder(project, room);
+        return format!("\n  {title}\n  {folder}\n");
+    }
+    let mut out = String::from("\n");
+    for (i, mark) in MARK.iter().enumerate() {
+        out.push_str("   ");
+        out.push_str(mark);
+        if matches!(i, 1..=3 | 5) {
+            out.push_str(&" ".repeat(16 - mark.width()));
+            if i == 5 {
+                let path = folder(project, columns - 21);
+                let end = path.rfind('/').map_or(0, |p| p + 1);
+                out.push_str(&format!("\x1b[2m{}\x1b[0m{}", &path[..end], &path[end..]));
+            } else {
+                out.push_str(WORD[i - 1]);
+                if i == 3 && columns >= 60 {
+                    out.push_str(&format!("  \x1b[2mcli  v{version}\x1b[0m"));
+                }
+            }
+        }
+        out.push('\n');
+    }
+    out
+}
+
+pub fn rule(columns: usize) -> String {
+    format!("  {}", "─".repeat(columns.saturating_sub(4).min(104)))
+}
+
+pub const PLACEHOLDER: &str = "What should we build?";
+
+pub fn footer(columns: usize, status: &str, hint: &str) -> String {
+    let room = columns.saturating_sub(7).min(101);
+    let label = fit(status, room);
+    let pad = room.saturating_sub(label.width() + hint.width());
+    if pad < 5 {
+        return format!("    {label}");
+    }
+    format!("    {label}{}{hint}", " ".repeat(pad))
 }
 
 pub fn welcome(columns: usize) -> String {
-    let mut text = header(
-        columns,
-        "~/workspace",
-        "Codex CLI",
-        "solo",
-        "balanced · 0 turns",
-    );
-    if columns >= 44 {
-        text.push_str("\n  /open  attach file    /help  commands\n\n  ❯ What are we building?\n");
+    let rich = styled() && columns >= 32;
+    let mut text = header(columns, "~/workspace", rich);
+    if rich {
+        let line = rule(columns);
+        let status = footer(columns, "Codex CLI  ·  solo  ·  balanced", "/ commands");
+        text.push_str(&format!(
+            "\n\x1b[2m{line}\x1b[0m\n  ❯ \x1b[2m{PLACEHOLDER}\n{line}\n{status}\x1b[0m\n"
+        ));
     }
     text
 }
@@ -107,33 +143,33 @@ mod tests {
     use super::*;
 
     #[test]
-    fn layouts_fit_unicode_without_terminal_color_or_wrapping() {
-        for width in 10..=140 {
-            let frame = welcome(width);
-            assert!(!frame.contains('\x1b'));
-            assert!(
-                frame
-                    .lines()
-                    .all(|s| s.width() < width && !s.ends_with(' '))
-            );
-            assert_eq!(frame.contains("▟▌"), width >= 62);
-            let long = header(width, "~/项目/🦀", &"界".repeat(100), "@review", "balanced");
-            assert!(long.lines().all(|s| s.width() < width));
-            if width >= 34 {
-                assert!(
-                    long.lines()
-                        .filter(|s| s.starts_with("  │"))
-                        .all(|s| s.width() == (width - 4).min(74) + 2)
-                );
+    fn header_and_composer_fit_a_resized_terminal() {
+        for cols in 10..=240 {
+            let name = "~/项目/🦀".repeat(80);
+            let screen = header(cols, &name, true)
+                .replace("\x1b[2m", "")
+                .replace("\x1b[0m", "");
+            assert_eq!(screen.contains(MARK[0]), cols >= 50);
+            for line in screen.lines().chain(
+                [rule(cols), footer(cols, &name, "/ commands")]
+                    .iter()
+                    .map(String::as_str),
+            ) {
+                assert!(line.width() < cols, "{cols}: {line:?}");
             }
         }
     }
 
     #[test]
-    fn header_is_compact_and_scrubs_control_characters() {
-        let text = header(99, "project\n\x1b", "codex", "solo", "balanced");
-        assert_eq!(text.lines().count(), 8);
-        assert!(text.contains("/agent") && text.contains("/context"));
-        assert!(!text.contains('\x1b'));
+    fn plain_launch_is_readable_without_art_or_escape_codes() {
+        let text = header(99, "project\n\x1b", false);
+        assert_eq!(
+            text,
+            format!("\n  TotemCLI  v{}\n  project\n", env!("CARGO_PKG_VERSION"))
+        );
+        assert_eq!(fit("界界", 0), "");
+        assert_eq!(fit("界界", 2), "…");
+        assert!(footer(99, "Codex CLI", "/ commands").ends_with("/ commands"));
+        assert_eq!(folder("~/Documents/long/path/project", 14), "…/project");
     }
 }

@@ -1,10 +1,10 @@
 //! Interactive-only state. Scripts never see menus, prompts or history.
+mod composer;
 use crate::{HELP, Session, images, native::Adapter, provider::clean, split};
 use anyhow::{Result, ensure};
 use rustyline::{
     ColorMode, Config, Context, Editor, EventHandler, Helper, KeyCode, KeyEvent, Modifiers,
-    completion::Completer, error::ReadlineError, highlight::Highlighter, hint::Hinter,
-    history::MemHistory, validate::Validator,
+    completion::Completer, error::ReadlineError, history::MemHistory, validate::Validator,
 };
 use std::{
     env,
@@ -14,13 +14,14 @@ use std::{
 struct Shortcuts {
     words: Vec<String>,
     root: std::path::PathBuf,
+    decorated: bool,
+    picker: Option<composer::Picker>,
+    status: String,
+    just_selected: bool,
 }
 impl Helper for Shortcuts {}
-impl Highlighter for Shortcuts {}
+impl rustyline::highlight::Highlighter for Shortcuts {}
 impl Validator for Shortcuts {}
-impl Hinter for Shortcuts {
-    type Hint = String;
-}
 
 impl Completer for Shortcuts {
     type Candidate = String;
@@ -65,7 +66,11 @@ impl Completer for Shortcuts {
     }
 }
 
-fn editor(session: &Session, draft: &images::Draft) -> Result<Editor<Shortcuts, MemHistory>> {
+fn editor(
+    session: &Session,
+    draft: &images::Draft,
+    decorated: bool,
+) -> Result<Editor<Shortcuts, MemHistory>> {
     let mut words: Vec<_> = HELP
         .lines()
         .filter_map(|line| {
@@ -76,7 +81,11 @@ fn editor(session: &Session, draft: &images::Draft) -> Result<Editor<Shortcuts, 
     words.push("@auto".into());
     words.extend(session.profiles.iter().map(|p| format!("@{}", p.id)));
     let config = Config::builder()
-        .color_mode(ColorMode::Disabled)
+        .color_mode(if decorated {
+            ColorMode::Enabled
+        } else {
+            ColorMode::Disabled
+        })
         .history_ignore_space(true)
         .max_history_size(100)?
         .build();
@@ -93,6 +102,10 @@ fn editor(session: &Session, draft: &images::Draft) -> Result<Editor<Shortcuts, 
     editor.set_helper(Some(Shortcuts {
         words,
         root: session.root.clone(),
+        decorated,
+        picker: None,
+        status: String::new(),
+        just_selected: false,
     }));
     Ok(editor)
 }
@@ -106,70 +119,78 @@ impl Session {
         }
     }
 
-    fn welcome(&mut self, plain: bool) {
-        let columns = totemcli::columns();
-        let project = self
-            .root
-            .file_name()
-            .and_then(|s| s.to_str())
-            .unwrap_or(".");
-        let model = match self.state.model.as_str() {
-            "" => "choose a model",
-            "codex" => "Codex CLI",
-            "cli:claude" => "Claude Code",
-            model => model,
-        };
-        let mut agent = self.agent_label().to_owned();
-        if self.provider.uses_tunnel() {
-            agent.push_str(" · AWS on demand");
-        } else if self.provider.router.is_some() {
-            agent.push_str(" · external router");
+    fn model_label(&self) -> &str {
+        let model = self.state.model.as_str();
+        match Adapter::from_model(model) {
+            Some(adapter) if model == adapter.id() => adapter.label(),
+            _ => model,
         }
-        let context = format!(
-            "{} · {} turns",
+    }
+
+    fn summary(&self) -> String {
+        if self.state.model.is_empty() {
+            return String::new();
+        }
+        format!(
+            "{}  ·  {}  ·  {}",
+            clean(self.model_label()),
+            clean(self.agent_label()),
             self.state.settings.window.name(),
-            self.state.history.len() / 2
+        )
+    }
+
+    fn welcome(&mut self, decorated: bool) -> composer::Picker {
+        let columns = totemcli::columns();
+        let project = env::var_os("HOME")
+            .and_then(|home| self.root.strip_prefix(home).ok())
+            .map(|path| std::path::Path::new("~").join(path))
+            .unwrap_or_else(|| {
+                self.root
+                    .file_name()
+                    .unwrap_or(self.root.as_os_str())
+                    .into()
+            });
+        print!(
+            "{}",
+            totemcli::header(columns, &clean(&project.to_string_lossy()), decorated)
         );
-        if plain {
+        let mut picker = composer::Picker::default();
+        if self.state.model.is_empty() {
+            if decorated {
+                picker.labels = self.local_choices();
+                if !picker.labels.is_empty() {
+                    picker.labels.push("Browse server models");
+                }
+            } else {
+                println!("  /model  choose a model");
+                self.show_local_choices();
+                if !self.choices.is_empty() {
+                    println!("  Type 1 to select the first model");
+                }
+            }
+        } else if !decorated {
+            println!("  {}", self.summary());
+        }
+        if self.provider.uses_tunnel() {
+            println!("  AWS router on demand");
+        } else if self.provider.router.is_some() {
+            println!("  External router configured");
+        }
+        if !self.state.history.is_empty() {
             println!(
-                "  TotemCLI · {} · {} · {}",
-                clean(project),
-                clean(model),
-                clean(&agent)
-            );
-        } else {
-            print!(
-                "{}",
-                totemcli::header(
-                    columns,
-                    &clean(project),
-                    &clean(model),
-                    &clean(&agent),
-                    &context
-                )
+                "  Resumed · {} turns in context",
+                self.state.history.len() / 2
             );
         }
         if let Some(file) = &self.state.file {
             println!("  file · {}", clean(file));
         }
         self.selection();
-        if self.state.model.is_empty() {
-            println!();
-            self.local_choices();
-            match self.choices.len() {
-                0 => println!("  /model  choose a model    /help  commands"),
-                1 => println!("  Type 1 to connect   /model for more   /help"),
-                _ => println!("  Pick a number   /model for more   /help"),
-            }
-        } else if columns >= 58 {
-            println!("\n  /open  file    /fix  repair    /help  commands");
-        } else {
-            println!("  /help  commands");
-        }
-        if columns >= 62 {
-            println!("  Ctrl+V  image    Esc Esc  clear    Ctrl+C  exit");
+        if !decorated {
+            println!("  /help  commands    Ctrl+C  exit");
         }
         println!();
+        picker
     }
 
     pub fn status(&self) {
@@ -258,18 +279,26 @@ impl Session {
     }
 
     // Listing local commands must not execute them or contact a provider.
-    fn local_choices(&mut self) {
+    fn local_choices(&mut self) -> Vec<&'static str> {
         self.choices.clear();
+        let mut labels = Vec::new();
         for adapter in Adapter::ALL {
             if adapter.executable().is_some() {
                 self.choices.push(adapter.id().into());
-                println!("  {}  {}", self.choices.len(), adapter.label());
+                labels.push(adapter.label());
             }
+        }
+        labels
+    }
+
+    fn show_local_choices(&mut self) {
+        for (i, label) in self.local_choices().iter().enumerate() {
+            println!("  {}  {label}", i + 1);
         }
     }
 
     pub async fn list_models(&mut self) {
-        self.local_choices();
+        self.show_local_choices();
         println!("  Looking for models at {}", self.provider.base);
         let models =
             match tokio::time::timeout(Duration::from_secs(3), self.provider.models()).await {
@@ -329,29 +358,71 @@ impl Session {
             self.state.settings.backup.clear();
         }
         self.choices.clear();
-        self.status();
-        println!("  Ready · /open PATH to attach a file · /default to remember this model");
+        if !totemcli::styled() || totemcli::columns() < 32 {
+            println!("  ✓ {}    /default to remember", clean(self.model_label()));
+        }
         Ok(())
     }
 }
 
 pub async fn run(mut session: Session) -> Result<()> {
     session.interactive = true;
-    let plain = env::var("TERM").as_deref() == Ok("dumb");
-    session.welcome(plain);
+    let decorated = totemcli::styled() && totemcli::columns() >= 32;
+    let picker = session.welcome(decorated);
     if crate::workspace::recovery::pending(&session.root) {
         println!("  Interrupted multi-file write · /recover to inspect · no changes replayed");
     }
     let draft = images::Draft::default();
-    let mut editor = editor(&session, &draft)?;
+    let mut editor = editor(&session, &draft, decorated)?;
+    let arrows = [KeyCode::Up, KeyCode::Down];
+    if !picker.labels.is_empty() {
+        for key in arrows {
+            editor.bind_sequence(
+                KeyEvent(key, Modifiers::NONE),
+                EventHandler::Conditional(Box::new(picker.arrow(key == KeyCode::Down))),
+            );
+        }
+        editor.helper_mut().unwrap().picker = Some(picker);
+    }
     let mut initial = String::new();
     let mut desktop = crate::computer::Desktop::default();
     loop {
+        if decorated {
+            let status = session.summary();
+            if !status.is_empty() {
+                println!("\x1b[2m{}\x1b[0m", totemcli::rule(totemcli::columns()));
+            }
+            editor.helper_mut().unwrap().status = status;
+        }
         let mut raw = match editor.readline_with_initial("  ❯ ", (&initial, "")) {
             Ok(line) => line,
             Err(ReadlineError::Eof | ReadlineError::Interrupted) => break,
             Err(err) => return Err(err.into()),
         };
+        let helper = editor.helper_mut().unwrap();
+        helper.just_selected = false;
+        if let Some(picker) = &helper.picker {
+            if raw.is_empty() {
+                raw = (picker.current() + 1).to_string();
+            }
+            if raw.bytes().all(|c| c.is_ascii_digit()) {
+                let n = raw.parse::<usize>().unwrap_or(0);
+                if !(1..=picker.labels.len()).contains(&n) {
+                    eprintln!("  Choose a listed number or use /model NAME.");
+                    continue;
+                }
+                print!("\x1b[1A\r\x1b[2K");
+                if n == picker.labels.len() {
+                    raw = "/model".to_owned();
+                } else {
+                    helper.just_selected = true;
+                }
+            }
+            helper.picker = None;
+            for key in arrows {
+                editor.unbind_sequence(KeyEvent(key, Modifiers::NONE));
+            }
+        }
         initial.clear();
         let attachments = match draft.take(&mut raw) {
             Ok(images) => images,

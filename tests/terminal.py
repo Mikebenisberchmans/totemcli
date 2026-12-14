@@ -11,6 +11,7 @@ import signal
 import subprocess
 import sys
 import tempfile
+import termios
 import threading
 import time
 import unittest
@@ -1656,8 +1657,10 @@ else:
         self.assertEqual(len(self.server.calls), 1)
         self.assertEqual(self.server.calls[0][1]["model"], "personal")
 
-    def interactive(self, *args):
+    def interactive(self, *args, columns=0):
         master, slave = pty.openpty()
+        if columns:
+            termios.tcsetwinsize(slave, (41, columns))
         self.addCleanup(os.close, master)
         proc = subprocess.Popen(
             [CLI, *args],
@@ -1676,17 +1679,24 @@ else:
 
         self.addCleanup(stop)
 
-        def prompt(command="", *, image=False):
+        def prompt(command="", *, image=False, wait_for=""):
             if command:
                 os.write(master, (command + "\r").encode())
             output = b""
             deadline = time.monotonic() + 4
-            suffix = (
-                "KiB] ".encode() + b"\r\x1b[28C"
-                if image
-                else "❯ ".encode() + b"\r\x1b[4C"
-            ) + b"\x1b[?2026l"
-            while not output.endswith(suffix):
+            if image:
+                suffix = b"KiB] \r\x1b[28C"
+            elif "NO_COLOR" in self.env:
+                suffix = "❯ ".encode() + b"\r\x1b[4C"
+            else:
+                # The cursor moves up from the transient guide to the draft.
+                suffix = b"\r\x1b[4C"
+            suffix += b"\x1b[?2026l"
+            while (
+                not output.endswith(suffix)
+                or wait_for.encode() not in output
+                or (command and b"\x1b[?2004h" not in output)
+            ):
                 self.assertTrue(
                     select.select(
                         [master], [], [], max(0, deadline - time.monotonic())
@@ -1870,7 +1880,8 @@ else:
     def test_colored_code_review_and_plain_patches(self):
         del self.env["NO_COLOR"]
         master, proc, prompt = self.interactive("--file", "add.rs")
-        self.assertNotRegex(prompt(), r"\x1b\[[0-9;]*m")
+        # Monochrome chrome uses emphasis only. Color is reserved for code.
+        self.assertNotRegex(prompt(), r"\x1b\[(?:[34][0-9]|9[0-9])m")
         review = prompt("/edit repair")
         self.assertIn("\x1b[32madd.rs\x1b[0m", review)
         self.assertIn("\x1b[32m+1\x1b[0m", review)
@@ -1898,6 +1909,72 @@ else:
             text=True,
             check=True,
         )
+
+    def test_interactive_model_picker_and_saved_launch(self):
+        self.env.pop("NO_COLOR")
+        self.env.pop("TOTEMCODE_MODEL")
+        self.env.pop("TOTEMCODE_ROUTER_URL")
+        self.env.update(HOME=str(self.root.parent), PATH=str(self.root.parent))
+        for name in ("codex", "claude"):
+            exe = self.root.parent / name
+            exe.write_text("#!/bin/sh\nexit 95\n")
+            exe.chmod(0o700)
+        master, proc, prompt = self.interactive(columns=99)
+        start = prompt()
+        self.assertIn("Choose a model", start)
+        self.assertIn("\x1b[7m 1 ", start)
+        self.assertIn("Claude Code", start)
+        self.assertIn("Browse server models", start)
+        self.assertNotIn("╭", start)
+        self.assertNotIn("/context", start)
+        self.assertNotIn("\x1b[3J", start)
+        self.assertIn("\x1b[H", start)
+        retry = prompt("9")
+        self.assertIn("Choose a listed number", retry)
+        self.assertIn("Choose a model", retry)
+        os.write(master, b"\x1b[B")
+        self.assertIn("\x1b[7m 2 ", prompt())
+        os.write(master, b"\r")
+        chosen = prompt(wait_for="What should we build?")
+        self.assertIn("Claude Code  ·  solo  ·  balanced", chosen)
+        self.assertIn("─" * 95, chosen)
+        self.assertIn("/default to save", chosen)
+        self.assertNotIn("no file attached", chosen)
+        self.assertIn("Saved cli:claude", prompt("/default"))
+        self.quit(master, proc, b"\x03")
+        master, proc, prompt = self.interactive(columns=99)
+        start = prompt()
+        self.assertNotIn("Choose a model", start)
+        self.assertIn("Claude Code", start)
+        self.assertIn("/ commands", start)
+        self.assertIn("Claude Code", prompt("/sta\t"))
+        self.assertIn("Claude Code", prompt("\x1b[A"))
+        self.quit(master, proc)
+        self.assertFalse(self.server.calls)
+
+    def test_picker_browse_is_explicit_and_hints_stay_local(self):
+        self.env.pop("NO_COLOR")
+        self.env.pop("TOTEMCODE_MODEL")
+        self.env.update(HOME=str(self.root.parent), PATH=str(self.root.parent))
+        exe = self.root.parent / "codex"
+        exe.write_text("#!/bin/sh\nexit 95\n")
+        exe.chmod(0o700)
+        master, proc, prompt = self.interactive(columns=38)
+        self.assertIn("TotemCLI", prompt())
+        os.write(master, b"\x1b[A")
+        self.assertIn("\x1b[7m 2 ", prompt())
+        self.assertFalse(self.server.calls)
+        os.write(master, b"\r")
+        self.assertIn("2  local-model", prompt(wait_for="2  local-model"))
+        self.assertEqual(self.server.calls, [("/v1/models", None)])
+        self.assertIn("local-model", prompt("2"))
+        # A display-only placeholder must never be accepted by Right or Tab.
+        prompt("\x1b[Chello")
+        payload = self.server.calls[-1][1]
+        self.assertEqual(json.loads(payload["messages"][-1]["content"])["task"], "hello")
+        self.assertNotIn("What should we build?", str(payload))
+        self.assertNotIn("balanced", str(payload))
+        self.quit(master, proc)
 
     def test_ctrl_c_quits_with_empty_or_nonempty_draft(self):
         for line in [b"", b"partly typed"]:

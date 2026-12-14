@@ -20,6 +20,7 @@ check-release:
 	./target/release/totemcli --version
 	./target/release/totemcli --help > /dev/null
 	TC_BUILD=release TC_SLOW_TESTS=1 python3 tests/terminal.py -v
+	python3 tests/latency.py -n 1 target/release/totemcli
 
 install:
 	cargo install --locked --path .

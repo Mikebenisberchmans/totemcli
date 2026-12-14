@@ -3,15 +3,18 @@
 [![CI](https://github.com/brandontautuan/totemcli/actions/workflows/ci.yml/badge.svg)](https://github.com/brandontautuan/totemcli/actions/workflows/ci.yml) · [Contribute](CONTRIBUTING.md) · [Report a security issue](SECURITY.md)
 
 ```text
-  ╭────────────────────────────────────────────────────────────────────────╮
-  │       ▟▌    TotemCLI  v0.2.0                                           │
-  │   ✦  ▟█     project  ~/workspace                                       │
-  │  ▄▟████▙    model    Codex CLI                                  /model │
-  │     ▜██▀▀▘  agent    solo                                       /agent │
-  │      ▛      context  balanced · 0 turns                       /context │
-  ╰────────────────────────────────────────────────────────────────────────╯
+          ⢀⣿
+          ⣾⡇       ⣀⣿⣇⡀ ⢀⣀⣀  ⣀⣿⣇⡀ ⢀⣀⣀  ⣀⣀⣀ ⣀⣀
+         ⣸⣿⠁       ⠛⣿⡟⠃⢰⣿⠛⢻⣷ ⠛⣿⡟⠃⢰⣿⣛⣻⣷ ⣿⡟⢹⣿⠟⢻⣧
+   ⣀⡀ ⢀⣠⣴⣿⣿         ⠿⣷⡆⠈⠿⣶⡾⠏  ⠿⣷⡆⠈⠿⣶⡶⠆ ⣿⡇⢸⣿ ⢸⣿  cli  v0.2.0
+   ⠈⠙⠻⣿⣿⣿⣿⣿⣧⡀
+      ⠘⣿⣿⣿⡿⠿⠿⠷⠦    ~/workspace
+       ⢿⡿⠁
 
-  ❯ What are we building?
+  ────────────────────────────────────────────────────────────────────
+  ❯ What should we build?
+  ────────────────────────────────────────────────────────────────────
+    Codex CLI  ·  solo  ·  balanced                        / commands
 ```
 
 TotemCLI is a Rust coding assistant for one developer. Bring your own model, reproduce a failing test and review the proposed fix in your terminal. You control when to call another agent and when to write a change.
@@ -31,7 +34,9 @@ TC="$PWD/target/release/totemcli"
 "$TC" --help
 ```
 
-Start `"$TC"`. Select an installed Codex CLI or Claude Code by typing its displayed number. Type `/model` to browse server models. You can also type `/model NAME` directly. Startup only checks which CLIs are on your PATH. A normal prompt uses one model. Routing and parallel workers are opt-in.
+Start `"$TC"`. Use ↑ and ↓ to highlight an installed CLI and press Enter, or type its number and press Enter. Choose **Browse server models** or type `/model` to request the server list. Use `/model NAME` to choose directly. Startup only checks which CLIs are on your PATH. A normal prompt uses one model. Routing and parallel workers are opt-in.
+
+Type `/default` to skip the picker on future launches. The line below the prompt shows the active model, agent and context setting. Type `/` to see matching commands, Tab to complete one or `/help` for the full list. Use `NO_COLOR=1` for a plain numbered menu without the graphic or screen repositioning.
 
 Run `make install` to put `totemcli` in Cargo’s bin directory. Start `totemcli` from the project you want to work in. If you want the shorter `totem` command and it’s free, add `alias totem=totemcli` to your shell profile.
 

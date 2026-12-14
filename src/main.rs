@@ -1262,6 +1262,9 @@ fn main() -> Result<()> {
         && !diff
         && io::stdin().is_terminal()
         && io::stdout().is_terminal();
+    if interactive {
+        totemcli::start_page();
+    }
     if interactive
         && !resuming
         && !explicit_model

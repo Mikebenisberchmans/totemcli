@@ -2,23 +2,13 @@
 use super::{Change, Proposal};
 use crate::provider::clean;
 use similar::{ChangeTag, TextDiff};
-use std::{
-    env,
-    fmt::Write,
-    io::{self, IsTerminal},
-    time::Duration,
-};
+use std::{fmt::Write, time::Duration};
+use totemcli::styled;
 
 const GREEN: &str = "\x1b[32m";
 const RED: &str = "\x1b[31m";
 const DIM: &str = "\x1b[2m";
 const RESET: &str = "\x1b[0m";
-
-fn styled() -> bool {
-    io::stdout().is_terminal()
-        && env::var_os("NO_COLOR").is_none()
-        && !matches!(env::var("TERM").as_deref(), Ok("dumb"))
-}
 
 impl crate::verify::Check {
     pub fn show_output(&self, path: &str, interactive: bool) {
