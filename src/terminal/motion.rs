@@ -1,85 +1,152 @@
-//! The welcome mark occupies a fixed rectangle above the first prompt.
-//! Rustyline calls the hinter on resize, so idle terminals need no polling.
-use rustyline::{Cmd, ConditionalEventHandler, Event, EventContext, RepeatCount};
+//! The welcome screen owns the viewport only until the first submission.
+//! The editor owns the draft throughout, including across terminal resizes.
+use rustyline::{Cmd, ConditionalEventHandler, Event, EventContext, KeyCode, RepeatCount};
 use std::{
-    f32::consts::TAU,
+    fmt::Write as _,
+    hash::{BuildHasher, RandomState},
     io::{self, Write},
     sync::{Arc, Mutex, mpsc},
     thread,
     time::Duration,
 };
-use totemcli::MARK;
+use totemcli::{
+    dimensions,
+    mark::{Animation, Mark},
+};
 use unicode_width::UnicodeWidthStr;
 
-const WIDE: usize = 120;
-const FRAMES: usize = 24;
-// Braille numbers its eight dots down each column, then across the bottom.
-const DOTS: [[u8; 2]; 4] = [[1, 8], [2, 16], [4, 32], [64, 128]];
+const FRAMES: usize = 36;
+const REST_TICKS: usize = 10;
 
-fn frame(rows_up: usize, angle: f32, scale: f32) -> String {
-    // Sample the same 24x28 dots as the static mark, leaving room on all
-    // sides for the tips. Foreshorten the horizontal axis as it turns.
-    let (sin, cos) = angle.sin_cos();
-    let tilt = 1.0 - 0.28 * sin * sin;
-    let mut pixels = [[0u8; 12]; 7];
-    for (row, text) in pixels.iter_mut().zip(MARK) {
-        for (cell, ch) in row.iter_mut().zip(text.chars()) {
-            *cell = (ch as u32).saturating_sub(0x2800) as u8;
+// Start with a complete turn, then shuffle without replacement. Avoid
+// repeating the last animation when a fresh round starts.
+fn animations() -> impl Iterator<Item = Animation> {
+    let random = RandomState::new();
+    let mut remaining = Animation::ALL.to_vec();
+    let mut index = 0;
+    (0u64..).map(move |cycle| {
+        let next = remaining.swap_remove(index);
+        if remaining.is_empty() {
+            remaining.extend(Animation::ALL);
         }
-    }
-    let mut out = format!("\x1b7\x1b[{rows_up}A");
-    for row in 0..9 {
-        if row > 0 {
-            out.push_str("\x1b[B");
+        index = random.hash_one(cycle) as usize % remaining.len();
+        if remaining[index] == next {
+            index = (index + 1) % remaining.len();
         }
-        out.push_str("\r\x1b[C");
-        for col in 0..16 {
-            let mut cell = 0;
-            for (dy, dots) in DOTS.iter().enumerate() {
-                for (dx, dot) in dots.iter().enumerate() {
-                    let x = ((col * 2 + dx) as f32 - 15.5) / (scale * tilt);
-                    let y = ((row * 4 + dy) as f32 - 17.5) / scale;
-                    let u = (x * cos + y * sin + 11.5).round() as i32 as usize;
-                    let v = (y * cos - x * sin + 13.5).round() as i32 as usize;
-                    if u < 24 && v < 28 && pixels[v / 4][u / 2] & DOTS[v % 4][u % 2] != 0 {
-                        cell |= *dot;
-                    }
-                }
-            }
-            out.push(if cell == 0 {
-                ' '
-            } else {
-                char::from_u32(0x2800 + u32::from(cell)).unwrap()
-            });
-        }
-    }
-    out.push_str("\x1b8");
-    out
-}
-
-fn draw(rows_up: usize, angle: f32, scale: f32) -> io::Result<()> {
-    if !fits(rows_up) {
-        return Ok(());
-    }
-    let data = frame(rows_up, angle, scale);
-    let mut out = io::stdout().lock();
-    out.write_all(data.as_bytes())?;
-    out.flush()
+        next
+    })
 }
 
 #[derive(Default)]
 struct State {
-    rows: usize,
-    width: usize,
-    spin: Option<(mpsc::Sender<()>, thread::JoinHandle<()>)>,
+    project: String,
+    details: Vec<String>,
+    active: bool,
+    motion: bool,
+    size: (usize, usize),
+    mark: Option<Mark>,
+    pending: String,
+    dock: usize,
+    overlay: usize,
+    spin: Option<(mpsc::Sender<()>, thread::JoinHandle<usize>)>,
 }
 
 impl State {
     fn stop(&mut self) {
         if let Some((cancel, worker)) = self.spin.take() {
             drop(cancel);
-            let _ = worker.join();
+            if let Ok(rows) = worker.join() {
+                self.size.1 = rows;
+            }
         }
+    }
+
+    fn spin(&mut self, mark: Mark, details: usize, status: &str) {
+        let (cols, mut rows) = self.size;
+        let header = self.page(cols);
+        let status = status.to_owned();
+        let (cancel, rx) = mpsc::channel();
+        if let Ok(worker) = thread::Builder::new()
+            .name("totem-mark".into())
+            .spawn(move || {
+                let mut mark = Some(mark);
+                for animation in animations() {
+                    // Check the height during the resting interval too.
+                    for step in 1..=FRAMES + REST_TICKS {
+                        let ms = if step <= FRAMES { 55 } else { 250 };
+                        if rx.recv_timeout(Duration::from_millis(ms))
+                            != Err(mpsc::RecvTimeoutError::Timeout)
+                        {
+                            return rows;
+                        }
+                        let (width, height) = dimensions();
+                        if width != cols {
+                            return rows;
+                        }
+                        // Rustyline only repaints on a column change. When
+                        // idle we can reflow a height-only change ourselves.
+                        let mut update = String::new();
+                        if rows != height {
+                            if !(details + 10..=300).contains(&height) {
+                                continue;
+                            }
+                            scroll_growth(&mut update, rows, height);
+                            rows = height;
+                            mark = Mark::centered(cols, rows, details);
+                            update.push_str(&header);
+                            if let Some(m) = mark {
+                                update.push_str(&m.still());
+                                update.push_str(&m.wordmark());
+                            }
+                            update.push_str(&totemcli::empty_dock(cols, rows, &status));
+                            write!(update, "\x1b[{};5H", rows - 2).unwrap();
+                        } else if step <= FRAMES
+                            && let Some(m) = mark
+                        {
+                            let frame = m.render(animation, step as f32 / FRAMES as f32);
+                            write!(update, "\x1b7{frame}\x1b8").unwrap();
+                        } else {
+                            continue;
+                        }
+                        let mut out = io::stdout().lock();
+                        if out
+                            .write_all(update.as_bytes())
+                            .and_then(|_| out.flush())
+                            .is_err()
+                        {
+                            return rows;
+                        }
+                    }
+                }
+                rows
+            })
+        {
+            self.spin = Some((cancel, worker));
+        }
+    }
+
+    fn page(&self, width: usize) -> String {
+        let mut out = String::from("\x1b[H\x1b[J");
+        out.push_str(&totemcli::masthead(width, &self.project));
+        for line in &self.details {
+            writeln!(out, "{line}").unwrap();
+        }
+        out.push('\n');
+        out
+    }
+}
+
+// Taller windows can pull earlier shell output into view. Scroll those
+// rows back into history before repainting the welcome screen.
+fn scroll_growth(page: &mut String, prev: usize, rows: usize) {
+    if prev > 0 && rows > prev {
+        write!(page, "\x1b[{rows};1H{}", "\n".repeat(rows - prev)).unwrap();
+    }
+}
+
+impl Drop for State {
+    fn drop(&mut self) {
+        self.stop();
     }
 }
 
@@ -87,110 +154,144 @@ impl State {
 pub(super) struct Logo(Arc<Mutex<State>>);
 
 impl Logo {
-    pub fn new(decorated: bool, width: usize, details: &[String]) -> Self {
-        let rows = MARK.len() + 2 + details.len() + 1;
-        if !decorated
-            || width < 50
-            || !fits(rows)
-            || details.iter().any(|line| line.width() >= width)
-            || std::env::var("TOTEMCLI_MOTION").as_deref() == Ok("off")
-        {
+    pub fn docked(&self) -> bool {
+        self.0.lock().unwrap().dock > 0
+    }
+
+    pub fn new(decorated: bool, project: String, details: Vec<String>) -> Self {
+        let (cols, rows) = dimensions();
+        if !decorated || !(16..=300).contains(&rows) {
+            println!("{}", totemcli::header(cols, &project, decorated));
+            for line in details {
+                println!("{line}");
+            }
             return Self::default();
         }
         Self(Arc::new(Mutex::new(State {
-            rows,
-            ..State::default()
+            project,
+            details,
+            active: true,
+            motion: std::env::var("TOTEMCLI_MOTION").as_deref() != Ok("off"),
+            size: (0, 0),
+            mark: None,
+            pending: String::new(),
+            dock: 0,
+            overlay: 0,
+            spin: None,
         })))
+    }
+
+    // Include the page and input in the same synchronized editor repaint.
+    pub fn prefix(&self) -> (String, bool) {
+        let mut state = self.0.lock().unwrap();
+        let mut out = std::mem::take(&mut state.pending);
+        if state.dock > 0 {
+            write!(out, "\x1b[{};1H", state.dock).unwrap();
+        }
+        (out, state.dock > 0)
     }
 
     pub fn finish(&self) {
         let mut state = self.0.lock().unwrap();
-        state.stop();
-        state.rows = 0;
+        if state.active {
+            state.stop();
+            state.active = false;
+            if state.dock > 0 {
+                state.pending = state.page(state.size.0);
+                state.dock = 0;
+            }
+        }
     }
 
-    pub fn refresh(&self, width: usize, line: &str) {
+    pub fn refresh(
+        &self,
+        size: (usize, usize),
+        line: &str,
+        status: &str,
+        guide: &mut String,
+    ) -> bool {
         let mut state = self.0.lock().unwrap();
-        let rows = state.rows;
-        if rows == 0 {
-            return;
+        if !state.active {
+            return false;
         }
-        // A wrapped or multiline draft can move the anchor off screen.
-        if width < 50 || line.contains('\n') || line.len() + 5 >= width {
+        let (cols, rows) = size;
+        let changed = state.size != size;
+        let overlay = guide.matches('\n').count();
+        let lines = line
+            .split('\n')
+            .enumerate()
+            .map(|(i, s)| 1 + (s.width() + if i == 0 { 4 } else { 0 }) / cols.max(1))
+            .sum::<usize>();
+        let dock = rows.saturating_sub(lines + 2);
+        let top = dock.saturating_sub(overlay);
+        let details = state
+            .details
+            .iter()
+            .map(|s| s.width() / cols.max(1) + 1)
+            .sum();
+        let mark = Mark::centered(cols, rows, details).filter(|m| m.bottom() < top);
+        let moving = state.spin.is_some();
+        if changed || !line.is_empty() || overlay > 0 || mark.is_none() {
             state.stop();
-            state.rows = 0;
-            return;
         }
-        let last = state.width;
-        if width == last {
-            return;
-        }
-        if !fits(rows) {
-            state.stop();
-            state.rows = 0;
-            return;
-        }
-        if width < WIDE {
-            state.stop();
-            if last >= WIDE {
-                let _ = draw(rows, 0., 1.);
+        if changed || mark != state.mark {
+            let prev = state.size.1;
+            state.size = size;
+            state.mark = mark;
+            let mut page = String::new();
+            scroll_growth(&mut page, prev, rows);
+            page.push_str(&state.page(cols));
+            if let Some(mark) = mark {
+                page.push_str(&mark.still());
+                page.push_str(&mark.wordmark());
             }
-            state.width = width;
-            return;
+            state.pending = page;
+            state.overlay = 0;
+        } else if moving
+            && state.spin.is_none()
+            && let Some(mark) = mark
+        {
+            state.pending = mark.still();
         }
-        if last >= WIDE {
-            if state
-                .spin
-                .as_ref()
-                .is_some_and(|(_, job)| !job.is_finished())
-            {
-                // Coalesce intermediate sizes from a single fullscreen gesture.
-                state.width = width;
-                return;
+        // Short windows can lose the artwork while a guide is open.
+        // Keep the caret in place and restore the artwork on dismiss.
+        if cols < 62 || top < 6 + details {
+            if state.dock > 0 {
+                state.pending = state.page(cols);
             }
-            if width < last + 24 {
-                state.width = last.min(width);
-                return;
-            }
+            state.dock = 0;
+            state.overlay = 0;
+            return false;
         }
-        state.width = width;
-        state.stop();
-        let (cancel, rx) = mpsc::channel();
-        if let Ok(worker) = thread::Builder::new().spawn(move || {
-            for step in 1..FRAMES {
-                if rx.recv_timeout(Duration::from_millis(34))
-                    != Err(mpsc::RecvTimeoutError::Timeout)
-                {
-                    break;
-                }
-                let t = step as f32 / FRAMES as f32;
-                let ease = t * t * (3. - 2. * t);
-                let scale = if last >= WIDE { 1.16 } else { 1. + 0.16 * ease };
-                if draw(rows, TAU * ease, scale).is_err() {
-                    return;
-                }
-            }
-            let _ = draw(rows, 0., 1.16);
-        }) {
-            state.spin = Some((cancel, worker));
+        if state.overlay > 0 {
+            let old = state.overlay;
+            write!(state.pending, "\x1b[{old};1H\x1b[J").unwrap();
         }
+        state.dock = dock;
+        state.overlay = if overlay > 0 { top } else { 0 };
+        if let Some(lines) = guide.strip_prefix('\n') {
+            write!(state.pending, "\x1b[{top};1H{lines}").unwrap();
+            guide.clear();
+        }
+        if state.motion
+            && line.is_empty()
+            && overlay == 0
+            && state.spin.is_none()
+            && let Some(mark) = mark
+        {
+            state.spin(mark, details, status);
+        }
+        true
     }
-}
-
-#[cfg(unix)]
-fn fits(rows: usize) -> bool {
-    rustix::termios::tcgetwinsize(io::stdout())
-        .is_ok_and(|s| s.ws_col >= 50 && usize::from(s.ws_row) >= rows + 6)
-}
-
-#[cfg(not(unix))]
-fn fits(_: usize) -> bool {
-    false
 }
 
 impl ConditionalEventHandler for Logo {
-    fn handle(&self, _: &Event, _: RepeatCount, _: bool, _: &EventContext) -> Option<Cmd> {
-        self.finish();
+    fn handle(&self, event: &Event, _: RepeatCount, _: bool, _: &EventContext) -> Option<Cmd> {
+        if matches!(event.get(0)?.0, KeyCode::Char('L')) {
+            self.0.lock().unwrap().size = (0, 0);
+        } else {
+            self.finish();
+        }
         None
     }
 }
@@ -200,21 +301,12 @@ mod tests {
     use super::*;
 
     #[test]
-    fn logo_spins_in_its_own_cells_and_returns_to_the_original_dots() {
-        let still = frame(10, 0., 1.);
-        let mut lines = still.split("\r\x1b[C").skip(2);
-        for mark in MARK {
-            assert!(lines.next().unwrap().starts_with(&format!("  {mark}")));
-        }
-        for n in 0..FRAMES {
-            let image = frame(10, TAU * n as f32 / FRAMES as f32, 1.16);
-            assert!(image.starts_with("\x1b7\x1b[10A"));
-            assert!(image.ends_with("\x1b8"));
-            let rows: Vec<_> = image.split("\r\x1b[C").skip(1).collect();
-            assert_eq!(rows.len(), 9);
-            for row in rows {
-                assert_eq!(row.split('\x1b').next().unwrap().width(), 16);
-            }
+    fn spin_first_then_shuffle_every_animation_without_repeating() {
+        let order: Vec<_> = animations().take(20 * Animation::ALL.len()).collect();
+        assert_eq!(order[0], Animation::Spin);
+        assert!(order.windows(2).all(|pair| pair[0] != pair[1]));
+        for round in order.chunks(Animation::ALL.len()) {
+            assert!(Animation::ALL.iter().all(|a| round.contains(a)));
         }
     }
 }

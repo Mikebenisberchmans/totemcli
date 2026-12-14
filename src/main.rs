@@ -1296,6 +1296,7 @@ fn main() -> Result<()> {
         // its exact policy, and scripted jobs require an explicit --backup.
         session.state.settings.auto_backup = !resuming;
     }
+    let mut startup_warning = None;
     if interactive && !resuming && env::var_os("HOME").is_some() {
         let scope = journal::preference_scope(&session.provider, &session.profiles)?;
         match journal::default_model(&session.provider.base, &scope) {
@@ -1312,7 +1313,7 @@ fn main() -> Result<()> {
                 session.state.settings.backup = settings.backup;
             }
             Ok(_) => {}
-            Err(e) => eprintln!("  Ignoring saved model · {e}"),
+            Err(e) => startup_warning = Some(format!("  Ignoring saved model · {e}")),
         }
     }
     if interactive
@@ -1361,7 +1362,7 @@ fn main() -> Result<()> {
         return run_async(session.command("/check")).map(drop);
     }
     if interactive {
-        return run_async(terminal::run(session));
+        return run_async(terminal::run(session, startup_warning));
     }
     let mut input = prompt.join(" ");
     let piped = input.is_empty() && !io::stdin().is_terminal();

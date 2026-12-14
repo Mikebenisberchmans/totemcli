@@ -24,7 +24,7 @@ For a vision adapter, paste a synthetic image with Ctrl+V. Confirm its label, cl
 
 On macOS, type a draft, press Ctrl+S and cancel with Esc. Check that the draft survives. Press Ctrl+S again, select part of a disposable test window and verify that one image label appears at the cursor. Backspace should remove just that label. Never point the selector at personal material during a test. The automated capture fixture uses a private temporary file and leaves the system clipboard untouched.
 
-Launch in a 99-column terminal, start typing, then expand to 140 columns. The mark should spin once without shifting the prompt or covering the text. Shrink back, submit the draft to a local fixture and resize again. The mark should stay still after the first turn. Repeat with `TOTEMCLI_MOTION=off` to verify the static header.
+Launch in a 99×41 terminal and expand to 487×98. Confirm the prompt stays near the bottom and the mark stays centered. Leave it idle for 30 seconds. Look for a spin, flip, wobble, orbit, bounce and scatter in the first cycle, each returning to the original pose. Type mid-spin, shrink the terminal and verify the draft is intact. Clear it with Esc twice. Type `?` or `@` and check that the guide appears above the draft. Submit a task to a local fixture and resize again. No animation should cover the reply. Repeat with `TOTEMCLI_MOTION=off` to verify the still logo.
 
 ## Repair acceptance checks
 

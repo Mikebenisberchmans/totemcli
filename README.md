@@ -3,18 +3,26 @@
 [![CI](https://github.com/brandontautuan/totemcli/actions/workflows/ci.yml/badge.svg)](https://github.com/brandontautuan/totemcli/actions/workflows/ci.yml) · [Contribute](CONTRIBUTING.md) · [Report a security issue](SECURITY.md)
 
 ```text
-          ⢀⣿
-          ⣾⡇       ⣀⣿⣇⡀ ⢀⣀⣀  ⣀⣿⣇⡀ ⢀⣀⣀  ⣀⣀⣀ ⣀⣀
-         ⣸⣿⠁       ⠛⣿⡟⠃⢰⣿⠛⢻⣷ ⠛⣿⡟⠃⢰⣿⣛⣻⣷ ⣿⡟⢹⣿⠟⢻⣧
-   ⣀⡀ ⢀⣠⣴⣿⣿         ⠿⣷⡆⠈⠿⣶⡾⠏  ⠿⣷⡆⠈⠿⣶⡶⠆ ⣿⡇⢸⣿ ⢸⣿  cli  v0.2.0
-   ⠈⠙⠻⣿⣿⣿⣿⣿⣧⡀
-      ⠘⣿⣿⣿⡿⠿⠿⠷⠦    ~/workspace
-       ⢿⡿⠁
+  ✦  TotemCLI  v0.2.0
+     ~/workspace
 
-  ────────────────────────────────────────────────────────────────────
-  ❯ What should we build?
-  ────────────────────────────────────────────────────────────────────
-    Codex CLI  ·  solo  ·  balanced  ·  auto backup → Claude Code
+                                          ⢀⣀
+                                         ⢀⣾⣿⠁   ⠠⡦
+                             ⣀⣆⡀         ⣼⣿⡇⡀  ⠠  ⠠⠄⠤⣀⡀
+                              ⠃      ⠠  ⣼⣿⣿         ⢀⡠⠏
+                               ⠄ ⢴⣷⣶⣶⣤⣴⣾⣿⣿⣏    ⢀  ⠐⠂⠁
+                           ⢐ ⠁    ⠙⠻⢿⣿⣿⣿⣿⣿⣿⣦⣂
+                           ⠈ ⠂ ⠂  ⠂ ⠸⣿⣿⣿⣿⣿⣿⣿⣿⣿⣶     ⠐
+                                 ⢴⠄  ⢻⣿⣿⡿⠛⠉ ⠈⠉⠉
+                                     ⠈⠉⠉
+
+                            ⣀⣿⣇⡀ ⢀⣀⣀  ⣀⣿⣇⡀ ⢀⣀⣀  ⣀⣀⣀ ⣀⣀
+                            ⠛⣿⡟⠃⢰⣿⠛⢻⣷ ⠛⣿⡟⠃⢰⣿⣛⣻⣷ ⣿⡟⢹⣿⠟⢻⣧
+                             ⠿⣷⡆⠈⠿⣶⡾⠏  ⠿⣷⡆⠈⠿⣶⡶⠆ ⣿⡇⢸⣿ ⢸⣿
+
+  ❯ What should we build?                      Ctrl+S screenshot   Ctrl+V paste
+
+    Codex CLI  ·  solo  ·  balanced  ·  auto backup → Claude Code     /settings
 ```
 
 TotemCLI is a Rust coding assistant for one developer. Bring your own model, reproduce a failing test and review the proposed fix in your terminal. You decide when to write the change.
@@ -80,7 +88,9 @@ An explicit `@name` request, two-worker comparison, image turn, desktop request 
 - Type your question and press **Enter** to send. Enter on an image alone keeps the draft open. **Backspace** just after a label removes that image. You can attach four images totaling up to 8 MiB.
 - Images go to a single selected worker for this task, including any repair retry. Choose a vision-capable model. The Codex adapter uses temporary files, Claude Code receives a structured input message and HTTP workers receive image URLs containing the image data. Attachments are omitted from history, checkpoints, router requests and automatic handoffs. The model’s text response can still describe the image.
 
-The Totem mark spins once when you launch in a wide terminal or expand the welcome screen to 120 columns or more. You can type during the animation. Run `TOTEMCLI_MOTION=off totemcli` to keep the logo still.
+Type `?` for keyboard shortcuts or `@` to browse agents. Keep typing to filter names and press **Tab** to complete one. Press **Enter** on `?` or `@` alone for the full list. These menus stay local.
+
+When there’s room, the welcome screen centers the Totem mark above the prompt. It opens with a spin, then shuffles through six animations while the draft is empty. Each ends in the original pose. Typing stops the motion immediately. The first submission makes room for the session transcript. Use `TOTEMCLI_MOTION=off totemcli` for a still logo or `NO_COLOR=1 totemcli` for plain text.
 
 ### Desktop on macOS
 

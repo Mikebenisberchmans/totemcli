@@ -7,5 +7,6 @@ fn main() {
         println!("TotemCLI");
         return;
     }
+    totemcli::start_page();
     print!("{}", welcome(columns()));
 }

@@ -3,6 +3,7 @@
 use super::{HELP, Shortcuts};
 use rustyline::{
     Cmd, ConditionalEventHandler, Context, Event, EventContext, RepeatCount,
+    highlight::CmdKind,
     hint::{Hint, Hinter},
 };
 use std::{
@@ -13,11 +14,30 @@ use std::{
         atomic::{AtomicUsize, Ordering},
     },
 };
-use totemcli::{PLACEHOLDER, columns, fit, footer, rule};
+use totemcli::{BAR, DOCK_HINT, DOCK_PROMPT, columns, dimensions, fit, footer, rule};
 
 impl rustyline::highlight::Highlighter for Shortcuts {
+    // Rustyline redraws the submitted line *before* validation. Collapse the
+    // welcome screen in that redraw, so the next prompt cannot erase a reply.
+    fn highlight_char(&self, line: &str, _: usize, kind: CmdKind) -> bool {
+        if matches!(kind, CmdKind::ForcedRefresh)
+            && self.logo.docked()
+            && !line.trim().is_empty()
+            && super::images::dropped(line).is_none()
+            && !matches!(crate::split(line.trim()).0, "/image" | "/paste")
+        {
+            self.logo.finish();
+        }
+        false
+    }
+
     fn highlight<'a>(&self, line: &'a str, _: usize) -> Cow<'a, str> {
-        self.draft.highlight(line)
+        let text = self.draft.highlight(line);
+        if self.logo.docked() {
+            Cow::Owned(format!("{text}\x1b[48;5;236m\x1b[K\x1b[0m"))
+        } else {
+            text
+        }
     }
 
     fn highlight_prompt<'b, 's: 'b, 'p: 'b>(
@@ -25,10 +45,15 @@ impl rustyline::highlight::Highlighter for Shortcuts {
         prompt: &'p str,
         default: bool,
     ) -> Cow<'b, str> {
-        // Rustyline reserves the first row. Keep both rules the same width
-        // on resize, without moving the start of the editable line.
+        // Both layouts reserve one row and four columns before the draft.
         if default && prompt.starts_with('\n') {
-            Cow::Owned(format!("\x1b[2m{}\x1b[0m{prompt}", rule(columns())))
+            let (mut page, docked) = self.logo.prefix();
+            if docked {
+                page.push_str(DOCK_PROMPT);
+            } else {
+                write!(page, "\x1b[2m{}\x1b[0m{prompt}", rule(columns())).unwrap();
+            }
+            Cow::Owned(page)
         } else {
             Cow::Borrowed(prompt)
         }
@@ -129,44 +154,70 @@ impl Hinter for Shortcuts {
     type Hint = Guide;
 
     fn hint(&self, line: &str, pos: usize, _: &Context<'_>) -> Option<Guide> {
-        if let Some(notice) = self.draft.notice() {
-            return Some(Guide(format!("\n    {notice}")));
-        }
+        let notice = self.draft.notice();
         if !self.decorated {
-            return None;
+            return notice.map(|message| Guide(format!("\n    {message}")));
         }
-        let width = columns();
-        self.logo.refresh(width, line);
+        let size = dimensions();
+        let width = size.0;
         if let Some(picker) = &self.picker
             && let Some(menu) = picker.hint(line, width)
         {
             return Some(menu);
         }
-        if width < 32 {
-            return None;
-        }
         let mut text = String::new();
+        if width < 32 {
+            self.logo.refresh(size, line, &self.status, &mut text);
+            return notice.map(|message| Guide(format!("\n    {message}")));
+        }
         let mut action = if line.is_empty() {
-            "/settings"
+            totemcli::shortcuts(width)
         } else {
             "Enter send"
         };
+        let mut label = String::new();
         if line.is_empty() {
-            let placeholder = if self.status.is_empty() {
-                "/model to choose a model"
-            } else {
-                PLACEHOLDER
-            };
-            let label = totemcli::empty_prompt(width, placeholder);
-            write!(text, "\x1b[2m{label}\x1b[0m").unwrap();
+            label = totemcli::empty_prompt(width, totemcli::placeholder(&self.status));
             if self.just_selected {
                 action = "/default to save";
             }
         } else if self.draft.images_only(line) {
-            write!(text, "\x1b[2mAsk about this image…\x1b[0m").unwrap();
+            label = "Ask about this image…".into();
             action = "⌫ remove";
         } else if super::images::dropped(line).is_some() {
             action = "Enter attach";
+        } else if line == "?" {
+            let capture = if cfg!(target_os = "macos") {
+                "Ctrl+S  screenshot      Ctrl+V  paste image"
+            } else {
+                "Ctrl+V  paste image"
+            };
+            for row in [
+                "@       agents          /       commands",
+                "Tab     complete        ↑ ↓     history",
+                capture,
+                "Esc ×2  clear draft     Ctrl+C  exit",
+            ] {
+                write!(text, "\n    \x1b[2m{}\x1b[0m", fit(row, width - 6)).unwrap();
+            }
+            action = "Enter full help";
+        } else if line.starts_with('@') && pos == line.len() && !line.contains(char::is_whitespace)
+        {
+            for (id, name) in self
+                .agents
+                .iter()
+                .filter(|(id, _)| id.starts_with(line))
+                .take(6)
+            {
+                let id = fit(id, width - 7);
+                let room = width.saturating_sub(8 + id.chars().count().max(12));
+                write!(text, "\n    {id:<12}  \x1b[2m{}\x1b[0m", fit(name, room)).unwrap();
+            }
+            action = if line == "@" {
+                "Enter all agents"
+            } else {
+                "Tab complete"
+            };
         } else if line.starts_with('/') && pos == line.len() && !line.contains(char::is_whitespace)
         {
             let entries = HELP
@@ -180,7 +231,18 @@ impl Hinter for Shortcuts {
                 action = "Tab complete";
             }
         }
-        if !self.status.is_empty() {
+        if let Some(notice) = notice {
+            text = format!("\n    {}", fit(&notice, width - 6));
+        }
+        let docked = self.logo.refresh(size, line, &self.status, &mut text);
+        if text.is_empty() && !label.is_empty() {
+            let style = if docked { DOCK_HINT } else { "\x1b[2m" };
+            write!(text, "{style}{label}\x1b[0m").unwrap();
+        }
+        if docked {
+            let status = footer(width, &self.status, action);
+            write!(text, "\n{BAR}\x1b[0m\n{status}").unwrap();
+        } else if !self.status.is_empty() {
             let status = footer(width, &self.status, action);
             write!(text, "\n\x1b[2m{}\n{status}\x1b[0m", rule(width)).unwrap();
         }

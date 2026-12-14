@@ -1885,7 +1885,9 @@ else:
                 suffix = b"\r\x1b[4C"
             suffix += b"\x1b[?2026l"
             while (
-                not output.endswith(suffix)
+                not (output.endswith(suffix) or (
+                    output.endswith(b"\x1b8") and suffix + b"\x1b7" in output
+                ))
                 or wait_for.encode() not in output
                 or (command and b"\x1b[?2004h" not in output)
             ):
@@ -2190,12 +2192,14 @@ else:
 
     def test_welcome_spin_on_resize_preserves_draft_and_stops_after_submit(self):
         self.env.pop("NO_COLOR")
+        self.env.pop("TOTEMCODE_ROUTER_URL")
         master, proc, prompt = self.interactive(columns=99)
         start = prompt()
         self.assertIn("Ctrl+V", start)
         if sys.platform == "darwin":
             self.assertIn("Ctrl+S screenshot", start)
-        self.assertNotIn("\x1b7", start)
+        self.assertIn("\x1b[12;24H", start)
+        self.assertIn("\x1b[38;1H", start)
 
         def read_until(marker, count=1):
             output = b""
@@ -2206,29 +2210,37 @@ else:
                 output += os.read(master, 8192)
             return output
 
-        def resize(width):
-            termios.tcsetwinsize(master, (44, width))
+        def resize(width, height):
+            termios.tcsetwinsize(master, (height, width))
             proc.send_signal(signal.SIGWINCH)
 
+        resize(99, 48)
+        self.assertIn(b"\x1b[45;1H", read_until(b"\x1b[46;5H"))
+        resize(487, 98)
+        wide = read_until(b"\x1b[95;1H")
+        self.assertIn(b"\x1b[31;182H", wide)
+        self.assertNotIn(b"\x1b[3J", wide)
+        frames = read_until(b"\x1b8", 2)
+        self.assertIn(b"\x1b7\x1b[31;182H", frames)
         os.write(master, b"Keep my draft")
-        read_until(b"Keep my draft")
-        resize(148)
-        first = read_until(b"\x1b8")
-        os.write(master, b" while spinning")
-        output = first + read_until(b"\x1b8", 24 - first.count(b"\x1b8"))
-        self.assertEqual(output.count(b"\x1b7"), 24)
-        self.assertGreaterEqual(output.count(("─" * 104).encode()), 2)
-        self.assertNotIn(b"\x1b[2J", output)
+        stopped = read_until(b"Keep my draft")
+        # Starting to type must restore the original resting geometry.
+        rest = wide.split(b"\x1b[31;182H", 1)[1].split(b"\x1b[0m", 1)[0]
+        self.assertTrue(rest in stopped)
+        if select.select([master], [], [], 0.2)[0]:
+            self.assertNotIn(b"\x1b7", os.read(master, 8192))
         self.assertFalse(self.server.calls)
-        resize(94)
-        self.assertIn("⢀⣿", read_until(b"\x1b8").decode())
+        resize(38, 18)
+        self.assertNotIn(b"\x1b7", read_until(b"Keep my draft"))
+        resize(94, 41)
+        self.assertIn(b"\x1b[38;1H", read_until(b"Keep my draft"))
         prompt(" please")
         task = self.server.calls[0][1]["messages"][-1]["content"]
-        self.assertEqual(json.loads(task)["task"], "Keep my draft while spinning please")
-        resize(158)
+        self.assertEqual(json.loads(task)["task"], "Keep my draft please")
+        resize(158, 44)
         os.write(master, b"next")
         redrawn = read_until(b"next")
-        self.assertIn(("─" * 104).encode(), redrawn)
+        self.assertIn(("─" * 154).encode(), redrawn)
         if select.select([master], [], [], 0.15)[0]:
             redrawn += os.read(master, 8192)
         self.assertNotIn(b"\x1b7", redrawn)
@@ -2238,8 +2250,37 @@ else:
         self.env.pop("NO_COLOR")
         self.env["TOTEMCLI_MOTION"] = "off"
         master, proc, prompt = self.interactive(columns=160)
-        self.assertIn("⢀⣿", prompt())
-        self.assertNotIn("\x1b7", prompt("/status"))
+        start = prompt()
+        self.assertIn("TotemCLI", start)
+        self.assertIn("⣀⣿⣇⡀", start)
+        self.assertIn("@ agents", start)
+        self.assertFalse(select.select([master], [], [], 0.2)[0])
+        status = prompt("/status")
+        self.assertNotIn("\x1b7", status)
+        self.assertIn("Agent · solo", status.rpartition("\x1b[J")[2])
+        self.quit(master, proc, b"\x03")
+
+    def test_welcome_guides_are_local_and_match_the_agent_list(self):
+        self.env.pop("NO_COLOR")
+        for key, label, command in [("?", "clear draft", "/help"), ("@", "@rust", "Rust")]:
+            with self.subTest(key=key):
+                master, proc, prompt = self.interactive(columns=120)
+                prompt()
+                result = prompt(key)
+                self.assertIn(label, result)
+                self.assertIn(command, result.rpartition("\x1b[J")[2])
+                self.assertFalse(self.server.calls)
+                self.quit(master, proc, b"\x03")
+
+    def test_welcome_preserves_saved_model_warnings(self):
+        self.env.pop("NO_COLOR")
+        self.env["HOME"] = str(self.root.parent)
+        folder = self.root.parent / ".totemcode"
+        folder.mkdir(mode=0o700)
+        (folder / "default-model").write_text("invalid")
+        master, proc, prompt = self.interactive(columns=100)
+        self.assertIn("Ignoring saved model", prompt().rpartition("\x1b[J")[2])
+        self.assertFalse(self.server.calls)
         self.quit(master, proc, b"\x03")
 
     def test_interactive_model_picker_and_saved_launch(self):

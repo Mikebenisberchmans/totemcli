@@ -2,6 +2,8 @@
 use std::{env, io::IsTerminal};
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
+pub mod mark;
+
 pub fn styled() -> bool {
     std::io::stdout().is_terminal()
         && env::var_os("NO_COLOR").is_none()
@@ -9,16 +11,22 @@ pub fn styled() -> bool {
 }
 
 pub fn columns() -> usize {
+    dimensions().0
+}
+
+pub fn dimensions() -> (usize, usize) {
     #[cfg(unix)]
     if let Ok(size) = rustix::termios::tcgetwinsize(std::io::stdout())
         && size.ws_col != 0
     {
-        return usize::from(size.ws_col);
+        return (usize::from(size.ws_col), usize::from(size.ws_row));
     }
-    env::var("COLUMNS")
+    let width = env::var("COLUMNS")
         .ok()
         .and_then(|s| s.parse().ok())
         .unwrap_or(80)
+        .min(4096);
+    (width, 0)
 }
 
 // Scroll the previous command into history once. Never erase the scrollback
@@ -33,7 +41,7 @@ pub fn start_page() {
     }
 }
 
-pub const MARK: [&str; 7] = [
+const MARK: [&str; 7] = [
     "       ⢀⣿",
     "       ⣾⡇",
     "      ⣸⣿⠁",
@@ -110,10 +118,44 @@ pub fn header(columns: usize, project: &str, decorated: bool) -> String {
 }
 
 pub fn rule(columns: usize) -> String {
-    format!("  {}", "─".repeat(columns.saturating_sub(4).min(104)))
+    format!("  {}", "─".repeat(columns.saturating_sub(4)))
 }
 
 pub const PLACEHOLDER: &str = "What should we build?";
+pub const BAR: &str = "\x1b[48;5;236m\x1b[2K";
+pub const DOCK_PROMPT: &str =
+    "\x1b[48;5;236m\x1b[2K\x1b[0m\n\x1b[48;5;236m\x1b[2K\x1b[38;5;255m  ❯ ";
+pub const DOCK_HINT: &str = "\x1b[48;5;236m\x1b[38;5;250m";
+
+pub fn shortcuts(columns: usize) -> &'static str {
+    match columns {
+        115.. => "@ agents    ? shortcuts    /settings",
+        94.. => "? shortcuts   /settings",
+        _ => "/settings",
+    }
+}
+
+pub fn placeholder(status: &str) -> &'static str {
+    if status.is_empty() {
+        "/model to choose a model"
+    } else {
+        PLACEHOLDER
+    }
+}
+
+// The preview and height-only resizes share the editor's empty composer.
+pub fn empty_dock(columns: usize, rows: usize, status: &str) -> String {
+    let label = empty_prompt(columns, placeholder(status));
+    let footer = footer(columns, status, shortcuts(columns));
+    let top = rows.saturating_sub(3);
+    format!("\x1b[{top};1H{DOCK_PROMPT}{DOCK_HINT}{label}\x1b[0m\n{BAR}\x1b[0m\n{footer}")
+}
+
+pub fn masthead(columns: usize, project: &str) -> String {
+    let path = folder(project, columns.saturating_sub(7));
+    let version = env!("CARGO_PKG_VERSION");
+    format!("\n  ✦  \x1b[1mTotemCLI\x1b[0m  \x1b[2mv{version}\n     {path}\x1b[0m\n")
+}
 
 pub fn empty_prompt(columns: usize, placeholder: &str) -> String {
     let keys = if cfg!(target_os = "macos") {
@@ -125,7 +167,7 @@ pub fn empty_prompt(columns: usize, placeholder: &str) -> String {
 }
 
 pub fn footer(columns: usize, status: &str, hint: &str) -> String {
-    let room = columns.saturating_sub(7).min(101);
+    let room = columns.saturating_sub(7);
     let label = fit(status, room);
     let pad = room.saturating_sub(label.width() + hint.width());
     if pad < 5 {
@@ -138,13 +180,22 @@ pub fn welcome(columns: usize) -> String {
     let rich = styled() && columns >= 32;
     let mut text = header(columns, "~/workspace", rich);
     if rich {
+        let example = "Codex CLI  ·  solo  ·  balanced  ·  auto backup → Claude Code";
+        let rows = dimensions().1;
+        if rows <= 300
+            && let Some(mark) = mark::Mark::centered(columns, rows, 0)
+        {
+            return format!(
+                "{}{}{}{}\n",
+                masthead(columns, "~/workspace"),
+                mark.still(),
+                mark.wordmark(),
+                empty_dock(columns, rows, example)
+            );
+        }
         let line = rule(columns);
         let placeholder = empty_prompt(columns, PLACEHOLDER);
-        let status = footer(
-            columns,
-            "Codex CLI  ·  solo  ·  balanced  ·  auto backup → Claude Code",
-            "/settings",
-        );
+        let status = footer(columns, example, shortcuts(columns));
         text.push_str(&format!(
             "\n\x1b[2m{line}\x1b[0m\n  ❯ \x1b[2m{placeholder}\n{line}\n{status}\x1b[0m\n"
         ));

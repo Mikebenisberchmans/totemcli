@@ -14,6 +14,7 @@ use std::{
 
 struct Shortcuts {
     words: Vec<String>,
+    agents: Vec<(String, String)>,
     root: std::path::PathBuf,
     decorated: bool,
     picker: Option<composer::Picker>,
@@ -23,15 +24,7 @@ struct Shortcuts {
     logo: motion::Logo,
 }
 impl Helper for Shortcuts {}
-impl Validator for Shortcuts {
-    fn validate(
-        &self,
-        _: &mut rustyline::validate::ValidationContext,
-    ) -> rustyline::Result<rustyline::validate::ValidationResult> {
-        self.logo.finish();
-        Ok(rustyline::validate::ValidationResult::Valid(None))
-    }
-}
+impl Validator for Shortcuts {}
 
 impl Completer for Shortcuts {
     type Candidate = String;
@@ -64,12 +57,12 @@ impl Completer for Shortcuts {
             .filter(|s| !word.is_empty() && s.starts_with(word))
             .cloned()
             .collect();
-        if let Some(name) = word.strip_prefix('@') {
+        if word.starts_with('@') {
             matches.extend(
-                crate::provider::direct_agents()
+                self.agents
                     .iter()
-                    .filter(|a| a.id.starts_with(name))
-                    .map(|a| format!("@{}", a.id)),
+                    .filter(|(id, _)| id.starts_with(word))
+                    .map(|(id, _)| id.clone()),
             );
         }
         Ok((start, matches))
@@ -82,15 +75,20 @@ fn editor(
     logo: motion::Logo,
     decorated: bool,
 ) -> Result<Editor<Shortcuts, MemHistory>> {
-    let mut words: Vec<_> = HELP
+    let words: Vec<_> = HELP
         .lines()
         .filter_map(|line| {
             let first = line.split_whitespace().next()?;
             first.starts_with('/').then(|| first.to_string())
         })
         .collect();
-    words.push("@auto".into());
-    words.extend(session.profiles.iter().map(|p| format!("@{}", p.id)));
+    let mut agents = vec![("@auto".into(), "Route to a specialist".into())];
+    agents.extend(
+        crate::provider::direct_agents()
+            .iter()
+            .chain(&session.profiles)
+            .map(|p| (format!("@{}", p.id), clean(&p.name).into_owned())),
+    );
     let config = Config::builder()
         .color_mode(if decorated {
             ColorMode::Enabled
@@ -114,9 +112,8 @@ fn editor(
     ] {
         editor.bind_sequence(key, EventHandler::Conditional(Box::new(draft.clone())));
     }
-    // Stop drawing before clear, search, completion, suspend or exit.
+    // Stop drawing before clear, search, suspend or exit.
     for key in [
-        KeyEvent(KeyCode::Tab, Modifiers::NONE),
         KeyEvent::ctrl('L'),
         KeyEvent::ctrl('R'),
         KeyEvent::ctrl('Z'),
@@ -128,6 +125,7 @@ fn editor(
     editor.set_helper(Some(Shortcuts {
         logo,
         words,
+        agents,
         root: session.root.clone(),
         decorated,
         picker: None,
@@ -217,8 +215,7 @@ impl Session {
         Some(menu)
     }
 
-    fn welcome(&self, decorated: bool) -> motion::Logo {
-        let columns = totemcli::columns();
+    fn welcome(&self, decorated: bool, warning: Option<String>) -> motion::Logo {
         let project = env::var_os("HOME")
             .and_then(|home| self.root.strip_prefix(home).ok())
             .map(|path| std::path::Path::new("~").join(path))
@@ -229,6 +226,9 @@ impl Session {
                     .into()
             });
         let mut details = Vec::new();
+        if let Some(warning) = warning {
+            details.push(clean(&warning).into_owned());
+        }
         if self.state.model.is_empty() {
             details.push(
                 "  No active model · use /model to browse or /model NAME to choose a model".into(),
@@ -259,12 +259,11 @@ impl Session {
                 "  Interrupted multi-file write · /recover to inspect · no changes replayed".into(),
             );
         }
-        let header = totemcli::header(columns, &clean(&project.to_string_lossy()), decorated);
-        println!("{header}");
-        for detail in &details {
-            println!("{detail}");
-        }
-        motion::Logo::new(decorated, columns, &details)
+        motion::Logo::new(
+            decorated,
+            clean(&project.to_string_lossy()).into_owned(),
+            details,
+        )
     }
 
     pub fn status(&self) {
@@ -471,10 +470,10 @@ async fn run_desktop(
     }
 }
 
-pub async fn run(mut session: Session) -> Result<()> {
+pub async fn run(mut session: Session, warning: Option<String>) -> Result<()> {
     session.interactive = true;
     let decorated = totemcli::styled() && totemcli::columns() >= 32;
-    let logo = session.welcome(decorated);
+    let logo = session.welcome(decorated, warning);
     let draft = images::Draft::default();
     let mut editor = editor(&session, &draft, logo, decorated)?;
     let arrows = [KeyCode::Up, KeyCode::Down];
@@ -497,6 +496,10 @@ pub async fn run(mut session: Session) -> Result<()> {
         };
         let mut from_menu = false;
         let helper = editor.helper_mut().unwrap();
+        // Very small terminals have no guide and skip the final editor repaint.
+        if !helper.logo.docked() && !raw.trim().is_empty() {
+            helper.logo.finish();
+        }
         helper.just_selected = false;
         if let Some(picker) = &helper.picker {
             if raw.is_empty() {
@@ -526,6 +529,13 @@ pub async fn run(mut session: Session) -> Result<()> {
                 continue;
             }
         };
+        if decorated && attachments.is_empty() {
+            match raw.trim() {
+                "?" => raw = "/help".into(),
+                "@" => raw = "/agents".into(),
+                _ => {}
+            }
+        }
         let line = raw.trim();
         let (action, arg) = split(line);
         if decorated
