@@ -1,6 +1,6 @@
 """Opt-in macOS smoke test. Only our disposable app is targeted for UI actions."""
 
-import json, time, tempfile, subprocess, base64
+import json, time, tempfile, subprocess, base64, sys
 from terminal import Terminal, CLI
 from pathlib import Path
 
@@ -156,6 +156,14 @@ application.run()
             assert "not-for-snapshot" not in str(suite.server.calls)
             assert "add.rs" not in str(suite.server.calls)
             assert len(suite.server.calls) == 2
+            assert "/computer run" in prompt("/computer ask Click Test submit")
+            del suite.server.candidates
+            suite.server.limits = {"personal": (429, "rate_limit_exceeded")}
+            assert "desktop detached" in prompt("continue coding")
+            assert "No pending" in prompt("/computer run")
+            assert "Use /computer use APP" in prompt("/computer ask Click Test submit")
+            assert len(suite.server.calls) == 5
+            assert "Test submit" not in str(suite.server.calls[-2:])
             suite.quit(master, proc)
             assert (
                 "Test submit"
@@ -164,6 +172,49 @@ application.run()
             print(
                 "Desktop suggestions required explicit approval, executed once, and stayed out of chat."
             )
+            # Use the real native adapter paths, with both account executables
+            # replaced by local test doubles and no live credentials on PATH.
+            suite.env["PATH"] = str(p)
+            for name in ("codex", "claude"):
+                stub = p / name
+                stub.write_text(
+                    f"#!{sys.executable}\n"
+                    + r"""
+from pathlib import Path
+import json,sys
+name = Path(sys.argv[0]).name
+required = "--restricted" if name == "claude" else "--ephemeral"
+assert required in sys.argv
+turns = json.loads(sys.stdin.read().split("\n", 1)[1])
+assert len(turns) == 2
+request = json.loads(turns[-1]["content"])
+assert set(request) == {"task","view"}
+assert "not-for-snapshot" not in str(turns) and "add.rs" not in str(turns)
+button = next(c for c in request["view"]["controls"] if "Test submit" in str(c))
+Path(sys.argv[0]).with_suffix(".called").touch()
+if request["task"] == "simulate limit":
+    print("ERROR: usage_limit_reached", file=sys.stderr)
+    sys.exit(1)
+print(json.dumps(dict(action="click",element_index=button["element_index"])))
+"""
+                )
+                stub.chmod(0o700)
+            for name, model in [("codex", "codex"), ("claude", "cli:claude")]:
+                (p / "tap").unlink()
+                master, proc, prompt = suite.interactive("--model", model, "--file", "add.rs")
+                prompt()
+                assert "Test submit" in prompt("/computer use " + appid)
+                if name == "codex":
+                    assert "quota" in prompt("/computer ask simulate limit")
+                    assert not (p / "claude.called").exists()
+                assert "/computer run" in prompt("/computer ask Click Test submit")
+                assert (p / (name + ".called")).exists()
+                assert not (p / "tap").exists()
+                assert "Action sent" in prompt("/computer run")
+                assert "No pending" in prompt("/computer run")
+                assert (p / "tap").read_text() == "test only"
+                suite.quit(master, proc)
+                print(name, "adapter fixture verified one approved desktop action")
         finally:
             suite.doCleanups()
     finally:

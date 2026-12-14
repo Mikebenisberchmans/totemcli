@@ -47,6 +47,9 @@ class Endpoint(BaseHTTPRequestHandler):
     def do_POST(self):
         body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
         self.server.calls.append((self.path, body))
+        if body.get("model") in getattr(self.server, "streams", {}):
+            self.reply(self.server.streams[body["model"]], "text/event-stream")
+            return
         if body.get("model") in getattr(self.server, "limits", {}):
             status, code = self.server.limits[body["model"]]
             self.send_response(status)
@@ -258,7 +261,193 @@ class Terminal(unittest.TestCase):
             "#!/bin/sh\n/bin/cat >/dev/null\necho partial\necho 'ERROR: usage_limit_reached' >&2\nexit 1\n"
         )
         self.run_cli("--model", "codex", "--backup", "spare", "answer", success=False)
+        adapter.write_text(
+            "#!/bin/sh\n/bin/cat >/dev/null\necho 'ERROR: usage_limit_reached' >&2\n"
+            "echo 'ERROR: not logged in' >&2\nexit 1\n"
+        )
+        self.run_cli("--model", "codex", "--backup", "spare", "answer", success=False)
         self.assertEqual(len(self.server.calls), 1)
+
+    def mock_native_pair(self):
+        self.env.pop("TOTEMCODE_MODEL")
+        self.env.pop("TOTEMCODE_AGENTS")
+        self.env.pop("TOTEMCODE_ROUTER_URL")
+        bin_dir = self.root.parent / "bin"
+        bin_dir.mkdir()
+        self.env.update(HOME=str(self.root.parent), PATH=str(bin_dir))
+        (bin_dir / "python3").symlink_to(shutil.which("python3"))
+        for name in ("codex", "claude"):
+            exe = bin_dir / name
+            exe.write_text(
+                f"#!{sys.executable}\n"
+                + r"""
+import json,sys
+from pathlib import Path
+exe = Path(sys.argv[0])
+turns = json.loads(sys.stdin.read().split("\n", 1)[1])
+with (exe.parent / "requests").open("a") as log:
+    print(json.dumps([exe.name,turns]), file=log)
+mode = exe.with_suffix(".mode")
+if mode.exists():
+    case = mode.read_text()
+    if case == "auth":
+        print("ERROR: not logged in", file=sys.stderr)
+    elif case == "partial":
+        print("partial response")
+        print("ERROR: usage_limit_reached", file=sys.stderr)
+    elif case == "context":
+        print("ERROR: context_length_exceeded", file=sys.stderr)
+    elif case == "quote":
+        print("You've hit your limit")
+        sys.exit(0)
+    elif exe.name == "claude":
+        print("You've hit your limit · resets later")
+    else:
+        print("ERROR: You've hit your usage limit.", file=sys.stderr)
+    sys.exit(1)
+if "original_failure" in turns[-1]["content"]:
+    print(json.dumps(dict(before="left - right",after="left + right")))
+else:
+    print(exe.name+" answered")
+"""
+            )
+            exe.chmod(0o700)
+        return bin_dir
+
+    def test_auto_usage_switch_stays_on_backup_and_preserves_compact_context(self):
+        bins = self.mock_native_pair()
+        master, proc, prompt = self.interactive("--session", "auto", "--file", "add.rs")
+        self.assertIn("auto backup → Claude Code", prompt())
+        self.assertFalse((bins / "requests").exists())
+        self.assertIn("codex answered", prompt("first goal"))
+        prompt("omit this transcript")
+        prompt("Always use plain records")
+        prompt("latest instruction")
+        (bins / "codex.mode").write_text("quota")
+        reply = prompt("continue repair")
+        self.assertIn("usage limit", reply)
+        self.assertIn("claude answered", reply)
+        requests = [json.loads(s) for s in (bins / "requests").read_text().splitlines()]
+        self.assertEqual([n for n, _ in requests], ["codex"] * 5 + ["claude"])
+        handoff = requests[-1][1]
+        self.assertEqual(len(handoff), 2)
+        self.assertNotIn("omit this transcript", str(handoff))
+        for value in ("first goal", "plain records", "latest instruction", "continue repair", "add.rs"):
+            self.assertIn(value, str(handoff))
+        self.quit(master, proc)
+        master, proc, prompt = self.interactive("--resume", "auto")
+        self.assertIn("Claude Code", prompt())
+        self.assertIn("claude answered", prompt("next task"))
+        (bins / "claude.mode").write_text("quota")
+        self.assertIn("No switch made", prompt("both limited"))
+        self.quit(master, proc)
+        requests = [json.loads(s) for s in (bins / "requests").read_text().splitlines()]
+        self.assertEqual([n for n, _ in requests[6:]], ["claude", "claude"])
+        self.assertFalse(self.server.calls)
+
+    def test_auto_usage_switch_reverse_opt_out_and_script_boundary(self):
+        bins = self.mock_native_pair()
+        (bins / "claude.mode").write_text("quota")
+        master, proc, prompt = self.interactive("--model", "cli:claude:sonnet")
+        self.assertIn("auto backup → Codex CLI", prompt())
+        self.assertIn("codex answered", prompt("switch other way"))
+        prompt("/model cli:claude")
+        self.assertIn("Backup off", prompt("/backup off"))
+        self.assertIn("backup off", prompt("/default"))
+        self.quit(master, proc)
+        master, proc, prompt = self.interactive()
+        self.assertNotIn("auto backup", prompt())
+        self.assertIn("No switch made", prompt("stay on claude"))
+        self.assertIn("auto → Codex CLI", prompt("/backup auto"))
+        self.assertIn("codex answered", prompt("continue"))
+        self.quit(master, proc)
+        self.run_cli("--model", "cli:claude", "script", success=False)
+        self.assertIn("codex answered", self.run_cli("--model", "cli:claude", "--backup", "auto", "retry"))
+        requests = [json.loads(s)[0] for s in (bins / "requests").read_text().splitlines()]
+        self.assertEqual(requests, ["claude","codex","claude","claude","codex","claude","claude","codex"])
+
+    def test_auto_does_not_switch_on_auth_partial_context_quoted_text_or_pin(self):
+        bins = self.mock_native_pair()
+        master, proc, prompt = self.interactive()
+        prompt()
+        for case in ("quote", "auth", "partial", "context", "quota"):
+            (bins / "codex.mode").write_text(case)
+            reply = prompt("@codex pinned" if case == "quota" else "test " + case)
+            self.assertNotIn("claude answered", reply)
+        self.quit(master, proc)
+        requests = [json.loads(s)[0] for s in (bins / "requests").read_text().splitlines()]
+        self.assertEqual(requests, ["codex"] * 6)  # One same-worker context retry.
+
+    def test_automatic_server_backup_is_confined_to_configured_models(self):
+        self.server.limits = {"personal": (429, "rate_limit_exceeded")}
+        master, proc, prompt = self.interactive()
+        self.assertIn("auto backup → coder", prompt())
+        self.assertIn("ok ✓", prompt("keep server context local"))
+        self.assertEqual([p[1]["model"] for p in self.server.calls], ["personal", "coder"])
+        self.assertNotIn("Keep this local", str(self.server.calls))
+        self.quit(master, proc)
+        self.env.pop("TOTEMCODE_AGENTS")
+        master, proc, prompt = self.interactive()
+        self.assertNotIn("auto backup →", prompt())
+        self.assertIn("No switch made", prompt("no server alternative"))
+        self.quit(master, proc)
+        self.assertEqual(len(self.server.calls), 3)
+
+    def test_auto_backup_respects_saved_off_with_model_in_shell(self):
+        self.env["HOME"] = str(self.root.parent)
+        self.server.limits = {"personal": (429, "rate_limit_exceeded")}
+        master, proc, prompt = self.interactive()
+        self.assertIn("auto backup", prompt())
+        prompt("/backup off")
+        prompt("/default")
+        self.quit(master, proc)
+        for args in ([], ["--model", "personal"]):
+            master, proc, prompt = self.interactive(*args)
+            self.assertNotIn("auto backup", prompt())
+            self.assertIn("No switch made", prompt("stay here"))
+            self.quit(master, proc)
+        master, proc, prompt = self.interactive("--backup", "auto")
+        self.assertIn("auto backup", prompt())
+        self.assertIn("ok ✓", prompt("override once"))
+        self.quit(master, proc)
+        self.assertEqual([p[1]["model"] for p in self.server.calls], ["personal"] * 3 + ["coder"])
+
+    def test_auto_backup_handles_early_provider_errors_only(self):
+        quota = 'data: {"error":{"code":429}}\n\n'
+        self.server.streams = {
+            "early": quota,
+            "late": 'data: {"choices":[{"delta":{"content":"partial"}}]}\n\n' + quota,
+            "mixed": 'data: {"choices":[{"delta":{"content":"partial"}}],"error":{"code":429}}\n\n',
+            "auth": 'data: {"error":{"code":401,"message":"quota exceeded"}}\n\n',
+        }
+        self.server.limits = {"json": (200, "insufficient_quota")}
+        for model in ["early", "json", "late", "mixed", "auth"]:
+            switch = model in ("early", "json")
+            self.server.calls.clear()
+            self.run_cli("--model", model, "--backup", "auto", "hello", success=switch)
+            expected = [model, "coder"] if switch else [model]
+            self.assertEqual([c[1]["model"] for c in self.server.calls], expected)
+
+    @unittest.skipUnless(sys.platform == "darwin", "macOS verifier")
+    def test_auto_repair_switch_keeps_the_private_guard_local(self):
+        bins = self.mock_native_pair()
+        (bins / "codex.mode").write_text("quota")
+        (self.root / "maths.py").write_text("def add(left,right):return left - right\n")
+        (self.root / "test.py").write_text("from maths import add\nassert add(2,3)==5\n")
+        (self.root / "private.py").write_text("from maths import add\nassert add(872,5)==877\n")
+        master, proc, prompt = self.interactive(
+            "--file", "maths.py", "--test", "test.py", "--guard", "private.py"
+        )
+        prompt()
+        result = prompt("/solve Fix addition")
+        self.assertIn("usage limit", result)
+        self.assertIn("left + right", result)
+        calls = (bins / "requests").read_text()
+        self.assertNotIn("872", calls)
+        self.assertNotIn("private.py", calls)
+        self.assertEqual([json.loads(s)[0] for s in calls.splitlines()], ["codex", "claude"])
+        self.assertIn("left - right", (self.root / "maths.py").read_text())
+        self.quit(master, proc)
 
     def test_aws_connects_only_on_route_reuses_and_closes(self):
         self.env["HOME"] = str(self.root.parent)
@@ -1443,8 +1632,8 @@ print("adapter OK")
         )
         exe.chmod(0o700)
         master, proc, prompt = self.interactive()
-        self.assertIn("1  Claude Code", prompt())
-        self.assertIn("Claude Code", prompt("1"))
+        self.assertIn("Claude Code", prompt())
+        self.assertIn("Claude Code", prompt("/status"))
         self.quit(master, proc)
         self.assertEqual(
             self.run_cli("--model", "cli:claude:sonnet", "fixture task"), "adapter OK\n"
@@ -1921,14 +2110,22 @@ else:
             exe.chmod(0o700)
         master, proc, prompt = self.interactive(columns=99)
         start = prompt()
-        self.assertIn("Choose a model", start)
-        self.assertIn("\x1b[7m 1 ", start)
-        self.assertIn("Claude Code", start)
-        self.assertIn("Browse server models", start)
+        self.assertNotIn("Choose a model", start)
+        self.assertIn("Codex CLI  ·  solo  ·  balanced", start)
+        self.assertIn("auto backup → Claude Code", start)
+        self.assertIn("/settings", start)
+        self.assertIn("What should we build?", start)
         self.assertNotIn("╭", start)
         self.assertNotIn("/context", start)
         self.assertNotIn("\x1b[3J", start)
         self.assertIn("\x1b[H", start)
+        menu = prompt("/settings")
+        self.assertIn("Turn backup off", menu)
+        self.assertIn("Save as default", menu)
+        menu = prompt("1")
+        self.assertIn("Choose a model", menu)
+        self.assertIn("\x1b[7m 1 ", menu)
+        self.assertIn("Browse server models", menu)
         retry = prompt("9")
         self.assertIn("Choose a listed number", retry)
         self.assertIn("Choose a model", retry)
@@ -1946,7 +2143,7 @@ else:
         start = prompt()
         self.assertNotIn("Choose a model", start)
         self.assertIn("Claude Code", start)
-        self.assertIn("/ commands", start)
+        self.assertIn("auto backup → Codex CLI", start)
         self.assertIn("Claude Code", prompt("/sta\t"))
         self.assertIn("Claude Code", prompt("\x1b[A"))
         self.quit(master, proc)
@@ -1961,7 +2158,8 @@ else:
         exe.chmod(0o700)
         master, proc, prompt = self.interactive(columns=38)
         self.assertIn("TotemCLI", prompt())
-        os.write(master, b"\x1b[A")
+        self.assertIn("Choose a model", prompt("/model"))
+        os.write(master, b"\x1b[B")
         self.assertIn("\x1b[7m 2 ", prompt())
         self.assertFalse(self.server.calls)
         os.write(master, b"\r")
@@ -2014,8 +2212,8 @@ else:
         adapter.chmod(0o700)
         self.env["PATH"] = str(self.root.parent)
         master, proc, prompt = self.interactive()
-        self.assertIn("Type 1", prompt())
-        self.assertIn("Codex CLI", prompt("1"))
+        self.assertIn("Codex CLI", prompt())
+        self.assertIn("Codex CLI", prompt("/status"))
         self.assertIn("codex", prompt("/sta\t"))
         self.assertIn("Codex CLI", prompt("\x1b[A"))
         self.assertEqual(self.server.calls, [])
@@ -2039,7 +2237,9 @@ else:
         self.quit(master, proc)
         self.env["TOTEMCODE_BASE_URL"] += "/different"
         master, proc, prompt = self.interactive()
-        self.assertIn("choose a model", prompt())
+        fresh = prompt()
+        self.assertIn("Codex CLI", fresh)
+        self.assertNotIn("local-model", fresh)
         prompt("/default clear")
         self.assertFalse(pref.exists())
         self.quit(master, proc)

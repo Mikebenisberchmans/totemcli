@@ -16,7 +16,7 @@ The latency test measures startup, a saved session's `/status` command and a syn
 
 ## Desktop and image checks
 
-`python3 tests/desktop.py` is an optional macOS test for the debug build. Set `TC_BUILD=release` for the optimized binary. It compiles a disposable window with Swift, binds to its PID and uses a loopback worker. It needs Accessibility and checks screenshots only if Screen Recording is already available. The test covers scope, secure fields, stale snapshots, manual approval and single-use actions. Normal CI tests the read-only MCP boundary without touching any real window.
+`python3 tests/desktop.py` is an optional macOS test for the debug build. Set `TC_BUILD=release` for the optimized binary. It compiles a disposable window with Swift and binds to its PID. A loopback worker and simulated Codex and Claude executables propose actions against that window. The test needs Accessibility and checks screenshots only if Screen Recording is already available. It covers scope, secure fields, stale snapshots, manual approval, single-use actions and blocking automatic handoff of desktop data. Normal CI tests the read-only MCP boundary without touching any real window.
 
 For a vision adapter, paste a synthetic image with Ctrl+V. Confirm its label, clear it with Esc twice, paste again and submit a question. Use only synthetic images with live providers. A successful transport test alone does not establish the chosen model’s vision capabilities.
 

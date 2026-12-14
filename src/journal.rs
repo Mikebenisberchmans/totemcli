@@ -19,6 +19,8 @@ pub struct State {
     pub model: String,
     #[serde(default)]
     pub settings: crate::continuity::Settings,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub exhausted: Vec<String>,
     pub file: Option<String>,
     #[serde(default)]
     pub added: Vec<String>,

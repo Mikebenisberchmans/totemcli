@@ -144,6 +144,10 @@ pub struct Desktop {
 }
 
 impl Desktop {
+    pub fn attached(&self) -> bool {
+        self.app.is_some()
+    }
+
     fn app(&self) -> Result<&App> {
         self.app.as_ref().context("Use /computer use APP first.")
     }

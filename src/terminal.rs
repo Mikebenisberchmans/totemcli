@@ -120,26 +120,76 @@ impl Session {
     }
 
     fn model_label(&self) -> &str {
-        let model = self.state.model.as_str();
-        match Adapter::from_model(model) {
-            Some(adapter) if model == adapter.id() => adapter.label(),
-            _ => model,
-        }
+        Adapter::display(&self.state.model)
     }
 
     fn summary(&self) -> String {
         if self.state.model.is_empty() {
             return String::new();
         }
-        format!(
-            "{}  ·  {}  ·  {}",
-            clean(self.model_label()),
+        let model = clean(self.model_label());
+        let mut label = format!(
+            "{model}  ·  {}  ·  {}",
             clean(self.agent_label()),
             self.state.settings.window.name(),
-        )
+        );
+        if let Some(target) = self.backup_target() {
+            let next = clean(Adapter::display(target));
+            let mode = if self.state.settings.auto_backup {
+                "auto backup"
+            } else {
+                "backup"
+            };
+            if totemcli::columns() < 72 {
+                return format!("{model} · backup {next}");
+            }
+            label.push_str(&format!("  ·  {mode} → {next}"));
+        }
+        label
     }
 
-    fn welcome(&mut self, decorated: bool) -> composer::Picker {
+    fn menu(&self, line: &str) -> Option<composer::Picker> {
+        let mut menu = match line {
+            "/model" if !Adapter::installed().is_empty() => {
+                let mut menu = composer::Picker::new("Choose a model");
+                for adapter in Adapter::installed() {
+                    menu.add(adapter.label(), format!("/model {}", adapter.id()));
+                }
+                menu.add("Browse server models", "/models");
+                menu
+            }
+            "/settings" => {
+                let mut menu = composer::Picker::new("Settings");
+                menu.add(format!("Model    {}", clean(self.model_label())), "/model");
+                if self.agent_label() == "solo" {
+                    menu.add("Use automatic routing", "/agent auto");
+                } else {
+                    menu.add("Use Solo", "/agent solo");
+                }
+                let next = match self.state.settings.window {
+                    crate::Window::Lean => "balanced",
+                    crate::Window::Balanced => "deep",
+                    crate::Window::Deep => "lean",
+                };
+                menu.add(
+                    format!("Switch to {next} context"),
+                    format!("/context {next}"),
+                );
+                if self.state.settings.auto_backup || !self.state.settings.backup.is_empty() {
+                    menu.add("Turn backup off", "/backup off");
+                } else {
+                    menu.add("Use automatic backup", "/backup auto");
+                }
+                menu.add("Save as default", "/default");
+                menu
+            }
+            _ => return None,
+        };
+        menu.add("Back", "");
+        Some(menu)
+    }
+
+    fn welcome(&self, decorated: bool) {
         let columns = totemcli::columns();
         let project = env::var_os("HOME")
             .and_then(|home| self.root.strip_prefix(home).ok())
@@ -154,20 +204,8 @@ impl Session {
             "{}",
             totemcli::header(columns, &clean(&project.to_string_lossy()), decorated)
         );
-        let mut picker = composer::Picker::default();
         if self.state.model.is_empty() {
-            if decorated {
-                picker.labels = self.local_choices();
-                if !picker.labels.is_empty() {
-                    picker.labels.push("Browse server models");
-                }
-            } else {
-                println!("  /model  choose a model");
-                self.show_local_choices();
-                if !self.choices.is_empty() {
-                    println!("  Type 1 to select the first model");
-                }
-            }
+            println!("  No active model · use /model to browse or /model NAME to choose a model");
         } else if !decorated {
             println!("  {}", self.summary());
         }
@@ -190,7 +228,6 @@ impl Session {
             println!("  /help  commands    Ctrl+C  exit");
         }
         println!();
-        picker
     }
 
     pub fn status(&self) {
@@ -235,12 +272,10 @@ impl Session {
         } else if self.provider.router.is_some() {
             println!("  External router configured for @auto");
         }
+        println!("  Backup {}", self.backup_label());
         self.selection();
     }
     fn selection(&self) {
-        if !self.state.settings.backup.is_empty() {
-            println!("  On limit → {}", clean(&self.state.settings.backup));
-        }
         for path in &self.state.added {
             println!("  editable · {}", clean(path));
         }
@@ -279,21 +314,11 @@ impl Session {
     }
 
     // Listing local commands must not execute them or contact a provider.
-    fn local_choices(&mut self) -> Vec<&'static str> {
-        self.choices.clear();
-        let mut labels = Vec::new();
-        for adapter in Adapter::ALL {
-            if adapter.executable().is_some() {
-                self.choices.push(adapter.id().into());
-                labels.push(adapter.label());
-            }
-        }
-        labels
-    }
-
     fn show_local_choices(&mut self) {
-        for (i, label) in self.local_choices().iter().enumerate() {
-            println!("  {}  {label}", i + 1);
+        self.choices.clear();
+        for adapter in Adapter::installed() {
+            self.choices.push(adapter.id().to_owned());
+            println!("  {}  {}", self.choices.len(), adapter.label());
         }
     }
 
@@ -368,22 +393,13 @@ impl Session {
 pub async fn run(mut session: Session) -> Result<()> {
     session.interactive = true;
     let decorated = totemcli::styled() && totemcli::columns() >= 32;
-    let picker = session.welcome(decorated);
+    session.welcome(decorated);
     if crate::workspace::recovery::pending(&session.root) {
         println!("  Interrupted multi-file write · /recover to inspect · no changes replayed");
     }
     let draft = images::Draft::default();
     let mut editor = editor(&session, &draft, decorated)?;
     let arrows = [KeyCode::Up, KeyCode::Down];
-    if !picker.labels.is_empty() {
-        for key in arrows {
-            editor.bind_sequence(
-                KeyEvent(key, Modifiers::NONE),
-                EventHandler::Conditional(Box::new(picker.arrow(key == KeyCode::Down))),
-            );
-        }
-        editor.helper_mut().unwrap().picker = Some(picker);
-    }
     let mut initial = String::new();
     let mut desktop = crate::computer::Desktop::default();
     loop {
@@ -399,6 +415,7 @@ pub async fn run(mut session: Session) -> Result<()> {
             Err(ReadlineError::Eof | ReadlineError::Interrupted) => break,
             Err(err) => return Err(err.into()),
         };
+        let mut from_menu = false;
         let helper = editor.helper_mut().unwrap();
         helper.just_selected = false;
         if let Some(picker) = &helper.picker {
@@ -407,16 +424,14 @@ pub async fn run(mut session: Session) -> Result<()> {
             }
             if raw.bytes().all(|c| c.is_ascii_digit()) {
                 let n = raw.parse::<usize>().unwrap_or(0);
-                if !(1..=picker.labels.len()).contains(&n) {
-                    eprintln!("  Choose a listed number or use /model NAME.");
+                let Some((_, action)) = n.checked_sub(1).and_then(|i| picker.items.get(i)) else {
+                    eprintln!("  Choose a listed number.");
                     continue;
-                }
+                };
                 print!("\x1b[1A\r\x1b[2K");
-                if n == picker.labels.len() {
-                    raw = "/model".to_owned();
-                } else {
-                    helper.just_selected = true;
-                }
+                raw.clone_from(action);
+                helper.just_selected = raw.starts_with("/model ");
+                from_menu = true;
             }
             helper.picker = None;
             for key in arrows {
@@ -433,6 +448,20 @@ pub async fn run(mut session: Session) -> Result<()> {
         };
         let line = raw.trim();
         let (action, arg) = split(line);
+        if decorated
+            && attachments.is_empty()
+            && let Some(picker) = session.menu(line)
+        {
+            session.choices.clear();
+            for key in arrows {
+                editor.bind_sequence(
+                    KeyEvent(key, Modifiers::NONE),
+                    EventHandler::Conditional(Box::new(picker.arrow(key == KeyCode::Down))),
+                );
+            }
+            editor.helper_mut().unwrap().picker = Some(picker);
+            continue;
+        }
         if action == "/computer" && attachments.is_empty() {
             tokio::select! {
                 _=tokio::signal::ctrl_c()=>eprintln!("  Desktop request interrupted."),
@@ -496,6 +525,7 @@ pub async fn run(mut session: Session) -> Result<()> {
             && raw.len() <= 32_000
             && attachments.is_empty()
             && !menu_choice
+            && !from_menu
         {
             editor.add_history_entry(raw.as_str())?;
         }
@@ -554,6 +584,7 @@ pub async fn run(mut session: Session) -> Result<()> {
         }
         let started = Instant::now();
         session.images = attachments;
+        let desktop_model = desktop.attached().then(|| session.state.model.clone());
         let outcome = tokio::select! {
             _=tokio::signal::ctrl_c()=> {
                 eprintln!("\n  Interrupted locally. Remote execution may continue.");
@@ -562,6 +593,10 @@ pub async fn run(mut session: Session) -> Result<()> {
             result=session.command(line)=>Some(result),
         };
         session.images.clear();
+        if desktop_model.is_some_and(|model| model != session.state.model) {
+            desktop = crate::computer::Desktop::default();
+            eprintln!("  Model changed · desktop detached. Use /computer use APP to reconnect.");
+        }
         if turn
             || (action == "/check" && arg == "pending")
             || (settings && matches!(outcome, Some(Ok(()))))

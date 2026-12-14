@@ -130,7 +130,11 @@ pub fn welcome(columns: usize) -> String {
     let mut text = header(columns, "~/workspace", rich);
     if rich {
         let line = rule(columns);
-        let status = footer(columns, "Codex CLI  ·  solo  ·  balanced", "/ commands");
+        let status = footer(
+            columns,
+            "Codex CLI  ·  solo  ·  balanced  ·  auto backup → Claude Code",
+            "/settings",
+        );
         text.push_str(&format!(
             "\n\x1b[2m{line}\x1b[0m\n  ❯ \x1b[2m{PLACEHOLDER}\n{line}\n{status}\x1b[0m\n"
         ));
@@ -151,7 +155,7 @@ mod tests {
                 .replace("\x1b[0m", "");
             assert_eq!(screen.contains(MARK[0]), cols >= 50);
             for line in screen.lines().chain(
-                [rule(cols), footer(cols, &name, "/ commands")]
+                [rule(cols), footer(cols, &name, "/settings")]
                     .iter()
                     .map(String::as_str),
             ) {
@@ -169,7 +173,7 @@ mod tests {
         );
         assert_eq!(fit("界界", 0), "");
         assert_eq!(fit("界界", 2), "…");
-        assert!(footer(99, "Codex CLI", "/ commands").ends_with("/ commands"));
+        assert!(footer(99, "Codex CLI", "/settings").ends_with("/settings"));
         assert_eq!(folder("~/Documents/long/path/project", 14), "…/project");
     }
 }

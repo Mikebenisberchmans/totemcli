@@ -16,11 +16,23 @@ use totemcli::{PLACEHOLDER, columns, fit, footer, rule};
 
 #[derive(Default)]
 pub(super) struct Picker {
-    pub labels: Vec<&'static str>,
+    title: &'static str,
+    pub items: Vec<(String, String)>,
     focus: Arc<AtomicUsize>,
 }
 
 impl Picker {
+    pub fn new(title: &'static str) -> Self {
+        Self {
+            title,
+            ..Self::default()
+        }
+    }
+
+    pub fn add(&mut self, label: impl Into<String>, action: impl Into<String>) {
+        self.items.push((label.into(), action.into()));
+    }
+
     pub fn current(&self) -> usize {
         self.focus.load(Ordering::Relaxed)
     }
@@ -28,7 +40,7 @@ impl Picker {
     pub fn arrow(&self, down: bool) -> impl ConditionalEventHandler + 'static {
         Arrow {
             focus: self.focus.clone(),
-            count: self.labels.len(),
+            count: self.items.len(),
             down,
         }
     }
@@ -39,14 +51,15 @@ impl Picker {
         } else {
             line.parse::<usize>().ok()?.checked_sub(1)?
         };
-        self.labels.get(active)?;
+        self.items.get(active)?;
         let mut text = String::new();
         if line.is_empty() {
-            text.push_str("\x1b[2mChoose a model\x1b[0m");
+            write!(text, "\x1b[2m{}\x1b[0m", self.title).unwrap();
         }
         text.push('\n');
-        for (i, label) in self.labels.iter().enumerate() {
+        for (i, (label, _)) in self.items.iter().enumerate() {
             let key = i + 1;
+            let label = fit(label, width.saturating_sub(10));
             if i == active {
                 write!(text, "\n  › \x1b[7m {key} \x1b[0m  \x1b[1m{label}\x1b[0m").unwrap();
             } else {
@@ -108,7 +121,11 @@ impl Hinter for Shortcuts {
             return None;
         }
         let mut text = String::new();
-        let mut action = "/ commands";
+        let mut action = if line.is_empty() {
+            "/settings"
+        } else {
+            "Enter send"
+        };
         if line.is_empty() {
             let placeholder = if self.status.is_empty() {
                 "/model to choose a model"

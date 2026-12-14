@@ -1,4 +1,5 @@
 //! Only explicit, built-in adapters can start a local CLI. No shell commands.
+use crate::continuity::Limit;
 use anyhow::{Context, Result, ensure};
 use serde_json::Value;
 use std::{env, path::PathBuf, process::Stdio};
@@ -89,6 +90,53 @@ async fn diagnostic_tail(mut pipe: tokio::process::ChildStderr) -> std::io::Resu
     }
 }
 
+// Some adapters put a terminal quota notice on stdout. A partial answer or
+// successful response is never evidence of a limit, even if it quotes one.
+fn failed_limit(stdout: &str, stderr: &[u8]) -> Option<Limit> {
+    fn notice(line: &str) -> bool {
+        [
+            "ERROR:",
+            "Error:",
+            "API Error:",
+            "You've hit",
+            "You’ve hit",
+            "You have reached your usage limit",
+            "Claude usage limit reached",
+            "You're out of extra usage",
+            "You’re out of extra usage",
+        ]
+        .iter()
+        .any(|p| line.starts_with(p))
+    }
+    let stderr = String::from_utf8_lossy(stderr);
+    let line = if stdout.trim().is_empty() {
+        // Earlier retries can contain a different error than the terminal one.
+        stderr
+            .lines()
+            .rev()
+            .take(6)
+            .map(str::trim)
+            .find(|line| notice(line))?
+    } else {
+        let line = stdout.trim();
+        if line.lines().count() != 1 || !notice(line) {
+            return None;
+        }
+        line
+    };
+    if let Some(code) = line
+        .strip_prefix("API Error: ")
+        .and_then(|tail| tail.split_whitespace().next())
+    {
+        match code {
+            "429" => return Some(Limit::Usage),
+            "401" | "403" => return None,
+            _ => {}
+        }
+    }
+    Limit::classify(line)
+}
+
 // An installed CLI may be a launcher which starts another process. Stop
 // the worker's group on cancellation while the leader is still ours to reap.
 pub(crate) struct Worker(pub(crate) tokio::process::Child);
@@ -117,6 +165,24 @@ pub enum Adapter {
 
 impl Adapter {
     pub const ALL: [Self; 2] = [Self::Codex, Self::Claude];
+
+    // Discover once without running either program. run() checks again before launch.
+    pub fn installed() -> &'static [Self] {
+        static LOCAL: std::sync::LazyLock<Vec<Adapter>> = std::sync::LazyLock::new(|| {
+            Adapter::ALL
+                .into_iter()
+                .filter(|a| a.executable().is_some())
+                .collect()
+        });
+        &LOCAL
+    }
+
+    pub fn display(model: &str) -> &str {
+        match Self::from_model(model) {
+            Some(adapter) if model == adapter.id() => adapter.label(),
+            _ => model,
+        }
+    }
 
     pub fn id(self) -> &'static str {
         match self {
@@ -279,18 +345,8 @@ impl Adapter {
             async { Ok(diagnostic_tail(child.stderr.take().unwrap()).await?) }
         )?;
         let status = child.wait().await?;
-        if !status.success()
-            && text.trim().is_empty()
-            && let Some(limit) = String::from_utf8_lossy(&stderr)
-                .lines()
-                .rev()
-                .take(6)
-                .filter(|line| {
-                    line.trim_start().starts_with("ERROR:")
-                        || line.trim_start().starts_with("Error:")
-                        || line.trim_start().starts_with("You've hit")
-                })
-                .find_map(crate::continuity::Limit::classify)
+        if matches!(status.code(), Some(1..=125))
+            && let Some(limit) = failed_limit(&text, &stderr)
         {
             return Err(anyhow::Error::new(limit)
                 .context(format!("{label} · {} · {limit}", describe(model))));

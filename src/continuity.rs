@@ -1,4 +1,4 @@
-//! Local context budgets and a single, explicitly authorized model handoff.
+//! Local context budgets and at most one handoff per turn.
 use crate::{
     Session, State, native,
     provider::{Agent, clean},
@@ -47,6 +47,7 @@ impl Window {
 pub struct Settings {
     pub agent: String,
     pub backup: String,
+    pub auto_backup: bool,
     pub window: Window,
 }
 
@@ -200,7 +201,7 @@ pub enum Limit {
 impl fmt::Display for Limit {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match self {
-            Self::Usage => "Worker is rate limited or out of quota. Wait or select /backup MODEL.",
+            Self::Usage => "Worker is rate limited or out of quota. No switch made. Use /backup to check availability.",
             Self::Context => "Context limit reached. Try /compact or attach fewer files.",
         })
     }
@@ -227,12 +228,15 @@ impl Limit {
         } else if [
             "usage_limit_reached",
             "rate_limit_exceeded",
+            "rate_limit_error",
             "insufficient_quota",
             "rate limit reached",
             "rate limit exceeded",
             "usage limit reached",
             "hit your usage limit",
             "you've hit your limit",
+            "you’ve hit your limit",
+            "reached your usage limit",
             "quota exceeded",
             "out of extra usage",
         ]
@@ -279,7 +283,7 @@ impl Turn {
         // starts as Solo, including on the second repair attempt.
         let mut plain = None;
         if let Some(a) = agent
-            && (!self.fixed || self.model(primary) == primary)
+            && self.model(primary) == primary
         {
             let system = &mut messages[0]["content"];
             let original = system.take();
@@ -305,9 +309,12 @@ impl Turn {
         if !self.enabled || self.next.is_some() || !session.images.is_empty() {
             return Err(error);
         }
-        let backup = &session.state.settings.backup;
-        let destination = if !backup.is_empty() && backup != primary {
-            backup.as_str()
+        let backup = session.backup_target();
+        let destination = if let Some(backup) = backup
+            && backup != primary
+            && (limit == Limit::Usage || !session.state.settings.auto_backup)
+        {
+            backup
         } else if limit == Limit::Context && messages.len() > 2 {
             primary
         } else {
@@ -322,8 +329,7 @@ impl Turn {
                 .context("Missing worker request")?,
         )?;
         session.state.context(&mut data, true, true);
-        if self.fixed
-            && destination != primary
+        if destination != primary
             && let Some(original) = plain
         {
             messages[0]["content"] = original;
@@ -353,7 +359,14 @@ impl Turn {
         if let Some(next) = self.next {
             state.history.clear();
             if next != state.model {
-                state.model = next;
+                let previous = std::mem::replace(&mut state.model, next);
+                if state.settings.auto_backup {
+                    let key = native::Adapter::from_model(&previous)
+                        .map_or(previous, |adapter| adapter.id().to_owned());
+                    if !state.exhausted.contains(&key) {
+                        state.exhausted.push(key);
+                    }
+                }
                 state.settings.backup.clear();
                 if self.fixed {
                     state.settings.agent.clear();
@@ -368,6 +381,58 @@ impl Turn {
 }
 
 impl Session {
+    pub fn configure_backup(&mut self, choice: &str) -> Result<()> {
+        let model = match choice {
+            "auto" | "off" => String::new(),
+            _ => self.backup_model(choice)?,
+        };
+        self.state.settings.backup = model;
+        self.state.settings.auto_backup = choice == "auto";
+        self.state.exhausted.clear();
+        Ok(())
+    }
+
+    pub fn backup_target(&self) -> Option<&str> {
+        let state = &self.state;
+        if !state.settings.auto_backup {
+            return (!state.settings.backup.is_empty()).then_some(&state.settings.backup);
+        }
+        let available = |name: &str| !state.exhausted.iter().any(|previous| previous == name);
+        if let Some(active) = native::Adapter::from_model(&state.model) {
+            return native::Adapter::installed()
+                .iter()
+                .find(|other| other.id() != active.id() && available(other.id()))
+                .map(|other| other.id());
+        }
+        // Keep server workloads on their configured endpoint. Never enumerate
+        // the server, guess a model ID, or copy a local server task to a CLI.
+        if state.model.is_empty() {
+            return None;
+        }
+        self.profiles
+            .iter()
+            .map(|p| p.model.as_str())
+            .find(|model| {
+                !model.is_empty()
+                    && *model != state.model
+                    && model.len() <= 512
+                    && model
+                        .chars()
+                        .all(|ch| crate::provider::visible(ch) && !ch.is_whitespace())
+                    && native::Adapter::from_model(model).is_none()
+                    && available(model)
+            })
+    }
+
+    pub fn backup_label(&self) -> String {
+        match (self.state.settings.auto_backup, self.backup_target()) {
+            (true, Some(model)) => format!("auto → {}", clean(native::Adapter::display(model))),
+            (true, None) => "auto · no available alternative".into(),
+            (false, Some(model)) => clean(native::Adapter::display(model)).into_owned(),
+            (false, None) => "off".into(),
+        }
+    }
+
     pub fn choose_agent(&mut self, value: &str) -> Result<()> {
         let agent = value.trim_start_matches('@');
         ensure!(
@@ -446,10 +511,10 @@ impl Session {
             state.inputs.len(),
             state.guards.len()
         );
-        if !state.settings.backup.is_empty() {
+        if let Some(backup) = self.backup_target() {
             println!(
                 "  On a limit → {} · task, goal, decisions and inputs · no transcript",
-                clean(&state.settings.backup)
+                clean(backup)
             );
         }
     }

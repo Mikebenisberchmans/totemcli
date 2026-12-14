@@ -25,7 +25,7 @@ use workspace::{Proposal, Source};
 const HELP: &str = "\
 TotemCLI    totemcli [--model NAME] [--file PATH] [--edit | --solve] [PROMPT]
   --agent NAME     Set the default profile for this run · solo, auto or a name
-  --backup MODEL   Allow one worker switch on a usage or context limit
+  --backup MODE    auto, off or a specific backup model (scripts default to off)
   --context MODE   Keep lean, balanced or deep chat history
   --computer MODE  macOS desktop · doctor, apps, state APP or mcp --app APP
   --plan TASK      Preview tracked source, regression and supporting files as JSON
@@ -48,13 +48,14 @@ TotemCLI    totemcli [--model NAME] [--file PATH] [--edit | --solve] [PROMPT]
   --resume NAME    Reopen a session. Add --diff to print a saved proposal
   --recover        Inspect an interrupted multi-file apply in this directory
 
+  /settings        View or change model, agent, context and automatic backup
   /model [NAME]    Choose a local CLI or server model by name or list number
   /image PATH      Attach a PNG or JPEG to the next message
   /paste           Paste an image from the clipboard · Ctrl+V in a draft
   /computer        Inspect an app or review a proposed desktop action
   /agent [NAME]    Select solo, auto or a profile for ordinary requests
   /default [NAME]  Save the active setup or select and save an agent · clear resets
-  /backup MODEL    Switch once on a limit · off disables · /default saves
+  /backup [MODE]   Check backup · auto, off, MODEL or @profile · /default saves
   /context [MODE]  Show memory use or choose lean, balanced or deep
   /compact         Keep the goal, recent instruction and one short exchange
   /switch MODEL    Carry compact context to a different worker
@@ -420,17 +421,17 @@ impl Session {
                 println!("  /default to save for future sessions");
             }
             "/backup" => {
-                if arg == "off" {
-                    self.state.settings.backup.clear();
-                } else if !arg.is_empty() {
-                    self.state.settings.backup = self.backup_model(arg)?;
+                if !arg.is_empty() {
+                    self.configure_backup(arg)?;
                 }
-                if self.state.settings.backup.is_empty() {
-                    println!("  Backup off · /backup MODEL or /backup @profile");
+                println!("  Backup {}", self.backup_label());
+                if self.backup_target().is_some() {
+                    println!(
+                        "  On a usage limit, the other model may receive the task, decisions and selected inputs. Its account may be charged. /backup off disables switching."
+                    );
                 } else {
                     println!(
-                        "  On a worker limit → {} · may share task, goal, decisions, recent instruction and selected inputs. Additional usage may incur charges. /backup off to disable.",
-                        clean(&self.state.settings.backup)
+                        "  /backup auto to rediscover alternatives · /backup MODEL to specify one"
                     );
                 }
             }
@@ -528,6 +529,10 @@ impl Session {
                 self.status();
             }
             "/help" => println!("{HELP}"),
+            "/settings" => {
+                self.status();
+                println!("  /model    /agent    /context    /backup auto|off    /default to save");
+            }
             "/status" => self.status(),
             "/model" | "/models" if arg.is_empty() => self.list_models().await,
             "/model" => self.set_model(arg)?,
@@ -546,11 +551,7 @@ impl Session {
                         clean(&self.state.model),
                         self.agent_label(),
                         self.state.settings.window.name(),
-                        if self.state.settings.backup.is_empty() {
-                            "off"
-                        } else {
-                            &self.state.settings.backup
-                        }
+                        self.backup_label()
                     );
                 }
             }
@@ -1264,23 +1265,36 @@ fn main() -> Result<()> {
         && io::stdout().is_terminal();
     if interactive {
         totemcli::start_page();
+        // Only new terminal sessions get automatic defaults. A resume restores
+        // its exact policy, and scripted jobs require an explicit --backup.
+        session.state.settings.auto_backup = !resuming;
+    }
+    if interactive && !resuming && env::var_os("HOME").is_some() {
+        let scope = journal::preference_scope(&session.provider, &session.profiles)?;
+        match journal::default_model(&session.provider.base, &scope) {
+            Ok(Some((model, settings, fallback_solo)))
+                if !explicit_model && session.state.model.is_empty() =>
+            {
+                session.state.model = model;
+                session.state.settings = settings;
+                session.state.fallback_solo |= fallback_solo;
+            }
+            // Repeating a model via the shell must not undo a saved opt-out.
+            Ok(Some((model, settings, _))) if session.state.model == model => {
+                session.state.settings.auto_backup = settings.auto_backup;
+                session.state.settings.backup = settings.backup;
+            }
+            Ok(_) => {}
+            Err(e) => eprintln!("  Ignoring saved model · {e}"),
+        }
     }
     if interactive
         && !resuming
         && !explicit_model
         && session.state.model.is_empty()
-        && env::var_os("HOME").is_some()
+        && let Some(first) = native::Adapter::installed().first()
     {
-        let scope = journal::preference_scope(&session.provider, &session.profiles)?;
-        match journal::default_model(&session.provider.base, &scope) {
-            Ok(Some((model, settings, fallback_solo))) => {
-                session.state.model = model;
-                session.state.settings = settings;
-                session.state.fallback_solo |= fallback_solo;
-            }
-            Ok(None) => {}
-            Err(e) => eprintln!("  Ignoring saved model · {e}"),
-        }
+        session.state.model = first.id().to_owned();
     }
     if let Some(agent) = agent {
         session.choose_agent(&agent)?;
@@ -1288,11 +1302,7 @@ fn main() -> Result<()> {
     session.state.pinned = !goal.is_empty();
     session.state.goal = goal;
     if let Some(backup) = backup {
-        session.state.settings.backup = if backup == "off" {
-            String::new()
-        } else {
-            session.backup_model(&backup)?
-        };
+        session.configure_backup(&backup)?;
     }
     if let Some(window) = window {
         session.state.settings.window = window;

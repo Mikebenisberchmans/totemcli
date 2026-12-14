@@ -14,10 +14,10 @@
   ────────────────────────────────────────────────────────────────────
   ❯ What should we build?
   ────────────────────────────────────────────────────────────────────
-    Codex CLI  ·  solo  ·  balanced                        / commands
+    Codex CLI  ·  solo  ·  balanced  ·  auto backup → Claude Code
 ```
 
-TotemCLI is a Rust coding assistant for one developer. Bring your own model, reproduce a failing test and review the proposed fix in your terminal. You control when to call another agent and when to write a change.
+TotemCLI is a Rust coding assistant for one developer. Bring your own model, reproduce a failing test and review the proposed fix in your terminal. You decide when to write the change.
 
 [Quick start](#quick-start) · [Personal profiles](#personal-profiles) · [Roadmap and measurements](docs/roadmap.md) · [Contributors](CONTRIBUTORS.md) · [MIT license](LICENSE)
 
@@ -34,9 +34,11 @@ TC="$PWD/target/release/totemcli"
 "$TC" --help
 ```
 
-Start `"$TC"`. Use ↑ and ↓ to highlight an installed CLI and press Enter, or type its number and press Enter. Choose **Browse server models** or type `/model` to request the server list. Use `/model NAME` to choose directly. Startup only checks which CLIs are on your PATH. A normal prompt uses one model. Routing and parallel workers are opt-in.
+Start `"$TC"` and type your task. TotemCLI uses your configured or saved model. Otherwise it looks on your PATH for Codex CLI first, then Claude Code. Startup runs neither CLI and makes no model request. Without an installed CLI, use `/models` to browse a server or `/model NAME` to choose directly. Solo runs one worker at a time. Routing and parallel workers are opt-in.
 
-Type `/default` to skip the picker on future launches. The line below the prompt shows the active model, agent and context setting. Type `/` to see matching commands, Tab to complete one or `/help` for the full list. Use `NO_COLOR=1` for a plain numbered menu without the graphic or screen repositioning.
+**Automatic backup is on for fresh interactive setups.** With both CLIs installed, the line below the prompt shows which account can take over on a usage limit. Sign in to each CLI you want to use. A handoff shares the task and selected inputs with that provider and can incur charges. Use `/backup off` before your first request to stay on one account, then `/default` to remember that choice.
+
+Open `/settings` to change the model, routing, context budget or backup. Use ↑ and ↓ and Enter, or type the item's number and press Enter. Use `/default` to save your choices. Type `/` to see matching commands, Tab to complete one or `/help` for the full list. Use `NO_COLOR=1` for plain output and direct commands.
 
 Run `make install` to put `totemcli` in Cargo’s bin directory. Start `totemcli` from the project you want to work in. If you want the shorter `totem` command and it’s free, add `alias totem=totemcli` to your shell profile.
 
@@ -46,7 +48,7 @@ The new command reads existing `~/.totemcode` preferences and sessions. `TOTEMCL
 
 - Select `codex` or `codex:MODEL_ID` for an ephemeral read-only Codex request in an empty temporary directory. Responses are buffered. The CLI uses low reasoning effort and a five-minute deadline. Requests use your account and may incur charges.
 - Select `cli:claude` or `cli:claude:sonnet` to use your installed Claude Code account. TotemCLI requests restricted safe mode, no tools, no MCP servers and no session persistence. This requires a Claude Code version with these options. Managed organization policies still apply. Requests are buffered with a five-minute deadline and may incur charges. A model named `claude` still uses the HTTP endpoint.
-- For an OpenAI-compatible server, set `TOTEMCLI_BASE_URL` to the API root including `/v1` and `TOTEMCLI_MODEL` to its model ID. The default endpoint is local Ollama at `http://127.0.0.1:11434/v1`. Use `/model` to list HTTP models and `/model NAME` to switch. Supply `TOTEMCLI_API_KEY` through a secret manager if needed and explicitly set the base URL. Use HTTPS outside loopback. HTTP chat supports streaming, with a five-minute read timeout and a 30-minute request limit.
+- For an OpenAI-compatible server, set `TOTEMCLI_BASE_URL` to the API root including `/v1` and `TOTEMCLI_MODEL` to its model ID. The default endpoint is local Ollama at `http://127.0.0.1:11434/v1`. Use `/models` to list HTTP models and `/model NAME` to switch. Supply `TOTEMCLI_API_KEY` through a secret manager if needed and explicitly set the base URL. Use HTTPS outside loopback. HTTP chat supports streaming, with a five-minute read timeout and a 30-minute request limit.
 - Use `/default` to save the active setup, or `/default codex` to select and save an installed CLI directly. `/default clear` removes it. The preference is local and applies to new interactive sessions on the same endpoint. A saved agent, backup or routing policy also requires the same router and profiles. Explicit model flags, environment model settings and resumes take precedence.
 
 ### Switch workers and manage context
@@ -56,15 +58,18 @@ The new command reads existing `~/.totemcode` preferences and sessions. `TOTEMCL
 | `/agent solo` | Send ordinary requests straight to the active model. This is the starting mode. |
 | `/agent review` | Use a named specialist by default. `/agents` shows available names. |
 | `/agent auto` | Route ordinary requests. `/fallback solo` permits a direct worker on an explicit abstention. |
-| `/backup cli:claude` | Authorize one automatic handoff on a recognized usage or context limit. `/backup off` disables it. |
+| `/backup` | See the current backup. Use `/backup auto` to enable automatic selection and reset the list of exhausted accounts, or `/backup off` to disable switching. |
+| `/backup cli:claude` | Specify a particular backup for a usage or context limit. |
 | `/context` | Show chat usage and retained decisions. Choose `lean` (1 exchange, 8 KB), `balanced` (6, 64 KB) or `deep` (24, 160 KB). These are chat budgets in bytes. |
 | `/compact` | Trim to the lean budget once. Keep the goal, decisions, recent instruction and selected files. |
 | `/switch MODEL` | Carry that compact context to a new model. `/model MODEL` changes models with a fresh conversation. |
 | `/default` | Save this combination, including an explicit Solo fallback. Use `--agent`, `--context` and `--backup` for a single run. |
 
-A backup can receive your task, current diff, selected files, visible checks, repair feedback, goal, decisions and latest instruction. It can incur charges on the other account. The raw chat transcript, private profile instructions, guards and images stay out of the handoff. On success the new model stays active in this session and consumes the backup. Saved defaults stay unchanged. A fixed default profile hands off to Solo.
+On a recognized usage or rate limit, automatic backup retries the request **once** with the other installed CLI. For HTTP models it uses the first different HTTP model in your `TOTEMCLI_AGENTS` file on the same endpoint. It never searches the server or moves an HTTP task to a CLI automatically. With no eligible alternative the request stops. Saved setups and resumed sessions retain their backup policy. Scripts require `--backup auto` or a specific backup to enable switching.
 
-An explicit `@name` request, two-worker comparison, image turn or router-selected fixed model stays on its chosen worker. Authentication errors, interrupted replies, timeouts and router errors never trigger a switch. With no backup, a context overflow on a chat with history can trigger one shorter retry on the same model.
+The backup can receive your task, current diff, selected files, visible checks, repair feedback, goal, decisions and latest instruction. The raw chat transcript, private profile instructions, guards and images stay out of the handoff. After a successful switch, the new model stays active for the session. Automatic selection skips the exhausted account on later turns. Saved defaults stay unchanged. A fixed default profile hands off to Solo.
+
+An explicit `@name` request, two-worker comparison, image turn, desktop request or router-selected fixed model stays on its chosen worker. Authentication errors, interrupted replies, timeouts and router errors never trigger a switch. In automatic mode a context overflow with history can trigger one shorter retry on the same model.
 
 ### Keyboard and images
 
@@ -74,6 +79,8 @@ An explicit `@name` request, two-worker comparison, image turn or router-selecte
 - Images go to a single selected worker for this task, including any repair retry. Choose a vision-capable model. The Codex adapter uses temporary files, Claude Code receives a structured input message and HTTP workers receive image URLs containing the image data. Attachments are omitted from history, checkpoints, router requests and automatic handoffs. The model’s text response can still describe the image.
 
 ### Desktop on macOS
+
+Inside TotemCLI, Codex CLI and Claude Code can both propose desktop actions. TotemCLI controls the selected app and asks you to approve each proposal. No global configuration changes to either CLI are needed. Changing models, including an automatic switch during a coding task, detaches the app and clears any pending desktop suggestion.
 
 Run `totemcli --computer doctor` to check Accessibility and Screen Recording without opening a permission dialog. Allow Accessibility for the terminal to inspect and operate controls. Screen Recording is only needed for a screenshot. Start with a test window.
 
@@ -211,7 +218,7 @@ Use the first command once. After exiting, the second prints a pending patch, if
 
 `/memory` shows your session goal, recent instruction and active decisions. The first successful ordinary chat request becomes the goal. The latest instruction follows into repairs even when chat rolls off. Both are limited to 4,096 characters. `/goal TEXT` pins a requirement for all selected workers, including other models.
 
-TotemCLI also recognizes short user directives such as “Always preserve leading zeros” and shows a turn number when it remembers one. This is a local wording heuristic and can miss or misclassify rules. Inspect with `/memory`. Use `/decision TEXT` to add a rule, `/replace 7 TEXT` to revise decision 7 or `/forget 7` to remove it. Edits to remembered rules clear old chat to avoid reintroducing stale text. The list holds 16 rules of up to 512 bytes each. Decisions stay with the active model except during explicit compact handoffs. `/goal clear`, `/close`, `/clear` and changing to a different model with `/model` forget conversation memory.
+TotemCLI also recognizes short user directives such as “Always preserve leading zeros” and shows a turn number when it remembers one. This is a local wording heuristic and can miss or misclassify rules. Inspect with `/memory`. Use `/decision TEXT` to add a rule, `/replace 7 TEXT` to revise decision 7 or `/forget 7` to remove it. Edits to remembered rules clear old chat to avoid reintroducing stale text. The list holds 16 rules of up to 512 bytes each. Decisions carry over during `/switch` and automatic handoffs. `/goal clear`, `/close`, `/clear` and changing to a different model with `/model` forget conversation memory.
 
 Session storage is opt-in. The private `~/.totemcode/NAME.json` checkpoint contains local plaintext, including chat, goals, decisions, selected paths, model, fallback preference, team and any pending proposal with its original source and verification inputs. Keep it private. `/close` clears the conversation, attachment, tests and proposal. `/clear` also resets the team to solo.
 

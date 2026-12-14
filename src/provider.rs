@@ -184,10 +184,7 @@ impl Provider {
             if key == "TOTEMCLI_API_KEY"
                 && matches!(status.as_u16(), 400 | 413 | 422)
                 && let Ok(detail) = serde_json::from_slice::<Value>(&bytes)
-                && let Some(limit) = ["code", "type", "message"]
-                    .into_iter()
-                    .filter_map(|k| detail["error"][k].as_str())
-                    .find_map(Limit::classify)
+                && let Some(limit) = reported_limit(&detail["error"])
             {
                 return Err(limit.into());
             }
@@ -256,6 +253,15 @@ impl Provider {
             return stream_text(r, stream).await;
         }
         let value = read_json(r).await?;
+        if !value["error"].is_null() {
+            if (value["choices"].is_null()
+                || value["choices"].as_array().is_some_and(Vec::is_empty))
+                && let Some(limit) = reported_limit(&value["error"])
+            {
+                return Err(limit.into());
+            }
+            bail!("Provider reported an error");
+        }
         let text = content(&value)?;
         if stream {
             println!("{}", clean(text));
@@ -348,9 +354,8 @@ pub fn direct_agents() -> &'static [Agent] {
         if setting("TOTEMCLI_AGENTS").is_some() {
             return Vec::new();
         }
-        Adapter::ALL
-            .into_iter()
-            .filter(|adapter| adapter.executable().is_some())
+        Adapter::installed()
+            .iter()
             .map(|adapter| Agent {
                 id: adapter.program().into(),
                 name: adapter.label().into(),
@@ -424,6 +429,28 @@ async fn read_json(mut response: Response) -> Result<Value> {
         serde_json::from_slice(&buf).context("Expected JSON from endpoint")
     })
     .await
+}
+
+// Some servers report a limit inside a successful HTTP or event-stream response.
+fn reported_limit(error: &Value) -> Option<Limit> {
+    let code = &error["code"];
+    if [code, &error["type"]].iter().any(|field| {
+        matches!(
+            field.as_str(),
+            Some("authentication_error" | "permission_error" | "invalid_api_key")
+        )
+    }) {
+        return None;
+    }
+    match code.as_u64().or_else(|| code.as_str()?.parse().ok()) {
+        Some(401 | 403) => return None,
+        Some(429) => return Some(Limit::Usage),
+        _ => {}
+    }
+    ["code", "type", "message"]
+        .into_iter()
+        .filter_map(|k| error[k].as_str())
+        .find_map(Limit::classify)
 }
 
 fn content(value: &Value) -> Result<&str> {
@@ -526,7 +553,7 @@ struct Choice<'a> {
 struct Event<'a> {
     #[serde(default, borrow)]
     choices: Vec<Choice<'a>>,
-    error: Option<serde::de::IgnoredAny>,
+    error: Option<Box<Value>>,
 }
 
 fn stream_line(line: &[u8], text: &mut String) -> Result<bool> {
@@ -541,7 +568,15 @@ fn stream_line(line: &[u8], text: &mut String) -> Result<bool> {
         return Ok(true);
     }
     let event: Event = serde_json::from_str(data)?;
-    ensure!(event.error.is_none(), "Provider reported an error");
+    if let Some(error) = event.error {
+        if text.is_empty()
+            && event.choices.is_empty()
+            && let Some(limit) = reported_limit(&error)
+        {
+            return Err(limit.into());
+        }
+        bail!("Provider reported an error");
+    }
     let Some(choice) = event.choices.first() else {
         return Ok(false);
     };
