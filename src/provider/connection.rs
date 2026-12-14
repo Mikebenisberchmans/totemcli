@@ -22,6 +22,7 @@ pub type Secret = Zeroizing<Vec<u8>>;
 pub(super) struct ApiKey {
     token: OnceLock<Secret>,
     saved: bool,
+    account: String,
 }
 
 pub const PROVIDERS: &[(&str, &str, &str)] = &[
@@ -54,7 +55,7 @@ pub fn valid_model(id: &str) -> bool {
         && id.len() <= 512
         && id.chars().all(|c| c.is_ascii_graphic())
         && Adapter::from_model(id).is_none()
-        && !id.starts_with('-')
+        && !id.starts_with(['-', '@'])
 }
 
 pub fn validate(key: &[u8]) -> Result<&str> {
@@ -65,7 +66,7 @@ pub fn validate(key: &[u8]) -> Result<&str> {
     Ok(std::str::from_utf8(key)?)
 }
 
-fn account(base: &str) -> String {
+pub(super) fn account(base: &str) -> String {
     format!("{:x}", Sha256::digest(base))
 }
 
@@ -134,6 +135,7 @@ impl Provider {
             self.connection = Some(ApiKey {
                 token: OnceLock::new(),
                 saved: true,
+                account: account(&self.base),
             });
         }
         Ok(())
@@ -155,18 +157,22 @@ impl Provider {
         candidate.connection = Some(ApiKey {
             token: entry,
             saved,
+            account: account(&candidate.base),
         });
         Ok(candidate)
     }
 
+    pub(super) fn scope_credential(&mut self, name: String) {
+        if let Some(api) = &mut self.connection {
+            api.account = name;
+        }
+    }
+
     pub(crate) fn token(&self) -> Result<&str> {
-        let key = &self
-            .connection
-            .as_ref()
-            .context("Use /connect first.")?
-            .token;
+        let api = self.connection.as_ref().context("Use /connect first.")?;
+        let key = &api.token;
         if key.get().is_none() {
-            let saved = store::load(&account(&self.base))
+            let saved = store::load(&api.account)
                 .context("Unable to retrieve the saved API key. Use /connect to sign in again.")?;
             let _ = key.set(saved);
         }
@@ -224,7 +230,7 @@ pub fn store_name() -> Option<&'static str> {
 }
 
 #[cfg(target_os = "macos")]
-mod store {
+pub(super) mod store {
     use super::*;
     use security_framework::passwords::{
         delete_generic_password, get_generic_password, set_generic_password,
@@ -248,7 +254,7 @@ mod store {
 }
 
 #[cfg(not(target_os = "macos"))]
-mod store {
+pub(super) mod store {
     use super::*;
     use std::{
         io::Write,

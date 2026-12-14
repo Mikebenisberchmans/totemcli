@@ -80,6 +80,27 @@ impl Completer for Shortcuts {
     }
 }
 
+fn agent_hints(session: &Session) -> Vec<(String, String)> {
+    let mut agents = vec![("@auto".into(), "Route to a specialist".into())];
+    agents.extend(
+        session
+            .provider
+            .pool
+            .members
+            .iter()
+            .map(|m| (m.agent.model.clone(), m.agent.name.clone())),
+    );
+    agents.extend(
+        crate::provider::direct_agents()
+            .iter()
+            .chain(&session.profiles)
+            .filter(|p| session.provider.pool.get(&p.id).is_none())
+            .map(|p| (format!("@{}", p.id), clean(&p.name).into_owned())),
+    );
+
+    agents
+}
+
 fn editor(
     session: &Session,
     draft: &images::Draft,
@@ -93,13 +114,7 @@ fn editor(
             first.starts_with('/').then(|| first.to_string())
         })
         .collect();
-    let mut agents = vec![("@auto".into(), "Route to a specialist".into())];
-    agents.extend(
-        crate::provider::direct_agents()
-            .iter()
-            .chain(&session.profiles)
-            .map(|p| (format!("@{}", p.id), clean(&p.name).into_owned())),
-    );
+    let agents = agent_hints(session);
     let config = Config::builder()
         .color_mode(if decorated {
             ColorMode::Enabled
@@ -170,6 +185,17 @@ impl Session {
         if let Some(link) = &self.mcp {
             return format!("{}  ·  {}  ·  /tools", clean(self.model_label()), link.id);
         }
+        if !self.provider.pool.members.is_empty() && self.state.settings.agent == "@auto" {
+            return format!(
+                "Auto  ·  {} models  ·  {}  ·  /pool",
+                self.provider.pool.members.len(),
+                if self.provider.router.is_some() {
+                    "external router"
+                } else {
+                    "local routing"
+                }
+            );
+        }
         if self.state.model.is_empty() {
             return String::new();
         }
@@ -197,6 +223,19 @@ impl Session {
     fn menu(&self, line: &str) -> Option<composer::Picker> {
         let mut menu = match line {
             "/connect" => connect::picker(),
+            "/pool add" => connect::add_picker(),
+            "/pool" => {
+                let mut menu = composer::Picker::new("Model pool  ·  routing and backups");
+                menu.add("Add a model…", "/pool add");
+                if !self.provider.pool.members.is_empty() {
+                    menu.add("Route automatically", "/agent auto");
+                    menu.add("Inspect costs, limits and speed", "/pool list");
+                    for member in &self.provider.pool.members {
+                        menu.add(member.summary(), format!("/model {}", member.agent.model));
+                    }
+                }
+                menu
+            }
             "/tools" if self.mcp.is_some() => {
                 let mut menu = composer::Picker::new("MCP tools  ·  Enter to see inputs");
                 for (name, description) in self.mcp.as_ref()?.choices() {
@@ -219,10 +258,15 @@ impl Session {
                 }
                 menu
             }
-            "/model" if !Adapter::installed().is_empty() => {
+            "/model"
+                if !Adapter::installed().is_empty() || !self.provider.pool.members.is_empty() =>
+            {
                 let mut menu = composer::Picker::new("Choose a model");
                 for adapter in Adapter::installed() {
                     menu.add(adapter.label(), format!("/model {}", adapter.id()));
+                }
+                for m in &self.provider.pool.members {
+                    menu.add(m.summary(), format!("/model {}", m.agent.model));
                 }
                 menu.add("Browse server models", "/models");
                 menu.add("Connect an API", "/connect");
@@ -253,6 +297,7 @@ impl Session {
                 menu.add("Save as default", "/default");
                 menu.add("Connect an API", "/connect");
                 menu.add("MCP tools", "/mcp");
+                menu.add("Model pool", "/pool");
                 if self.provider.connected() {
                     menu.add("Disconnect API", "/disconnect");
                 }
@@ -331,7 +376,10 @@ impl Session {
         };
         let provider = match Adapter::from_model(model) {
             Some(cli) => cli.label(),
-            None => self.provider.base.as_str(),
+            None => model
+                .strip_prefix('@')
+                .and_then(|id| self.provider.pool.get(id))
+                .map_or(self.provider.base.as_str(), |m| m.agent.name.as_str()),
         };
         let model = if model.is_empty() {
             "choose a model"
@@ -420,6 +468,10 @@ impl Session {
 
     pub async fn list_models(&mut self) {
         self.show_local_choices();
+        for m in &self.provider.pool.members {
+            self.choices.push(m.agent.model.clone());
+            println!("  {}  {}", self.choices.len(), m.summary());
+        }
         println!("  Looking for models at {}", self.provider.base);
         let models =
             match tokio::time::timeout(Duration::from_secs(3), self.provider.models()).await {
@@ -469,6 +521,12 @@ impl Session {
             !name.is_empty() && !name.chars().any(char::is_control),
             "Use /model NAME"
         );
+        if let Some(id) = name.strip_prefix('@') {
+            ensure!(
+                self.provider.pool.get(id).is_some(),
+                "Unknown pooled model. Use /pool."
+            );
+        }
         if self.state.model != name {
             if !self.state.history.is_empty() {
                 println!("  Model changed · cleared earlier chat.");
@@ -477,6 +535,8 @@ impl Session {
             self.state.model = name.to_owned();
             self.state.settings.agent.clear();
             self.state.settings.backup.clear();
+        } else if self.state.settings.agent == "@auto" {
+            self.state.settings.agent.clear();
         }
         self.choices.clear();
         if !totemcli::styled() || totemcli::columns() < 32 {
@@ -600,6 +660,7 @@ pub async fn run(mut session: Session, warning: Option<String>) -> Result<()> {
                 command,
                 "/mcp"
                     | "/connect"
+                    | "/pool"
                     | "/model"
                     | "/agent"
                     | "/agents"
@@ -676,12 +737,23 @@ pub async fn run(mut session: Session, warning: Option<String>) -> Result<()> {
             }
             continue;
         }
-        if matches!(action, "/connect" | "/disconnect") {
+        if matches!(action, "/connect" | "/disconnect" | "/pool") {
             if !attachments.is_empty() {
                 eprintln!("  Image discarded · connect without attachments.");
                 continue;
             }
-            let outcome = if action == "/connect" {
+            if action == "/pool" && matches!(arg, "" | "list") {
+                if let Err(e) = session.manage_pool(arg).await {
+                    eprintln!("  ! {}", clean(&format!("{e:#}")));
+                }
+                continue;
+            }
+            let outcome = if action == "/pool" {
+                tokio::select! {
+                    _=tokio::signal::ctrl_c()=>Err(anyhow::anyhow!("Connection cancelled.")),
+                    outcome=session.manage_pool(arg)=>outcome,
+                }
+            } else if action == "/connect" {
                 tokio::select! {
                     _=tokio::signal::ctrl_c()=>Err(anyhow::anyhow!("Connection cancelled.")),
                     outcome=session.connect(arg)=>outcome,
@@ -691,6 +763,8 @@ pub async fn run(mut session: Session, warning: Option<String>) -> Result<()> {
             };
             match outcome {
                 Ok(()) => {
+                    editor.helper_mut().unwrap().agents = agent_hints(&session);
+                    session.choices.clear();
                     session.mcp = None;
                     desktop = crate::computer::Desktop::default();
                     editor.clear_history()?;

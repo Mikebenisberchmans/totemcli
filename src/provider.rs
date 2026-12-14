@@ -1,5 +1,6 @@
 use crate::{computer::task::Call, continuity::Limit, native::Adapter};
 pub mod connection;
+pub mod pool;
 mod tunnel;
 use anyhow::{Context, Result, bail, ensure};
 use reqwest::{Client, Response, Url};
@@ -102,6 +103,8 @@ pub fn config(name: &str) -> Option<String> {
 pub struct Provider {
     http: LazyLock<reqwest::Result<Client>>,
     pub base: String,
+    pub pool: pool::Pool,
+    pub(super) keyless: bool,
     connection: Option<connection::ApiKey>,
     pub router: Option<String>,
     tunnel: Option<tunnel::Tunnel>,
@@ -148,6 +151,8 @@ impl Provider {
         Ok(Self {
             http,
             base,
+            pool: pool::Pool::default(),
+            keyless: false,
             connection: None,
             router,
             tunnel: None,
@@ -183,11 +188,17 @@ impl Provider {
                     .is_some_and(|path| matches!(path, "/models" | "/chat/completions" | "/key")),
                 "Unexpected API destination"
             );
-            req = req.bearer_auth(self.token()?);
             if self.base == "https://api.anthropic.com/v1" && url.ends_with("/models") {
-                req = req.header("anthropic-version", "2023-06-01");
+                let mut key = reqwest::header::HeaderValue::from_str(self.token()?)?;
+                key.set_sensitive(true);
+                req = req
+                    .header("anthropic-version", "2023-06-01")
+                    .header("x-api-key", key);
+            } else {
+                req = req.bearer_auth(self.token()?);
             }
-        } else if let Some(token) = config(key)
+        } else if !self.keyless
+            && let Some(token) = config(key)
             && !token.is_empty()
         {
             ensure!(
@@ -216,7 +227,7 @@ impl Provider {
             }
             bail!("The {service} is rate limited. Wait before retrying.");
         }
-        if self.connected()
+        if (self.connected() || self.keyless)
             && key == "TOTEMCLI_API_KEY"
             && url.ends_with("/models")
             && matches!(response.status().as_u16(), 404 | 405)
@@ -274,6 +285,24 @@ impl Provider {
         output: Output,
         images: &[crate::images::Image],
     ) -> Result<String> {
+        if let Some(id) = model.strip_prefix('@') {
+            let member = self
+                .pool
+                .get(id)
+                .context("Unknown model alias. Check /pool.")?;
+            return member.chat(messages, output, images).await;
+        }
+        self.dispatch(model, messages, output, images, None).await
+    }
+
+    async fn dispatch(
+        &self,
+        model: &str,
+        messages: &[Value],
+        output: Output,
+        images: &[crate::images::Image],
+        member: Option<&pool::Member>,
+    ) -> Result<String> {
         ensure!(
             !model.is_empty(),
             "Choose a model with /model NAME or set TOTEMCLI_MODEL"
@@ -303,6 +332,9 @@ impl Provider {
                 Some(body),
             )
             .await?;
+        if let Some(member) = member {
+            member.headers(r.headers());
+        }
         let sse = r
             .headers()
             .get("content-type")

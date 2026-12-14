@@ -14,6 +14,17 @@ For the slow-response and hard-stop checks, use `TC_BUILD=release TC_SLOW_TESTS=
 
 The latency test measures startup, a saved session's `/status` command and a synthetic stream of 6,000 small events with and without session storage. It also creates a proposed edit to a 120 KiB file and verifies that `--resume --diff` returns an identical patch. Saving includes process startup, a loopback model response, validating the edit and writing the checkpoint. Resuming includes process startup, loading the checkpoint, checking the base and printing the diff. To compare two binaries, give the script both paths. It alternates the order and discards three warm-ups.
 
+## Multi-provider routing
+
+```sh
+cargo build --locked
+TC_BUILD=debug python3 tests/terminal.py -v -k pool
+```
+
+The pool suite launches independent loopback servers with the same model ID and separate synthetic keys. It covers parallel workers, API and CLI routing, rate limits, account isolation, cost and latency ranking, context estimates, transcript separation, saved selections and an edit through `/apply`. On macOS add `TC_TEST_KEYSTORE=1` to include a disposable Keychain with two saved credentials.
+
+For a manual test with no API calls, start a fresh terminal session with Codex and Claude Code installed and no external router configured. Add `/connect codex @builder` and `/connect claude @review`. Decline saving both. `/route implement pagination` should choose `@builder` and `/route review this diff` should choose `@review`. Use `/pool list` to inspect the two entries. Exit with Ctrl+C twice. Sending an actual task instead of a route preview can incur usage.
+
 ## Connections, delegation and cancellation
 
 ```sh

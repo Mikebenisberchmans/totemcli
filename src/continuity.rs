@@ -256,13 +256,18 @@ pub struct Turn {
     enabled: bool,
     next: Option<String>,
     fixed: bool,
+    pooled_auto: bool,
+    pub pooled_context: bool,
 }
 
 impl Turn {
     pub fn new(ordinary: bool, target: &str, agent: Option<&Agent>) -> Self {
         let fixed = agent.is_some_and(|a| !a.model.is_empty());
+        let pooled_auto = target == "@auto" && agent.is_some_and(|a| a.model.starts_with('@'));
         Self {
-            enabled: ordinary && !(target == "@auto" && fixed),
+            enabled: pooled_auto || ordinary && !(target == "@auto" && fixed),
+            pooled_auto,
+            pooled_context: pooled_auto && ordinary,
             fixed,
             next: None,
         }
@@ -313,10 +318,28 @@ impl Turn {
         if !self.enabled || self.next.is_some() || !session.images.is_empty() {
             return Err(error);
         }
-        let backup = session.backup_target();
+        let content = messages
+            .last()
+            .and_then(|v| v["content"].as_str())
+            .context("Missing worker request")?;
+        let mut data: Value = serde_json::from_str(content)?;
+        let pooled = session.state.settings.auto_backup && primary.starts_with('@');
+        let backup = if pooled {
+            let task = data["task"].as_str().unwrap_or_default();
+            let size = content.len().saturating_sub(task.len());
+            session
+                .provider
+                .pool
+                .ranked(task, size)
+                .into_iter()
+                .find(|m| m.agent.model != primary)
+                .map(|m| m.agent.model.as_str())
+        } else {
+            session.backup_target()
+        };
         let destination = if let Some(backup) = backup
             && backup != primary
-            && (limit == Limit::Usage || !session.state.settings.auto_backup)
+            && (limit == Limit::Usage || pooled || !session.state.settings.auto_backup)
         {
             backup
         } else if limit == Limit::Context && messages.len() > 2 {
@@ -327,12 +350,9 @@ impl Turn {
         validate()?;
         // Preserve the current task, selected files, pending diff and checks.
         // Never forward the conversation transcript or invoke a summarizer.
-        let mut data: Value = serde_json::from_str(
-            messages.last().unwrap()["content"]
-                .as_str()
-                .context("Missing worker request")?,
-        )?;
-        session.state.context(&mut data, true, true);
+        session
+            .state
+            .context(&mut data, !self.pooled_auto || self.pooled_context, true);
         if destination != primary
             && let Some(original) = plain
         {
@@ -362,6 +382,9 @@ impl Turn {
 
     pub fn finish(self, state: &mut State) {
         if let Some(next) = self.next {
+            if self.pooled_auto {
+                return;
+            }
             state.history.clear();
             if next != state.model {
                 let previous = std::mem::replace(&mut state.model, next);
@@ -403,6 +426,15 @@ impl Session {
             return (!state.settings.backup.is_empty()).then_some(&state.settings.backup);
         }
         let available = |name: &str| !state.exhausted.iter().any(|previous| previous == name);
+        if state.model.starts_with('@') {
+            return self
+                .provider
+                .pool
+                .members
+                .iter()
+                .find(|m| m.agent.model != state.model && m.available())
+                .map(|m| m.agent.model.as_str());
+        }
         if let Some(active) = native::Adapter::from_model(&state.model) {
             return native::Adapter::installed()
                 .iter()

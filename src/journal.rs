@@ -151,7 +151,7 @@ impl Journal {
         } else {
             profiles
         };
-        let binding = serde_json::to_vec(&(
+        let mut binding = serde_json::to_vec(&(
             1,
             root,
             &provider.base,
@@ -162,6 +162,7 @@ impl Journal {
                 .map(|a| (&a.model, &a.instructions))
                 .collect::<Vec<_>>(),
         ))?;
+        bind_pool(provider, &mut binding, false)?;
         let binding = format!("{:x}", Sha256::digest(binding));
         let path = dir.join(format!("{name}.json"));
         let lock_path = path.with_extension("lock");
@@ -321,8 +322,16 @@ fn preference_endpoint(base: &str, model: &str) -> String {
     format!("{prefix}{:x}", Sha256::digest(base))
 }
 
+fn bind_pool(provider: &Provider, data: &mut Vec<u8>, saved_only: bool) -> Result<()> {
+    let specs = provider.pool.specs(saved_only);
+    if !specs.is_empty() {
+        serde_json::to_writer(data, &specs)?;
+    }
+    Ok(())
+}
+
 pub fn preference_scope(provider: &Provider, agents: &[Agent]) -> Result<String> {
-    let data = serde_json::to_vec(&(
+    let mut data = serde_json::to_vec(&(
         &provider.router,
         agents,
         agents
@@ -330,6 +339,7 @@ pub fn preference_scope(provider: &Provider, agents: &[Agent]) -> Result<String>
             .map(|a| (&a.model, &a.instructions))
             .collect::<Vec<_>>(),
     ))?;
+    bind_pool(provider, &mut data, true)?;
     Ok(format!("{:x}", Sha256::digest(data)))
 }
 

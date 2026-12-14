@@ -66,6 +66,53 @@ The private settings directory stores saved server URLs and preferences. Keys st
 
 Changing API accounts clears the conversation and remembered decisions. Selected files and pending edits stay attached. Use `/close` to detach them before the next request. Named checkpoints are bound to one endpoint. Start a fresh session to change that endpoint.
 
+### Route between providers
+
+Type `/pool` in a fresh session, choose **Add a model…**, select a provider and name the worker. Repeat for each model. You can mix API accounts, installed CLIs and loopback servers. An ordinary `/connect` keeps the original single-provider flow. Only named connections join the pool.
+
+Here is a setup with an API model for quick questions, the installed Codex CLI for implementation and the installed Claude Code CLI for review.
+
+```text
+/connect openai @fast
+/connect codex @builder
+/connect claude @review
+/pool list
+/route review this patch for regressions
+/agent auto
+```
+
+The same syntax works with `/connect anthropic @review`, `/connect gemini @fast`, `/connect openrouter @builder` or `/connect custom @local`. Use a different name for each connection. Enter API keys only at the hidden prompt. For a local server, enter its loopback URL, such as `http://127.0.0.1:11434/v1`, and leave the key blank if it requires none. The two CLI choices use their own sign-ins.
+
+| What you want | Command |
+| --- | --- |
+| Try one worker for one turn | `@fast explain this error` |
+| Use one named model for ordinary prompts | `/model @builder` |
+| Pick a worker for one task | `@auto implement pagination` |
+| Enable routing for ordinary prompts | `/agent auto` |
+| See which worker would handle a task | `/route implement pagination` |
+| Compare independent answers | `/summon @fast @review check this diff` |
+| Inspect roles, limits and observed speed | `/pool list` |
+| Change a model on the same API account | `/pool @fast model=EXACT_ID` |
+| Save a session-only worker | `/pool save @fast` |
+| Save the current routing setup | `/default auto` |
+| Remove one model and its saved pool key | `/disconnect @fast` |
+
+**How Auto decides.** With a pool, Auto selects only among its members. Without a configured external router, the selection is local and makes no model request. It estimates context from the task, selected files and chat size, filters workers with too little configured context or reported capacity, then considers task type, relative cost, observed response time and remaining calls. An external router such as Totem Router 8B receives eligible aliases and capabilities in ranked order and makes the final choice. `/route` never dispatches the worker, although an external routing call may incur usage.
+
+```text
+/pool @fast role=fast cost=10 context=32000 limit=50
+/pool @builder role=build cost=60 context=128000
+/pool @review role=review
+/pool @fast limit=off
+```
+
+- Roles are `fast`, `build`, `review`, `general` and `local`. Names like `fast`, `builder` and `review` infer their roles automatically. A pool alias can replace a built-in specialty. `@codex`, `@claude` and `@auto` keep their existing meanings.
+- Cost is a relative preference from 0 to 100, with 50 as the default. A lower value favors that worker. Context is the model's declared window in tokens. The estimate uses three bytes per token with 512 tokens of headroom. Actual tokenization varies.
+- The limit counts attempted model calls for this alias in this process, including retries and follow-up answers. Use `off` to clear a cost, context or call limit. TotemCLI also uses remaining request and token headers where available and gives rate-limited workers a one-minute cooldown. These are routing signals. They cannot establish your provider balance or enforce a billing cap.
+- A named worker can receive your task, selected files, proposed changes and approved inputs. Auto keeps chat history on the same worker. A switch carries the goal, decisions and recent instruction without the earlier transcript. One automatic retry can use another pool member on a recognized usage or context limit. `/backup off` disables the retry. Explicit `@name` prompts stay pinned.
+- Saving stores model settings in `~/.totemcode/model-pool` and scopes an OS credential to the alias and full endpoint. Declining keeps the model in memory. Save the pool members before persisting Auto. A named checkpoint is bound to its model pool, so set up the pool before starting that checkpoint. A changed roster invalidates earlier routing preferences and checkpoints.
+- For scripts, save the profiles first and run `totemcli --model @fast "explain this"`, `totemcli --route "review this"` or `totemcli --agent auto --backup auto "implement the feature"`. Scripts use automatic retries only when requested.
+
 ### Use tools from Codex or Claude Code
 
 1. Press `/` and choose **MCP**. TotemCLI lists servers from your personal settings without starting them.
@@ -112,11 +159,11 @@ One server can be connected at a time. Tool-enabled chat uses one worker and one
 | `/switch MODEL` | Carry that compact context to a new model. `/model MODEL` changes models with a fresh conversation. |
 | `/default` | Save this combination, including an explicit Solo fallback. Use `--agent`, `--context` and `--backup` for a single run. |
 
-On a recognized usage or rate limit, automatic backup retries the request **once** with the other installed CLI. For HTTP models it uses the first different HTTP model in your `TOTEMCLI_AGENTS` file on the same endpoint. It never searches the server or moves an HTTP task to a CLI automatically. With no eligible alternative the request stops. Saved setups and resumed sessions retain their backup policy. Scripts require `--backup auto` or a specific backup to enable switching.
+Outside the model pool, on a recognized usage or rate limit, automatic backup retries the request **once** with the other installed CLI. For HTTP models it uses the first different HTTP model in your `TOTEMCLI_AGENTS` file on the same endpoint. It never searches the server or moves an HTTP task to a CLI automatically. With no eligible alternative the request stops. Saved setups and resumed sessions retain their backup policy. Scripts require `--backup auto` or a specific backup to enable switching.
 
 The backup can receive your task, current diff, selected files, visible checks, repair feedback, goal, decisions and latest instruction. The raw chat transcript, private profile instructions, guards and images stay out of the handoff. After a successful switch, the new model stays active for the session. Automatic selection skips the exhausted account on later turns. Saved defaults stay unchanged. A fixed default profile hands off to Solo.
 
-An explicit `@name` request, two-worker comparison, image turn, desktop request or router-selected fixed model stays on its chosen worker. Authentication errors, interrupted replies, timeouts and router errors never trigger a switch. In automatic mode a context overflow with history can trigger one shorter retry on the same model.
+An explicit `@name` request, two-worker comparison, image turn, desktop request or fixed specialist outside the model pool stays on its chosen worker. Authentication errors, interrupted replies, timeouts and router errors never trigger a switch. In automatic mode a context overflow with history can trigger one shorter retry on the same model.
 
 ### Keyboard and images
 
@@ -368,7 +415,7 @@ For your own profiles, set `TOTEMCLI_AGENTS` to the path of an owner-controlled 
 ```
 
 - `/agents` lists profiles. `@reviewer check this change` sends a turn directly to that profile. Use `/solve @rust repair the parser` to pin a specialist.
-- `/route TASK` shows a selection without launching the specialist. `@auto TASK` and `/solve @auto TASK` use the selected specialist. Leave `TOTEMCLI_ROUTER_URL` unset to let your selected personal model choose. The default Solo setting skips routing.
+- `/route TASK` shows a selection without launching the specialist. `@auto TASK` and `/solve @auto TASK` use the selected specialist. With no pool or external router, your selected personal model chooses. [Named models](#route-between-providers) use local ranking when the router URL is unset. The default Solo setting skips routing.
 - `/team rust,reviewer` or `--team rust,reviewer` starts two independent repairs with one possible retry each. This can cost up to four worker calls. A pinned agent and a team cannot be combined.
 - `/race python,review` or `--race python,review` waits up to 600 ms after the first pass for another result. A slower request may continue remotely and incur charges. Use `/team solo` to reset either mode.
 - Matching passing diffs or a single pass against a rejected patch can advance to review. Different passing patches, missing challengers and worker errors produce no automatic winner. Scripts exit unsuccessfully with no patch on stdout. In a terminal, review the alternatives with `/pick NAME` or add an independent `/guard PATH` and rerun. Agreement with the original implementation carries no weight.

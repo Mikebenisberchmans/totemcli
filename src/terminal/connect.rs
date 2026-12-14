@@ -85,7 +85,9 @@ fn read_key() -> Result<Secret> {
     while key.last().is_some_and(u8::is_ascii_whitespace) {
         key.pop();
     }
-    connection::validate(&key)?;
+    if !key.is_empty() {
+        connection::validate(&key)?;
+    }
     Ok(key)
 }
 
@@ -197,6 +199,40 @@ fn choose_model(models: &[String]) -> Result<String> {
     }
 }
 
+async fn checked_api(base: String, saved: bool, pool: bool) -> Result<(Provider, String)> {
+    println!("  {base}  ·  Ctrl+C to cancel");
+    let loopback = pool && crate::provider::pool::local(&base);
+    if loopback {
+        println!("  Local server · press Enter at the hidden prompt for no key.");
+    }
+    let key = if saved { None } else { Some(read_key()?) };
+    let candidate = if loopback && key.as_ref().is_some_and(|v| v.is_empty()) {
+        Provider::local(&base)?
+    } else {
+        Provider::connect(base, key)?
+    };
+    println!("  Checking available models…");
+    let models = match tokio::time::timeout(Duration::from_secs(12), candidate.discover())
+        .await
+        .context("Server timed out. Previous connection unchanged.")?
+    {
+        Ok(list) => list,
+        Err(e) if e.is::<connection::NoCatalog>() => vec![],
+        Err(e) => return Err(e),
+    };
+    if models.is_empty() {
+        println!("  No catalog available. The first task will test this key and model.");
+    }
+    let model = choose_model(&models)?;
+    ensure!(
+        candidate.keyless || !model.contains(candidate.token()?),
+        "Enter a model ID, never an API key."
+    );
+    println!("  Selected {model} · API usage may incur charges.");
+
+    Ok((candidate, model))
+}
+
 impl Session {
     fn reset_account(&mut self, model: String) {
         if !self.state.history.is_empty() || !self.state.goal.is_empty() {
@@ -212,32 +248,21 @@ impl Session {
     }
 
     pub(super) async fn connect(&mut self, arg: &str) -> Result<()> {
+        let (service, alias) = crate::split(arg);
+        if !alias.is_empty() || service.starts_with('@') {
+            let (service, alias) = if service.starts_with('@') {
+                (alias, service)
+            } else {
+                (service, alias)
+            };
+            return self.add_member(service, alias).await;
+        }
         let (base, saved) = server(arg)?;
         ensure!(
             self.journal.is_none() || base == self.provider.base,
             "This checkpoint is bound to its server. Start a fresh session to change endpoints."
         );
-        println!("  {base}  ·  Ctrl+C to cancel");
-        let key = if saved { None } else { Some(read_key()?) };
-        let mut candidate = Provider::connect(base, key)?;
-        println!("  Checking available models…");
-        let models = match tokio::time::timeout(Duration::from_secs(12), candidate.discover())
-            .await
-            .context("Server timed out. Previous connection unchanged.")?
-        {
-            Ok(list) => list,
-            Err(e) if e.is::<connection::NoCatalog>() => vec![],
-            Err(e) => return Err(e),
-        };
-        if models.is_empty() {
-            println!("  No catalog available. The first task will test this key and model.");
-        }
-        let model = choose_model(&models)?;
-        ensure!(
-            !model.contains(candidate.token()?),
-            "Enter a model ID, never an API key."
-        );
-        println!("  Selected {model} · API usage may incur charges.");
+        let (mut candidate, model) = checked_api(base, saved, false).await?;
         let mut remember = false;
         if let Some(store) = connection::store_name() {
             let question = if saved {
@@ -287,7 +312,34 @@ impl Session {
     }
 
     pub(super) fn disconnect(&mut self, arg: &str) -> Result<()> {
-        ensure!(arg.is_empty(), "Use /disconnect by itself.");
+        if let Some(id) = arg.strip_prefix('@') {
+            self.mutable_pool()?;
+            self.provider.pool.remove(id)?;
+            if self.state.model == arg {
+                let next = self
+                    .provider
+                    .pool
+                    .members
+                    .first()
+                    .map(|m| m.agent.model.clone())
+                    .or_else(|| Adapter::installed().first().map(|c| c.id().to_owned()))
+                    .unwrap_or_default();
+                self.reset_account(next);
+            }
+            if self.state.settings.backup == arg {
+                self.state.settings.backup.clear();
+            }
+            if self.state.team.iter().any(|member| member == id) {
+                self.state.team.clear();
+                self.state.race = false;
+            }
+            if self.provider.pool.members.is_empty() && self.state.settings.agent == "@auto" {
+                self.state.settings.agent.clear();
+            }
+            println!("  Disconnected {arg} · other credentials unchanged.");
+            return Ok(());
+        }
+        ensure!(arg.is_empty(), "Use /disconnect or /disconnect @NAME.");
         ensure!(
             self.journal.is_none(),
             "This session is bound to its server. Disconnect outside the checkpoint."
@@ -296,6 +348,149 @@ impl Session {
         let model = Adapter::installed().first().map_or("", |cli| cli.id());
         self.reset_account(model.to_owned());
         println!("  Disconnected · use /connect or /model to choose a worker.");
+        Ok(())
+    }
+}
+
+pub(super) fn add_picker() -> Picker {
+    let mut picker = Picker::new("Add a model  ·  choose its provider");
+    for (name, id) in choices() {
+        picker.add(name, format!("/pool add {id}"));
+    }
+    for cli in Adapter::installed() {
+        picker.add(cli.label(), format!("/pool add {}", cli.program()));
+    }
+    picker
+}
+
+impl Session {
+    fn mutable_pool(&self) -> Result<()> {
+        ensure!(
+            self.journal.is_none(),
+            "This session is bound to its pool. Change models outside the named checkpoint."
+        );
+        Ok(())
+    }
+
+    async fn add_member(&mut self, service: &str, alias: &str) -> Result<()> {
+        use crate::provider::pool::{Spec, valid_id};
+        self.mutable_pool()?;
+        let id = alias
+            .strip_prefix('@')
+            .context("Use /connect PROVIDER @NAME. Enter credentials only at the hidden prompt.")?;
+        valid_id(id)?;
+        ensure!(
+            self.provider.pool.get(id).is_none(),
+            "Alias already exists. Change it with /pool @NAME or disconnect it first."
+        );
+        ensure!(
+            !self
+                .profiles
+                .iter()
+                .any(|a| a.id == id && !a.model.is_empty()),
+            "That alias belongs to your custom agent roster."
+        );
+        let (client, spec) =
+            if let Some(cli) = Adapter::ALL.into_iter().find(|a| a.program() == service) {
+                ensure!(
+                    cli.executable().is_some(),
+                    "Install and sign in to the selected CLI first."
+                );
+                (
+                    Provider::new()?,
+                    Spec::new(id, String::new(), cli.id().into(), true),
+                )
+            } else {
+                let (base, saved) = server(service)?;
+                let (client, model) = checked_api(base.clone(), saved, true).await?;
+                let spec = Spec::new(id, base, model, client.keyless);
+                (client, spec)
+            };
+        println!(
+            "  {alias} · {} · {} · {}",
+            spec.provider(),
+            spec.model,
+            spec.role
+        );
+        println!("  Auto and pool backups can send tasks and selected files to this worker.");
+        let save = if spec.keyless || connection::store_name().is_some() {
+            let destination = if spec.keyless {
+                "Save this model"
+            } else {
+                "Save this model and key in the OS credential store"
+            };
+            matches!(
+                prompt(&format!("{destination}? [y/N]"))?
+                    .to_ascii_lowercase()
+                    .as_str(),
+                "y" | "yes"
+            )
+        } else {
+            false
+        };
+        self.provider.pool.add(spec, client, save)?;
+        if self.state.model.is_empty() {
+            self.state.model = alias.to_owned();
+        }
+        println!(
+            "  Connected {alias} · {} · /agent auto to route · /pool list to inspect",
+            if save { "saved" } else { "session only" }
+        );
+        Ok(())
+    }
+
+    pub(super) async fn manage_pool(&mut self, arg: &str) -> Result<()> {
+        let (action, options) = crate::split(arg);
+        match action {
+            "" | "list" => {
+                println!(
+                    "  Model pool · {} · {}",
+                    self.provider.pool.members.len(),
+                    if self.provider.router.is_some() {
+                        "external routing"
+                    } else {
+                        "local routing"
+                    }
+                );
+                for m in &self.provider.pool.members {
+                    println!("    {}", m.summary());
+                }
+                println!(
+                    "  /pool add    /connect PROVIDER @NAME    /pool save @NAME    /disconnect @NAME"
+                );
+                println!(
+                    "  /agent auto    /route TASK    /pool @fast role=fast cost=10 context=32000 limit=50"
+                );
+                println!(
+                    "  Roles · fast, build, review, local, general · lower cost wins ties · limits count calls this session"
+                );
+            }
+            "save" => {
+                let id = options.strip_prefix('@').context("Use /pool save @NAME")?;
+                self.provider.pool.save(id)?;
+                println!("  Saved @{id} · keys stay in the OS credential store.");
+            }
+            "add" => {
+                self.mutable_pool()?;
+                let name = prompt("Alias · fast, builder, review or your own name")?;
+                let alias = format!("@{}", name.trim_start_matches('@'));
+                self.add_member(options, &alias).await?;
+            }
+            _ => {
+                self.mutable_pool()?;
+                let id = action
+                    .strip_prefix('@')
+                    .context("Use /pool list, /pool add or /pool @NAME.")?;
+                self.provider.pool.tune(id, options)?;
+                if options.split_whitespace().any(|s| s.starts_with("model="))
+                    && self.state.model == action
+                {
+                    self.state.forget();
+                    println!("  Model changed · earlier conversation cleared.");
+                }
+                println!("  {}", self.provider.pool.get(id).unwrap().summary());
+            }
+        }
         Ok(())
     }
 }

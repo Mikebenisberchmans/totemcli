@@ -71,9 +71,11 @@ impl Job<'_> {
         );
         let visible = self.session.state.inputs.len();
         let mut data = json!({"task":self.task,"checks":&self.tests[..visible],"original_failure":self.failure});
-        self.session
-            .state
-            .context(&mut data, model == self.session.state.model, true);
+        self.session.state.context(
+            &mut data,
+            model == self.session.state.model || turn.pooled_context,
+            true,
+        );
         if self.files.len() == 1 {
             data["file"] = json!(self.files[0]);
         } else {

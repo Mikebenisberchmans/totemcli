@@ -21,6 +21,7 @@ from pathlib import Path
 
 import project
 from mcp_cases import McpTests, mcp_http
+from pool_cases import PoolTests
 
 
 CLI = (
@@ -171,7 +172,7 @@ class Endpoint(BaseHTTPRequestHandler):
         self.reply(json.dumps({"choices": [{"message": {"content": result}}]}))
 
 
-class Terminal(McpTests, unittest.TestCase):
+class Terminal(PoolTests, McpTests, unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
