@@ -52,7 +52,7 @@ TotemCLI    totemcli [--model NAME] [--file PATH] [--edit | --solve] [PROMPT]
   /model [NAME]    Choose a local CLI or server model by name or list number
   /image PATH      Attach a PNG or JPEG to the next message
   /paste           Paste an image from the clipboard · Ctrl+V in a draft
-  /computer        Inspect an app or review a proposed desktop action
+  /computer        Say “use my computer to …” for a task or inspect one app
   /agent [NAME]    Select solo, auto or a profile for ordinary requests
   /default [NAME]  Save the active setup or select and save an agent · clear resets
   /backup [MODE]   Check backup · auto, off, MODEL or @profile · /default saves

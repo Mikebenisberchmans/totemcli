@@ -1,6 +1,6 @@
 """Opt-in macOS smoke test. Only our disposable app is targeted for UI actions."""
 
-import json, time, tempfile, subprocess, base64, sys
+import json, time, tempfile, subprocess, base64, sys, signal, os, select
 from terminal import Terminal, CLI
 from pathlib import Path
 
@@ -18,14 +18,19 @@ with tempfile.TemporaryDirectory() as d:
 import Cocoa
 let application = NSApplication.shared
 application.setActivationPolicy(.accessory)
-let window = NSWindow(contentRect:NSRect(x:30,y:30,width:304,height:180),styleMask:[.titled,.closable],backing:.buffered,defer:false)
+let window = NSWindow(contentRect:NSRect(x:30,y:30,width:304,height:210),styleMask:[.titled,.closable],backing:.buffered,defer:false)
 window.title="Totem fixture"
 let text = NSTextField(frame:NSRect(x:12,y:90,width:245,height:26))
 text.placeholderString = "Sample"
 let secure = NSSecureTextField(frame:NSRect(x:12,y:55,width:245,height:26))
 secure.stringValue="not-for-snapshot"
+let search = NSSearchField(frame:NSRect(x:12,y:135,width:245,height:26))
+search.placeholderString = "Find"
 class Handle: NSObject {
-    @objc func tap(_ sender:Any?) { try? text.stringValue.write(toFile:"tap",atomically:true,encoding:.utf8) }
+    @objc func tap(_ sender:Any?) {
+        try? (text.stringValue+search.stringValue).write(toFile:"tap",atomically:true,encoding:.utf8)
+        search.stringValue = ""
+    }
 }
 let handler=Handle()
 let button=NSButton(title:"Test submit",target:handler,action:#selector(Handle.tap(_:)))
@@ -33,8 +38,16 @@ button.frame=NSRect(x:12,y:12,width:133,height:32)
 window.contentView!.addSubview(text)
 window.contentView!.addSubview(secure)
 window.contentView!.addSubview(button)
+window.contentView!.addSubview(search)
 window.orderBack(nil)
-Timer.scheduledTimer(withTimeInterval:45,repeats:false){_ in NSApp.terminate(nil)}
+Timer.scheduledTimer(withTimeInterval:0.05,repeats:true){_ in
+    if FileManager.default.fileExists(atPath:"rename") {
+        try? FileManager.default.removeItem(atPath:"rename")
+        window.title = "Changed while waiting"
+        try? "changed".write(toFile:"changed",atomically:true,encoding:.utf8)
+    }
+}
+Timer.scheduledTimer(withTimeInterval:75,repeats:false){_ in NSApp.terminate(nil)}
 application.run()
 """
     )
@@ -57,6 +70,7 @@ application.run()
         if check.returncode:
             raise RuntimeError("unavailable")
         assert "not-for-snapshot" not in check.stdout
+        fixture_name = json.loads(check.stdout)["app"]["name"]
         print(
             [
                 (v["element_index"], v["role"], v["actions"])
@@ -188,20 +202,45 @@ assert required in sys.argv
 turns = json.loads(sys.stdin.read().split("\n", 1)[1])
 assert len(turns) == 2
 request = json.loads(turns[-1]["content"])
-assert set(request) == {"task","view"}
 assert "not-for-snapshot" not in str(turns) and "add.rs" not in str(turns)
-button = next(c for c in request["view"]["controls"] if "Test submit" in str(c))
+controls = request["view"]["controls"]
+button = next(c for c in controls if "Test submit" in str(c))
 Path(sys.argv[0]).with_suffix(".called").touch()
-if request["task"] == "simulate limit":
+if "simulate limit" in request["task"]:
     print("ERROR: usage_limit_reached", file=sys.stderr)
     sys.exit(1)
+if "steps" in request:
+    assert set(request) == {"task","view","steps","actions_left"}
+    assert "test only" not in str(turns)
+    steps = request["steps"]
+    if "search for demo" in request["task"]:
+        search = next(c for c in controls if c["role"] == "AXSearchField")
+        if not steps:
+            assert search["empty"]
+            print(json.dumps(dict(action="set", element_index=search["element_index"], text="demo")))
+            sys.exit(0)
+        assert steps[0]["observed"] == "text matched"
+        if len(steps) == 2:
+            assert search["empty"] and steps[1]["observed"] == "window controls changed"
+            print(json.dumps(dict(answer="Search was submitted and the field is empty.")))
+            sys.exit(0)
+        assert not search["empty"]
+    if "inspect" in request["task"]:
+        print(json.dumps(dict(answer="I see Test submit.")))
+        sys.exit(0)
+    if "slow worker" in request["task"]:
+        import time
+        Path(sys.argv[0]).with_suffix(".waiting").touch()
+        time.sleep(15)
+else:
+    assert set(request) == {"task","view"}
 print(json.dumps(dict(action="click",element_index=button["element_index"])))
 """
                 )
                 stub.chmod(0o700)
             for name, model in [("codex", "codex"), ("claude", "cli:claude")]:
                 (p / "tap").unlink()
-                master, proc, prompt = suite.interactive("--model", model, "--file", "add.rs")
+                master, proc, prompt = suite.interactive("--model", model, "--file", "add.rs", "--session", name)
                 prompt()
                 assert "Test submit" in prompt("/computer use " + appid)
                 if name == "codex":
@@ -213,8 +252,50 @@ print(json.dumps(dict(action="click",element_index=button["element_index"])))
                 assert "Action sent" in prompt("/computer run")
                 assert "No pending" in prompt("/computer run")
                 assert (p / "tap").read_text() == "test only"
+                (p / "tap").unlink()
+                assert "What should I do" in prompt("use my computer and do it for me")
+                assert "I see Test submit" in prompt("inspect controls in " + fixture_name)
+                task = "Use my computer to click Test submit in " + fixture_name
+                assert "Allow this one action" in prompt(task)
+                assert "not performed" in prompt("n")
+                assert not (p / "tap").exists()
+                if name == "codex":
+                    assert "visible window" in prompt("Use my computer to open " + fixture_name)
+                    assert "Allow this one action" in prompt(task)
+                    (p / "rename").touch()
+                    for _ in range(100):
+                        if (p / "changed").exists():
+                            break
+                        time.sleep(0.02)
+                    assert (p / "changed").exists()
+                    assert "window changed" in prompt("yes")
+                    assert not (p / "tap").exists()
+                    assert "Allow this one action" in prompt(task)
+                    assert "Stopped before repeating" in prompt("y")
+                    assert (p / "tap").read_text() == "test only"
+                    (p / "tap").unlink()
+                    os.write(master, ("use my computer to try a slow worker in " + fixture_name + "\r").encode())
+                    deadline = time.monotonic() + 4
+                    while not (p / "codex.waiting").exists() and time.monotonic() < deadline:
+                        if select.select([master], [], [], 0.02)[0]:
+                            os.read(master, 8192)
+                    assert (p / "codex.waiting").exists()
+                    proc.send_signal(signal.SIGINT)
+                    assert "Desktop task stopped" in prompt(wait_for="Desktop task stopped")
+                    assert not (p / "tap").exists()
+                task = "use my computer to search for demo and click Test submit in " + fixture_name
+                preview = prompt(task)
+                assert "text matched" in preview and "Allow this one action" in preview, preview[-500:]
+                assert not (p / "tap").exists()
+                assert "Search was submitted" in prompt("y")
+                assert (p / "tap").read_text() == "test onlydemo"
+                assert "No pending" in prompt("/computer run")
+                assert "quota" in prompt("use my computer to simulate limit in " + fixture_name)
+                journal = (suite.root.parent / ".totemcode" / (name + ".json")).read_text()
+                assert "Test submit" not in journal and "demo" not in journal
+                assert len(suite.server.calls) == 5
                 suite.quit(master, proc)
-                print(name, "adapter fixture verified one approved desktop action")
+                print(name, "verified plain-language inspection, refusal, automatic search, approved click and fresh result")
         finally:
             suite.doCleanups()
     finally:

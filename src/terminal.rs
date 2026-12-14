@@ -390,6 +390,21 @@ impl Session {
     }
 }
 
+// Keep decisions and desktop instructions out of the chat editor's history.
+fn desktop_prompt(question: &str, initial: &str) -> Result<String> {
+    let mut input = Editor::<(), MemHistory>::with_config(
+        Config::builder().history_ignore_space(true).build(),
+    )?;
+    println!("  {question}");
+    match input.readline_with_initial("  ❯ ", (initial, "")) {
+        Ok(line) => Ok(line.trim().to_owned()),
+        Err(ReadlineError::Interrupted | ReadlineError::Eof) => {
+            anyhow::bail!("Desktop task cancelled.")
+        }
+        Err(e) => Err(e.into()),
+    }
+}
+
 pub async fn run(mut session: Session) -> Result<()> {
     session.interactive = true;
     let decorated = totemcli::styled() && totemcli::columns() >= 32;
@@ -460,6 +475,22 @@ pub async fn run(mut session: Session) -> Result<()> {
                 );
             }
             editor.helper_mut().unwrap().picker = Some(picker);
+            continue;
+        }
+        if let Some(task) = crate::computer::task::request(line) {
+            if !attachments.is_empty() {
+                eprintln!("  Image discarded · start a computer task without attachments.");
+                continue;
+            }
+            desktop = crate::computer::Desktop::default();
+            session.choices.clear();
+            tokio::select! {
+                biased;
+                _=tokio::signal::ctrl_c()=>eprintln!("  Desktop task stopped. Check the app for completed steps."),
+                result=crate::computer::task::run(task, &session.state.latest, &session.provider, &session.state.model, desktop_prompt)=> {
+                    if let Err(e)=result {eprintln!("  ! {}",clean(&format!("{e:#}")));}
+                }
+            }
             continue;
         }
         if action == "/computer" && attachments.is_empty() {

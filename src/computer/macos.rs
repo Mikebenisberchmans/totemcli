@@ -73,6 +73,19 @@ pub fn apps() -> Result<Vec<App>> {
     Ok(apps)
 }
 
+// Called only with a bundle identifier from the local launcher list.
+pub fn launch(bundle: &str) -> Result<()> {
+    let status = std::process::Command::new("/usr/bin/open")
+        .args(["-g", "-b", bundle])
+        .stdin(std::process::Stdio::null())
+        .output()?;
+    ensure!(
+        status.status.success(),
+        "Could not open the app. Open its window and try again."
+    );
+    Ok(())
+}
+
 #[derive(PartialEq)]
 pub struct Element(CFType);
 
@@ -114,6 +127,11 @@ impl Element {
         let value = self.attr(name)?.downcast_into::<CFString>()?;
         let text: String = value.to_string().chars().take(160).collect();
         (!text.trim().is_empty()).then_some(text)
+    }
+    // Compare in place. Never serialize the contents of an editable control.
+    pub fn value_is(&self, expected: &str) -> Option<bool> {
+        let value = self.attr("AXValue")?.downcast_into::<CFString>()?;
+        Some(value == CFString::new(expected))
     }
     fn actions(&self, role: &str) -> Vec<&'static str> {
         if self
@@ -203,10 +221,15 @@ pub fn read(app: &App) -> Result<View> {
         let Some(role) = el.text("AXRole") else {
             continue;
         };
+        let subrole = el.text("AXSubrole");
         if role.contains("Secure")
-            || el
-                .text("AXSubrole")
+            || subrole
+                .as_ref()
                 .is_some_and(|s| s.contains("Secure") || s.contains("Password"))
+            || el
+                .attr("AXProtectedContent")
+                .and_then(|v| v.downcast_into::<CFBoolean>())
+                .is_some_and(bool::from)
         {
             continue;
         }
@@ -232,12 +255,23 @@ pub fn read(app: &App) -> Result<View> {
                     .flatten()
             })
             .unwrap_or_default();
+        let role = match subrole.as_deref() {
+            Some("AXSearchField") if role == "AXTextField" => "AXSearchField".to_owned(),
+            Some("AXTabButton") if role == "AXRadioButton" => "AXTabButton".to_owned(),
+            _ => role,
+        };
         let actions = el.actions(&role);
+        let empty = if actions.contains(&"set") || actions.contains(&"type") {
+            el.value_is("")
+        } else {
+            None
+        };
         controls.push(Control {
             element_index: controls.len() + 1,
             role,
             label,
             actions,
+            empty,
             element: el,
             depth,
         });

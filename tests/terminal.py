@@ -1911,6 +1911,22 @@ else:
                     break
         self.assertEqual(proc.wait(timeout=1), 0)
 
+    def test_desktop_requests_bypass_chat_routing_and_history(self):
+        self.env["HOME"] = str(self.root.parent)
+        master, proc, prompt = self.interactive("--session", "desktop", "--agent", "auto")
+        prompt()
+        self.assertIn("What should I do", prompt("Use my computer and do it for me"))
+        self.assertIn("cancelled", prompt(" "))
+        self.assertIn("What should I do", prompt("use my computer"))
+        os.write(master, b"\x03")
+        self.assertIn("cancelled", prompt(wait_for="cancelled"))
+        self.assertFalse(self.server.calls)
+        record = (self.root.parent / ".totemcode" / "desktop.json").read_text().lower()
+        self.assertNotIn("use my computer", record)
+        self.assertIn("ok ✓", prompt("Explain the phrase use my computer"))
+        self.assertEqual([p for p, body in self.server.calls], ["/v1/route","/v1/chat/completions"])
+        self.quit(master, proc)
+
     def test_images_are_single_turn_and_excluded_from_router_backup_and_session(self):
         self.env["HOME"] = str(self.root.parent)
         sample = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="

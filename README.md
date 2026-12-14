@@ -80,9 +80,23 @@ An explicit `@name` request, two-worker comparison, image turn, desktop request 
 
 ### Desktop on macOS
 
-Inside TotemCLI, Codex CLI and Claude Code can both propose desktop actions. TotemCLI controls the selected app and asks you to approve each proposal. No global configuration changes to either CLI are needed. Changing models, including an automatic switch during a coding task, detaches the app and clears any pending desktop suggestion.
+Ask directly in the interactive prompt. Both Codex CLI and Claude Code work through TotemCLI, with no global configuration changes.
 
-Run `totemcli --computer doctor` to check Accessibility and Screen Recording without opening a permission dialog. Allow Accessibility for the terminal to inspect and operate controls. Screen Recording is only needed for a screenshot. Start with a test window.
+```text
+Use my computer to open TextEdit and draft a one-line thank-you note.
+Use my computer to find budget in Finder.
+Use my computer to inspect the visible controls in Safari.
+```
+
+TotemCLI looks for the app on your Mac. If the target is unclear, choose from a local list by name or number. It can launch TextEdit, Calculator, Notes, Calendar, Reminders, Safari, Google Chrome, Finder, Mail and Messages in the background. Other apps need a visible window. If you say “use my computer and do it for me”, you can edit your last chat request before pressing Enter. `/computer do TASK` also starts a task.
+
+Each task stays in one window with the active model. The model receives the task, available controls and previous steps. Control labels can contain private data. Desktop tasks skip the router, backup, chat transcript, project files and session journal. Each step can incur model usage. An open-only request needs no model call.
+
+TotemCLI checks the window before and after each action. Scrolling, menus, some navigation, requested text in an empty TextEdit document and literal searches in blank search fields can proceed automatically. Other actions show a preview. Type **y** to allow that step, or press **Enter** to stop. **Ctrl+C** stops further work. Completed actions stay in effect. A task stops on a changed target, repeated ineffective actions or after eight actions. Screenshots are manual. Apps with inaccessible controls may need your help.
+
+Run `totemcli --computer doctor` to check Accessibility and Screen Recording without opening a permission dialog. Allow Accessibility for the terminal to inspect and operate controls. Screen Recording is only needed for a screenshot.
+
+For manual control, start with a test window. A new desktop task or model switch clears the previous selection and any pending suggestion.
 
 ```text
 /computer apps

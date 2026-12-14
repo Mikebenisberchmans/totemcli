@@ -3,6 +3,7 @@ mod mcp;
 #[cfg(target_os = "macos")]
 #[path = "computer/macos.rs"]
 mod platform;
+pub mod task;
 use crate::{
     images::Draft,
     provider::{Provider, clean},
@@ -16,11 +17,19 @@ mod platform {
     use super::*;
     #[derive(PartialEq)]
     pub struct Element;
+    impl Element {
+        pub fn value_is(&self, _: &str) -> Option<bool> {
+            None
+        }
+    }
     const NOTICE: &str = "Native desktop control requires macOS.";
     pub fn permissions() -> (bool, bool) {
         (false, false)
     }
     pub fn apps() -> Result<Vec<App>> {
+        bail!(NOTICE)
+    }
+    pub fn launch(_: &str) -> Result<()> {
         bail!(NOTICE)
     }
     pub fn read(_: &App) -> Result<View> {
@@ -48,6 +57,8 @@ struct Control {
     role: String,
     label: String,
     actions: Vec<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    empty: Option<bool>,
     #[serde(skip)]
     element: platform::Element,
 }
@@ -59,7 +70,7 @@ struct View {
     truncated: bool,
 }
 
-#[derive(Debug, Deserialize, Serialize)]
+#[derive(Debug, Deserialize, Serialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 struct Action {
     action: String,
@@ -79,7 +90,11 @@ impl View {
             "Control does not support this action."
         );
         ensure!(
-            action.text.len() <= 4096 && !action.text.chars().any(char::is_control),
+            action.text.len() <= 4096
+                && action
+                    .text
+                    .chars()
+                    .all(|c| !c.is_control() && crate::provider::visible(c)),
             "Text must be a single line up to 4,096 bytes."
         );
         ensure!(
@@ -116,11 +131,15 @@ impl View {
 }
 
 fn resolve(name: &str) -> Result<App> {
+    find_app(platform::apps()?, name)
+}
+
+fn find_app(apps: Vec<App>, name: &str) -> Result<App> {
     ensure!(
         !name.is_empty(),
         "Specify a visible app name or PID from /computer apps."
     );
-    let mut apps = platform::apps()?
+    let mut apps = apps
         .into_iter()
         .filter(|a| a.name.eq_ignore_ascii_case(name) || a.pid.to_string() == name);
     let app = apps
@@ -219,7 +238,7 @@ impl Desktop {
         let (op, arg) = crate::split(input);
         match op {
             "" | "help" => println!(
-                "  /computer apps    /computer use APP    /computer state    /computer doctor\n  /computer ask TASK  share this app’s control labels for one suggestion\n  /computer run       perform the suggested step once    /computer cancel\n  /computer click N   /computer set N TEXT    /computer type N TEXT\n  /computer VERB N    use a listed action    /computer shot  attach window\n  /computer off       forget the selected app"
+                "  Say “use my computer to …” or /computer do TASK for a guided task.\n  /computer apps    /computer use APP    /computer state    /computer doctor\n  /computer ask TASK  share this app’s control labels for one suggestion\n  /computer run       perform the suggested step once    /computer cancel\n  /computer click N   /computer set N TEXT    /computer type N TEXT\n  /computer VERB N    use a listed action    /computer shot  attach window\n  /computer off       forget the selected app"
             ),
             "doctor" => println!("  {}", doctor()),
             "apps" => {
