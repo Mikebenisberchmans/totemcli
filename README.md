@@ -1,5 +1,7 @@
 # TotemCode CLI
 
+[![CI](https://github.com/brandontautuan/totemcode-cli/actions/workflows/ci.yml/badge.svg)](https://github.com/brandontautuan/totemcode-cli/actions/workflows/ci.yml) · [Contribute](CONTRIBUTING.md) · [Report a security issue](SECURITY.md)
+
 ```text
              ▟▌
      ˚      ▗█▘
@@ -242,4 +244,4 @@ When two or more files change, TotemCode saves a temporary plaintext record in `
 
 ## Development
 
-For repeatable CLI timings, router accuracy and a three-way comparison with direct Codex, see the [testing guide](docs/testing.md). The [contributor guide](CONTRIBUTORS.md) covers local checks, submitting a change and getting credit. The [roadmap](docs/roadmap.md) tracks the limits of the current verifier and the methodology for the optional live benchmark.
+For repeatable CLI timings, router accuracy and a three-way comparison with direct Codex, see the [testing guide](docs/testing.md). Run `make check` for local checks with synthetic fixtures. The [contribution guide](CONTRIBUTING.md) covers setup, platform requirements and submitting a change. The [roadmap](docs/roadmap.md) tracks the limits of the current verifier and the methodology for the optional live benchmark.

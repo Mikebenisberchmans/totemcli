@@ -1,0 +1,37 @@
+# Contribute to TotemCode
+
+A bug report with a small, reproducible project is a great first contribution. Documentation, accessibility improvements, tests and code are all welcome.
+
+## Get started
+
+Clone the repository or your fork and create a branch from the version you want to change. Use stable Rust with rustfmt and Clippy, Git, Make and Python 3.10 or newer. From the repository root, run the following.
+
+```sh
+rustup component add rustfmt clippy
+make check
+```
+
+The first build downloads locked dependencies. Tests use temporary files, loopback HTTP servers and fake CLI workers. You need no account, provider key, local model or AWS connection. For a quick preview, run `cargo run --quiet --locked --example welcome`.
+
+| Goal | Command |
+| --- | --- |
+| Run one terminal test | `cargo build --locked && python3 tests/terminal.py -v -k same_file_reopen` |
+| Run Rust tests | `cargo test --locked --all-targets` |
+| Check formatting, Clippy and script syntax | `make lint` |
+| Exercise optimized builds, interruptions and recovery | `make check-release` |
+| Measure the local CLI without inference | `python3 tests/latency.py -n 30 target/release/totemcode` |
+
+Linux covers portable behavior. Isolated verification requires macOS with the Xcode command line tools and `sandbox-exec`. For the optional pytest case, use a Python installation with pytest on PATH. CI installs the version in [.github/requirements.txt](.github/requirements.txt). Report skipped checks, including the timing-sensitive process kill test. See the [testing guide](docs/testing.md) before running paid comparisons.
+
+## Where to work
+
+- [Terminal](src/terminal.rs) and [welcome screen](src/lib.rs) handle the interactive experience. Preserve plain script output and monochrome rendering.
+- [Provider](src/provider.rs) and [native adapters](src/native.rs) handle dispatch. Keep extra workers and sharing across accounts under user control.
+- [Repair](src/solve.rs), [verification](src/verify.rs) and [workspace](src/workspace.rs) enforce the review boundary. Models propose changes. Only the operator can authorize writes.
+- [Terminal tests](tests/terminal.py) exercise the CLI through a real pseudo-terminal. Use small synthetic fixtures and add a regression for the behavior you change.
+
+## Submit a pull request
+
+Keep changes focused. Include the problem, test evidence and platform limits. For a terminal change, show a sanitized before and after at typical and narrow widths. For performance changes, report the comparison build and sample count. Add your preferred credit to [CONTRIBUTORS.md](CONTRIBUTORS.md) if you like.
+
+CI runs on pushes and pull requests with read-only repository access. It checks Linux, the optimized macOS build, workflow syntax and the locked dependencies. Keep live providers, account data, credentials and generated benchmark artifacts out of Git. Follow the [security policy](SECURITY.md) and [community guidelines](CODE_OF_CONDUCT.md).

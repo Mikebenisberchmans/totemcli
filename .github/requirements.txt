@@ -1,0 +1,2 @@
+# Only needed for the macOS pytest integration test.
+pytest==9.2.0

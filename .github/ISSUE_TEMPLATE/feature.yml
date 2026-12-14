@@ -1,0 +1,22 @@
+name: Feature request
+description: Suggest a workflow or improvement
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: What are you trying to do?
+      description: Describe the workflow and where it gets difficult. Use synthetic examples.
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: How should the CLI behave?
+      description: A short example command and its expected result are helpful.
+    validations:
+      required: true
+  - type: textarea
+    id: tradeoffs
+    attributes:
+      label: What trade-offs should we consider?
+      description: Consider latency, additional worker calls and what data a model would receive.

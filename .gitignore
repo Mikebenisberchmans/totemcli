@@ -2,6 +2,9 @@
 /target/
 __pycache__/
 *.py[cod]
+.venv/
+.pytest_cache/
+.ruff_cache/
 .DS_Store
 
 # Local sessions, profiles and provider settings
@@ -34,3 +37,5 @@ credentials*
 *.onnx
 /models/
 /output/
+/outputs/
+*.log
