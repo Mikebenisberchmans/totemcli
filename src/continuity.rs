@@ -113,10 +113,7 @@ impl State {
         let rule = directive(task);
         if self.goal.is_empty() && !(project && rule) {
             self.goal.clone_from(&self.latest);
-        } else if rule
-            && !self.goal.contains(task)
-            && !self.decisions.iter().any(|d| d.text == task)
-        {
+        } else if rule && self.goal != task && !self.decisions.iter().any(|d| d.text == task) {
             if self.decisions.len() == 16 {
                 eprintln!("  Decision list full · /memory to review and replace a rule");
                 return;
@@ -166,6 +163,7 @@ impl State {
         } else {
             let turn = id
                 .parse::<u64>()
+                .ok()
                 .context("Use a turn number from /memory.")?;
             let index = self
                 .decisions
@@ -173,14 +171,16 @@ impl State {
                 .position(|d| d.turn == turn)
                 .context("No decision at that turn. Check /memory.")?;
             let old = self.decisions.remove(index);
-            // Do not reintroduce a superseded rule through the rolling window.
-            self.history.clear();
-            if self.latest.contains(&old.text) {
-                self.latest.clear();
+            // Remove the original exchange without touching an independent goal.
+            let mut keep = Vec::new();
+            for pair in self.history.chunks_exact(2) {
+                if pair[0]["content"].as_str() != Some(&old.text) {
+                    keep.extend_from_slice(pair);
+                }
             }
-            if self.goal.contains(&old.text) {
-                self.goal = self.goal.replace(&old.text, text);
-                self.pinned &= !self.goal.is_empty();
+            self.history = keep;
+            if self.latest == old.text {
+                self.latest.clear();
             }
             if action == "/replace" {
                 self.decisions.insert(
@@ -216,8 +216,45 @@ impl State {
             }
             first -= 2;
         }
+        // A long last answer must not evict the question it answers.
+        if first == self.history.len() && first >= 2 {
+            first -= 2;
+            let pair = &mut self.history[first..];
+            let question = pair[0]["content"].as_str().map_or(0, str::len);
+            let answer = pair[1]["content"].as_str().map_or(0, str::len);
+            let left = question.min(bytes - answer.min(bytes / 2));
+            for (message, limit) in pair.iter_mut().zip([left, bytes - left]) {
+                if let Some(text) = message["content"].as_str()
+                    && text.len() > limit
+                {
+                    let half = (limit - " … ".len()) / 2;
+                    let head = &text[..text.floor_char_boundary(half)];
+                    let tail = &text[text.ceil_char_boundary(text.len() - half)..];
+                    message["content"] = format!("{head} … {tail}").into();
+                }
+            }
+        }
         self.history.drain(..first);
     }
+}
+
+#[test]
+fn compact_keeps_the_newest_question_and_both_ends_of_a_long_answer() {
+    let mut state = State {
+        history: vec![
+            json!({"content":"previous"}),
+            json!({"content":"old"}),
+            json!({"content":"What changed?"}),
+            json!({"content": format!("start {} end", "界".repeat(9000))}),
+        ],
+        ..Default::default()
+    };
+    state.trim_history(Window::Lean);
+    assert_eq!(state.history.len(), 2);
+    assert_eq!(state.history[0]["content"], "What changed?");
+    let reply = state.history[1]["content"].as_str().unwrap();
+    assert!(reply.starts_with("start ") && reply.ends_with(" end"));
+    assert!(state.history_bytes() <= Window::Lean.budget().1);
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -572,6 +609,9 @@ impl Session {
             ensure!(!model.is_empty(), "Choose a model first with /model NAME.");
             if model != self.state.model {
                 if !self.state.model.is_empty() {
+                    println!(
+                        "  Agent changed model · cleared earlier chat. Loading this worker's own notes."
+                    );
                     self.state.forget();
                 }
                 self.state.model = model;
@@ -597,10 +637,7 @@ impl Session {
             value
         };
         ensure!(
-            !model.is_empty()
-                && model.len() <= 512
-                && !model.chars().any(char::is_whitespace)
-                && model.chars().all(crate::provider::visible),
+            crate::provider::valid_worker(model),
             "Use a model ID, @profile or off."
         );
         ensure!(

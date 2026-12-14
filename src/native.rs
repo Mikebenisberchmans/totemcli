@@ -377,7 +377,26 @@ impl Adapter {
                 Self::Codex => name.starts_with("ANTHROPIC_"),
                 Self::Claude => name.starts_with("OPENAI_") || name.starts_with("CODEX_"),
             };
+            let cloud = [
+                "AWS_",
+                "GH_",
+                "GITHUB_",
+                "GITLAB_",
+                "AZURE_",
+                "GOOGLE_",
+                "CLOUDSDK_",
+                "NPM_",
+                "STRIPE_",
+                "VAULT_",
+            ]
+            .iter()
+            .any(|prefix| name.starts_with(prefix));
             if unrelated
+                || cloud
+                || matches!(
+                    name.as_ref(),
+                    "SSH_AUTH_SOCK" | "DATABASE_URL" | "NODE_AUTH_TOKEN" | "GIT_ASKPASS"
+                )
                 || name.starts_with("TOTEMCLI_")
                 || name.starts_with("TOTEMCODE_")
                 || matches!(name.as_ref(), "PWD" | "OLDPWD")

@@ -144,6 +144,7 @@ class McpTests:
             for cmd in (b"/mcp", b"/summon", b"/tools", b"/connect", b"/model"):
                 self.assertIn(cmd, first)
             self.wizard(master, b"\x1b[A", "\x1b[7m /quit ")
+            self.wizard(master, b"\x1b[B", "\x1b[7m /help ")
             self.wizard(master, b"\x1b[B", "\x1b[7m /mcp ")
             self.wizard(master, b"\x1b[B", "\x1b[7m /connect ")
             self.wizard(master, b"\t", "1/1")
@@ -151,7 +152,7 @@ class McpTests:
             menu = prompt(wait_for="Connect an API")
             self.assertIn("OpenRouter", menu)
             prompt("6")
-            self.wizard(master, b"/", "\x1b[7m /mcp ")
+            self.wizard(master, b"/", "\x1b[7m /help ")
             self.wizard(master, b"sum", "1/1")
             self.wizard(master, b"\r", "❯ /summon ")
             self.assertFalse(self.server.calls)
@@ -163,6 +164,7 @@ class McpTests:
         master, proc, prompt = self.interactive(columns=99)
         prompt()
         self.wizard(master, b"/", "Enter select")
+        self.wizard(master, b"\x1b[B", "\x1b[7m /mcp ")
         os.write(master, b"\r")
         menu = prompt(wait_for="MCP servers")
         for text in ["codex:local", "claude:shared", "claude:personal"]:

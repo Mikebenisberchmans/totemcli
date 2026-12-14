@@ -441,7 +441,7 @@ pub fn parse(mut line: &str) -> Result<Option<Request<'_>>> {
     let both = !command && take(&mut line, &["both"]).is_some();
     let article = take(&mut line, &["a", "an", "another"]).is_some();
     let first = word(line).0;
-    let count = match first.to_ascii_lowercase().as_str() {
+    let mut count = match first.to_ascii_lowercase().as_str() {
         "one" => Some(1),
         "two" => Some(2),
         "three" => Some(3),
@@ -489,8 +489,32 @@ pub fn parse(mut line: &str) -> Result<Option<Request<'_>>> {
     if noun.is_none() {
         noun = take(&mut line, AGENTS);
     }
-    if command && noun.is_none() && names.is_empty() && article {
+    // Generic workers and agents are also programming concepts. Require
+    // explicit delegation for ambiguous nouns, not just a leading verb.
+    if !command
+        && names.is_empty()
+        && let Some(kind) = noun
+    {
+        let generic = matches!(
+            kind.to_ascii_lowercase().as_str(),
+            "worker" | "workers" | "agent" | "agents"
+        );
+        let next = word(line).0.to_ascii_lowercase();
+        if generic
+            && (matches!(
+                next.as_str(),
+                "thread" | "threads" | "pool" | "queue" | "class" | "process" | "processes" | "as"
+            ) || (verb.eq_ignore_ascii_case("use")
+                && count.is_none()
+                && !parallel
+                && !line.ends_with(" in parallel")))
+        {
+            return Ok(None);
+        }
+    }
+    if command && noun.is_none() && names.is_empty() && (article || count.is_some()) {
         line = original;
+        count = None;
     }
     if !command
         && (!address::assignment(verb, line)
@@ -839,7 +863,10 @@ impl Session {
                                     println!("\n  {title}");
                                     terminal::reply::block(&clean(&text))?;
                                 } else {
-                                    println!("\n  {title}  ·  {seconds:.1}s\n{}", clean(&text));
+                                    crate::output_line(format_args!(
+                                        "\n  {title}  ·  {seconds:.1}s\n{}",
+                                        clean(&text)
+                                    ))?;
                                 }
                                 replies.push(format!("@{id}\n{text}"));
                             }
@@ -1065,6 +1092,9 @@ mod tests {
             parse("spawn 4 independent workers to test")?.unwrap().count,
             4
         );
+        let ambiguous = parse("/summon 3 sum problem: find all triplets")?.unwrap();
+        assert_eq!(ambiguous.count, 2);
+        assert_eq!(ambiguous.task, "3 sum problem: find all triplets");
         assert!(parse("summon 5 agents to test").is_err());
         assert!(parse("summon agents").is_err());
         Ok(())

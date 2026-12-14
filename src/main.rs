@@ -53,6 +53,7 @@ TotemCLI    totemcli [--model NAME] [--file PATH] [--edit | --solve] [PROMPT]
   --resume NAME    Reopen a session. Add --diff to print a saved proposal
   --recover        Inspect an interrupted multi-file apply in this directory
 
+  /help            Show all commands and keyboard shortcuts
   /mcp             Connect tools from Codex or Claude Code
   /connect         Add an API key · /connect PROVIDER @NAME pools it
   /summon TASK     Start parallel agents for one task
@@ -64,7 +65,6 @@ TotemCLI    totemcli [--model NAME] [--file PATH] [--edit | --solve] [PROMPT]
   /agent [NAME]    Select Solo, automatic routing or a profile
   Talk to Claude   Switch this chat · ask Claude to … for one message
   /settings        Change model, agent, context and automatic backup
-  /help            Show all commands and keyboard shortcuts
   /disconnect      Remove active API or /disconnect @NAME for a pooled model
   Ctrl+S           Select a screen area to attach on macOS · Esc cancels
   Ctrl+V           Paste a clipboard image in your draft · /paste also works
@@ -83,15 +83,15 @@ TotemCLI    totemcli [--model NAME] [--file PATH] [--edit | --solve] [PROMPT]
   /open PATH       Attach a file or use /open #1 after /find
   /add PATH        Add an editable file · /add clear keeps the first
   /create PATH     Plan a new file in an existing directory · writes only on /apply
-  /close           Detach source and checks, clear conversation and proposal
+  /close           Detach source and checks, clear chat after pending edits are resolved
   /agents          Show personal profiles
   /stop N          Stop one active worker · Ctrl+C stops the whole run
   /goal TEXT       Pin a goal across files · /goal clear to forget chat and goal
   /memory          View project notes · on, off, reload or clear
   /remember TEXT   Remember a project decision without sending a prompt
   /decision TEXT   Keep a session rule alongside automatically captured decisions
-  /replace N TEXT  Revise the decision from turn N and clear old chat
-  /forget N        Remove a decision and clear old chat
+  /replace N TEXT  Revise a decision and remove its old exchange
+  /forget N        Remove a decision and its original exchange
   /fallback MODE   solo to allow direct work after abstention · off to stop
   @name TASK       Ask a specific profile
   @auto TASK       Route to one specialist
@@ -112,8 +112,10 @@ TotemCLI    totemcli [--model NAME] [--file PATH] [--edit | --solve] [PROMPT]
   /apply           Write the reviewed changes if all inputs still match
   /recover         Inspect interrupted writes · diff, finish, undo or keep
   /discard         Drop the proposal
-  /clear           Clear context and reset the team to solo
+  /clear chat      Clear chat only, retaining notes, files and pending edits
+  /clear           Reset chat, attachments, checks and team to solo
   /status          Show the active model, provider and file
+  /update          Show release status and how to update this installation
   /quit            Exit · Ctrl+C twice at the prompt · Esc twice to clear the draft
 
 Set TOTEMCLI_BASE_URL to an OpenAI-compatible API root, including /v1.
@@ -394,6 +396,13 @@ impl Session {
 
     async fn choose(&self, task: &str) -> Result<Option<&Agent>> {
         let (chosen, ms) = self.route(task).await?;
+        if chosen.is_none()
+            && self.provider.router.is_none()
+            && !self.provider.pool.members.is_empty()
+        {
+            eprintln!("  No eligible pool member · check /pool limits and context sizes.");
+            return Ok(None);
+        }
         let target = chosen.map_or("abstained", |a| a.id.as_str());
         if let Some(member) = self.provider.pool.get(target) {
             eprintln!("  route · @{target} · {} · {ms:.3} ms", member.agent.name);
@@ -889,10 +898,8 @@ impl Session {
                         a.id,
                         native::describe(a.display_model(&self.state.model))
                     );
-                } else {
-                    println!(
-                        "  Router abstained · no job started · /fallback solo allows direct work on @auto"
-                    );
+                } else if self.provider.router.is_some() || self.provider.pool.members.is_empty() {
+                    println!("  Router abstained · /fallback solo allows direct work on @auto");
                 }
             }
             "/summon" => return self.ask(line, false, true, false).await,
@@ -909,6 +916,10 @@ impl Session {
             }
             "/solve" => self.solve(arg, true).await?,
             "/check" if arg == "pending" => {
+                ensure!(
+                    !self.state.inputs.is_empty(),
+                    "Select /test PATH first. The pending edit is unchanged."
+                );
                 // A setup error, interrupt or process crash must not leave an
                 // earlier green result attached to a new verification attempt.
                 self.state
@@ -961,7 +972,10 @@ impl Session {
                     tests[0].path,
                     result.output
                 );
-                println!("  Passed {} · {}", tests[0].path, result.evidence);
+                output_line(format_args!(
+                    "  Passed {} · {}",
+                    tests[0].path, result.evidence
+                ))?;
                 result.show_output(&tests[0].path, self.interactive);
             }
             "/diff" => self.diff()?,
@@ -1023,7 +1037,18 @@ impl Session {
                 self.state.proposal = None;
                 println!("  No pending changes.");
             }
+            "/clear" if arg == "chat" => {
+                self.state.history.clear();
+                self.state.latest.clear();
+                self.discussion = None;
+                println!("  Chat cleared · notes, selected files and pending edits kept.");
+            }
             "/close" | "/clear" => {
+                ensure!(arg.is_empty(), "Use /clear chat, /clear or /close.");
+                ensure!(
+                    self.state.proposal.is_none() && !self.state.review_paused(),
+                    "Pending change kept. Use /clear chat or /discard first."
+                );
                 self.clear();
                 self.reset_conversation();
                 self.matches.clear();
@@ -1036,7 +1061,7 @@ impl Session {
                     self.state.team.clear();
                     self.state.race = false;
                 }
-                println!("  Cleared session context and any pending change.");
+                println!("  Cleared chat, attachments and checks.");
             }
             _ if action.starts_with('/') => bail!("Unknown command. Use /help."),
             _ => {
@@ -1068,8 +1093,15 @@ impl Session {
         allow_mention: bool,
         trace: bool,
     ) -> impl Future<Output = Result<Option<Invocation>>> + 'a {
-        let (target, task) = if allow_mention && input.starts_with('@') {
-            split(input)
+        let (head, tail) = split(input);
+        let (target, task) = if allow_mention
+            && head.strip_prefix('@').is_some_and(|id| {
+                !id.is_empty()
+                    && id
+                        .bytes()
+                        .all(|c| c.is_ascii_alphanumeric() || b"-_".contains(&c))
+            }) {
+            (head, tail)
         } else {
             ("", input)
         };
@@ -1416,8 +1448,23 @@ fn split(line: &str) -> (&str, &str) {
         .unwrap_or((line, ""))
 }
 
+#[cfg(unix)]
+async fn shutdown() -> Result<()> {
+    use tokio::signal::unix::{SignalKind, signal};
+    let mut term = signal(SignalKind::terminate())?;
+    let mut hup = signal(SignalKind::hangup())?;
+    tokio::select! { _ = term.recv() => {}, _ = hup.recv() => {} }
+    Ok(())
+}
+
+#[cfg(not(unix))]
+async fn shutdown() -> Result<()> {
+    std::future::pending().await
+}
+
 async fn interruptible<T>(task: impl Future<Output = Result<T>>) -> Result<T> {
     tokio::select! {
+        signal = shutdown() => {signal?; bail!("Stopped locally.")},
         _ = tokio::signal::ctrl_c() => bail!("Interrupted locally. Remote execution may continue."),
         result = task => result,
     }
@@ -1429,6 +1476,16 @@ fn run_async<T>(task: impl Future<Output = Result<T>>) -> Result<T> {
         .enable_all()
         .build()?
         .block_on(task)
+}
+
+// A downstream reader may close early. Limit this exception to stdout:
+// a broken worker, tool or verifier pipe must still fail the request.
+fn output_line(value: impl std::fmt::Display) -> io::Result<()> {
+    use std::io::Write;
+    match writeln!(io::stdout(), "{value}") {
+        Err(e) if e.kind() == io::ErrorKind::BrokenPipe => Ok(()),
+        result => result,
+    }
 }
 
 fn main() -> Result<()> {
@@ -1478,11 +1535,11 @@ fn main() -> Result<()> {
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "-h" | "--help" => {
-                println!("{HELP}");
+                output_line(HELP)?;
                 return Ok(());
             }
             "-V" | "--version" => {
-                println!("totemcli {}", env!("CARGO_PKG_VERSION"));
+                output_line(concat!("totemcli ", env!("CARGO_PKG_VERSION")))?;
                 return Ok(());
             }
             "--agent" => agent = Some(args.next().context("Expected an agent name")?),
@@ -1554,7 +1611,10 @@ fn main() -> Result<()> {
                 prompt.extend(args);
                 break;
             }
-            _ if arg.starts_with('-') => bail!("Unknown option. Use --help."),
+            _ if arg.starts_with('-') => bail!(
+                "Unknown option {}. Use --help.",
+                provider::clean(arg.split('=').next().unwrap())
+            ),
             _ => prompt.push(arg),
         }
     }
@@ -1609,7 +1669,7 @@ fn main() -> Result<()> {
                 prompt.join(" ").trim(),
                 &guards,
             )))?;
-            println!("{}", result.json());
+            output_line(result.json())?;
             return Ok(());
         }
     }
@@ -1706,10 +1766,9 @@ fn main() -> Result<()> {
     }
     if route {
         let (chosen, ms) = run_async(interruptible(session.route(prompt.join(" ").trim())))?;
-        println!(
-            "{}",
-            json!({"agentId": chosen.map(|a| &a.id), "abstained": chosen.is_none(), "route_ms": ms})
-        );
+        output_line(
+            json!({"agentId": chosen.map(|a| &a.id), "abstained": chosen.is_none(), "route_ms": ms}),
+        )?;
         return Ok(());
     }
     if let Some((pair, race)) = team {
@@ -1740,6 +1799,10 @@ fn main() -> Result<()> {
         );
         eprintln!("  Read only · {}", session.state.inputs.join(", "));
         if !check && !solve && !(io::stdin().is_terminal() && io::stdout().is_terminal()) {
+            ensure!(
+                named.is_none(),
+                "Use --project with --session in a terminal or add --check or --solve."
+            );
             return Ok(());
         }
     }
@@ -1763,7 +1826,8 @@ fn main() -> Result<()> {
         // its exact policy, and scripted jobs require an explicit --backup.
         session.state.settings.auto_backup = !resuming;
     }
-    if (interactive || resuming)
+    if interactive
+        && !resuming
         && !explicit_model
         && session.state.model.is_empty()
         && env::var_os("HOME").is_some()
@@ -1817,7 +1881,7 @@ fn main() -> Result<()> {
             &id,
             resume,
             &session.root,
-            &session.provider,
+            &mut session.provider,
             &session.profiles,
             &mut session.state,
         )?);
@@ -1825,7 +1889,7 @@ fn main() -> Result<()> {
             session.model_source = "resumed session";
             session.sync_native();
         }
-        if !resume && (interactive || check) {
+        if !resume && (interactive || check || trace && prompt.is_empty()) {
             session.checkpoint("idle")?;
         }
     }
@@ -1833,14 +1897,14 @@ fn main() -> Result<()> {
         return session.diff();
     }
     if trace && prompt.is_empty() {
-        return run_async(session.ask("", false, false, true)).map(drop);
+        return run_async(interruptible(session.ask("", false, false, true))).map(drop);
     }
     if check {
         ensure!(
             !edit && !solve && prompt.is_empty(),
             "Use --check with --file and --test only"
         );
-        return run_async(session.command("/check")).map(drop);
+        return run_async(interruptible(session.command("/check"))).map(drop);
     }
     if interactive {
         return run_async(Box::pin(terminal::run(session, startup_warning)));
@@ -1849,11 +1913,25 @@ fn main() -> Result<()> {
     let piped = input.is_empty() && !io::stdin().is_terminal();
     if piped {
         io::stdin().take(32001).read_to_string(&mut input)?;
-        ensure!(input.len() <= 32000, "Piped input too long");
+        ensure!(input.len() <= 32000, "Piped input exceeds 32,000 bytes");
     }
     ensure!(
         !input.trim().is_empty(),
         "Provide a prompt or run in a terminal. See --help."
+    );
+    let first = split(input.trim()).0;
+    ensure!(
+        first == "/summon" || first.strip_prefix('/').is_none_or(|s| s.contains('/')),
+        "Use slash commands interactively. Nothing sent."
+    );
+    ensure!(
+        !session.state.model.is_empty()
+            || first.starts_with('@')
+            || first == "/summon"
+            || !session.state.settings.agent.is_empty()
+            || solve
+            || fix,
+        "Choose a worker with --model NAME or set TOTEMCLI_MODEL. Nothing sent."
     );
     session.checkpoint("turn")?;
     let outcome = if fix {

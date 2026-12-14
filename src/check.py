@@ -19,7 +19,9 @@ def missing(error):
     )
 
 
-marker = sys.argv.pop()
+marker = sys.stdin.buffer.read(32).decode("ascii")
+if len(marker) != 32:
+    setup_error("Incomplete check channel.")
 sys.argv = sys.argv[1:]
 entry = sys.argv[0]
 with open(entry, "rb") as check_file:

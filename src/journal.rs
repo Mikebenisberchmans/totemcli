@@ -132,7 +132,7 @@ impl Journal {
         name: &str,
         resume: bool,
         root: &Path,
-        provider: &Provider,
+        provider: &mut Provider,
         profiles: &[Agent],
         state: &mut State,
     ) -> Result<Self> {
@@ -156,24 +156,33 @@ impl Journal {
         } else {
             profiles
         };
-        let mut binding = serde_json::to_vec(&(
-            1,
-            root,
-            &provider.base,
-            &provider.router,
-            profiles,
-            profiles
-                .iter()
-                .map(|a| (&a.model, &a.instructions))
-                .collect::<Vec<_>>(),
-        ))?;
-        bind_pool(provider, &mut binding, false)?;
-        let binding = format!("{:x}", Sha256::digest(binding));
+        let scope = |provider: &Provider| -> Result<String> {
+            let mut binding = serde_json::to_vec(&(
+                1,
+                root,
+                &provider.base,
+                &provider.router,
+                profiles,
+                profiles
+                    .iter()
+                    .map(|a| (&a.model, &a.instructions))
+                    .collect::<Vec<_>>(),
+            ))?;
+            bind_pool(provider, &mut binding, false)?;
+            Ok(format!("{:x}", Sha256::digest(binding)))
+        };
+        // An explicit --model session may have deliberately bypassed a saved API.
+        // Try its original binding first. Never send data to a different endpoint.
+        let mut binding = scope(provider)?;
         let path = dir.join(format!("{name}.json"));
         let lock_path = path.with_extension("lock");
         ensure!(
             !path.is_symlink() && !lock_path.is_symlink(),
             "Session links are not allowed"
+        );
+        ensure!(
+            !resume || path.is_file(),
+            "Cannot read session. Check the name and try again."
         );
         let lock = File::options()
             .read(true)
@@ -188,6 +197,10 @@ impl Journal {
         if resume {
             let data = read_bounded(&path, 12_000_000).context("Cannot read session")?;
             let record: Record<State> = serde_json::from_slice(&data).context("Invalid session")?;
+            if record.binding != record.state.bound_to(&binding) {
+                provider.restore_connection()?;
+                binding = scope(provider)?;
+            }
             ensure!(
                 record.binding == record.state.bound_to(&binding),
                 "Workspace, provider or agent profiles changed. Open a new session."

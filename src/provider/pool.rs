@@ -470,9 +470,14 @@ impl Pool {
     pub fn ranked(&self, task: &str, extra_bytes: usize) -> Vec<&Member> {
         let lower = task.to_ascii_lowercase();
         let tokens = (task.len() + extra_bytes).div_ceil(3) + 512;
+        let word = |needle: &&str| {
+            lower
+                .split(|c: char| !c.is_alphanumeric() && c != '-')
+                .any(|w| w == *needle)
+        };
         let review = ["review", "audit", "regression", "critique"]
             .iter()
-            .any(|s| lower.contains(s));
+            .any(word);
         let complex = tokens > 4000
             || task.len() > 600
             || [
@@ -488,7 +493,7 @@ impl Pool {
                 "fix",
             ]
             .iter()
-            .any(|s| lower.contains(s));
+            .any(word);
         let role = if review {
             "review"
         } else if complex {

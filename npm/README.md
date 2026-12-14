@@ -13,6 +13,8 @@ For a permanent install, run `npm install --global totemcli` and start with `tot
 - **Remember project decisions.** Use /remember followed by a rule. /memory shows project notes. /memory off clears saved notes and turns off persistence for the current project and worker.
 - **Control sharing.** Fresh interactive sessions can use the other installed coding CLI when a usage limit is reached. This can share the task and selected context and incur charges. Use /backup off and /default to disable it.
 
+- **Get updates.** An interactive session highlights new releases in green. Use `/update` for instructions, or run `npm install -g totemcli@latest` in your shell. Set `TOTEMCLI_NO_UPDATE_CHECK=1` to skip the background npm metadata request.
+
 Use your own accounts. No hosted router, credentials or weights are included. Some features, including isolated verification and desktop control, require macOS.
 
 [Full guide](https://github.com/brandontautuan/totemcli#readme) · [MIT license](https://github.com/brandontautuan/totemcli/blob/main/LICENSE)

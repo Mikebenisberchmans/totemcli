@@ -24,9 +24,9 @@ pub fn edit_format(files: &[Source]) -> String {
     } else {
         r#"Return only {"edits":[{"file":1,"before":"old text","after":"new text"}]}. Use the supplied 1-based file numbers. Include one unique exact nonempty replacement per changed file and omit unchanged files. Never name a path, edit a check or include markdown."#
     };
-    if files.iter().any(|s| s.create) {
+    if files.iter().any(|s| s.create || s.text.is_empty()) {
         format!(
-            r#"{instruction} Exception for every file flagged create=true: use an empty string for "before" and supply the entire new file in "after". Include all new files."#
+            r#"{instruction} Exception for an empty file or a file flagged create=true: use an empty string for "before" and supply the entire new file in "after". Include all new files."#
         )
     } else {
         instruction.to_owned()
@@ -218,7 +218,7 @@ impl Job<'_> {
                         }
                         return Ok((proposal, attempt));
                     }
-                    format!("Test failed: {}", outcome.output)
+                    format!("Test failed: {}", outcome.feedback())
                 }
                 Err(err) => format!("Rejected edit: {err:#}"),
             };
@@ -495,7 +495,9 @@ impl Session {
             task,
             files,
             tests,
-            failure: baseline.filter(|c| !c.passed).map(|c| c.output),
+            failure: baseline
+                .filter(|c| !c.passed)
+                .map(|c| c.feedback().to_owned()),
             handoff: reviewed,
             named: group.as_ref().is_some_and(|group| !group.names.is_empty()),
         };

@@ -8,7 +8,10 @@ use std::{
     process::Stdio,
     time::Duration,
 };
-use tokio::{io::AsyncReadExt, process::Command};
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    process::Command,
+};
 
 #[path = "cargo_check.rs"]
 mod cargo_check;
@@ -21,6 +24,34 @@ pub struct Check {
 }
 
 impl Check {
+    // Runner output is untrusted local data, even when the test is public.
+    // Send only fixed categories to a repair worker, never stdout or stderr.
+    pub fn feedback(&self) -> &'static str {
+        for kind in [
+            "AssertionError",
+            "TypeError",
+            "IndexError",
+            "KeyError",
+            "ValueError",
+            "NameError",
+            "AttributeError",
+            "SyntaxError",
+            "ZeroDivisionError",
+            "OverflowError",
+        ] {
+            if self.output.lines().any(|line| {
+                line == kind || line.strip_prefix(kind).is_some_and(|s| s.starts_with(':'))
+            }) {
+                return kind;
+            }
+        }
+        if self.output.contains("error[E") {
+            "Compilation failed. Check the types and signatures against the selected tests."
+        } else {
+            "Check failed. Compare the implementation with the selected tests."
+        }
+    }
+
     pub fn summary(&self) -> String {
         let (primary, guards) = self
             .evidence
@@ -57,6 +88,9 @@ impl Check {
 }
 
 fn executable(name: &str) -> Result<PathBuf> {
+    if Path::new(name).is_absolute() {
+        return Ok(PathBuf::from(name));
+    }
     std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default())
         .filter(|p| p.is_absolute())
         .map(|p| p.join(name))
@@ -83,7 +117,9 @@ const RULES: &str = r#"
 (deny default)
 (import "system.sb")
 (deny network*)
-(allow sysctl-read file-read-metadata process-info*)
+(deny process-info*)
+(allow process-info* (target self))
+(allow sysctl-read (sysctl-name-prefix "hw.") (sysctl-name "kern.osrelease"))
 (allow process-exec (literal (param "PROGRAM")))
 (allow file-read* file-map-executable
     (subpath (param "WORK")) (subpath (param "RUNTIME"))
@@ -92,7 +128,7 @@ const RULES: &str = r#"
 (allow file-write* (literal "/dev/null"))
 "#;
 const COMPILER: &str = r#"
-(allow process-fork process-exec)
+(allow process-fork process-exec file-read-metadata sysctl-read)
 (allow file-read* file-map-executable (subpath (param "DEVELOPER"))
     (literal "/private/etc/ssl/openssl.cnf") (subpath "/Library/Developer") (subpath "/usr/bin") (subpath "/bin"))
 (allow file-write* (subpath (param "BUILD")) (literal (param "LOCKFILE")))
@@ -145,18 +181,43 @@ enum Proof<'a> {
 }
 
 fn rust_count(output: &str) -> Option<usize> {
-    output.lines().rev().find_map(|line| {
-        line.strip_prefix("test result: ok. ")?
-            .split_whitespace()
-            .next()?
-            .parse()
-            .ok()
-    })
+    // libtest prints one line per case and a final summary. Require both
+    // and reconcile them with the announced inventory. Ignore no extra reports.
+    let mut lines = output.trim().lines();
+    let mut header = lines.next()?.split_whitespace();
+    if header.next()? != "running" {
+        return None;
+    }
+    let total: usize = header.next()?.parse().ok()?;
+    let mut passed = 0;
+    let mut ignored = 0;
+    for line in lines.filter(|l| !l.is_empty()) {
+        if line.starts_with("test result:") {
+            let prefix = format!(
+                "test result: ok. {passed} passed; 0 failed; {ignored} ignored; 0 measured; 0 filtered out;"
+            );
+            return (line.starts_with(&prefix)
+                && output.trim_end().ends_with(line)
+                && output.matches("test result:").count() == 1
+                && total == passed + ignored)
+                .then_some(passed);
+        }
+        let (_, outcome) = line.strip_prefix("test ")?.rsplit_once(" ... ")?;
+        match outcome {
+            "ok" => passed += 1,
+            s if s == "ignored" || s.starts_with("ignored, ") => ignored += 1,
+            _ => return None,
+        }
+    }
+    None
 }
 
 async fn capture(cmd: &mut Command, fail_code: i32, proof: Proof<'_>) -> Result<Check> {
     #[cfg(unix)]
     cmd.process_group(0);
+    if matches!(proof, Proof::Python(..)) {
+        cmd.stdin(Stdio::piped());
+    }
     let child = cmd
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -164,6 +225,16 @@ async fn capture(cmd: &mut Command, fail_code: i32, proof: Proof<'_>) -> Result<
         .context("Sandbox unavailable. Refusing unsandboxed verification.")?;
     let mut worker = crate::native::Worker(child);
     let child = &mut worker.0;
+    if let Proof::Python(marker, _) = proof {
+        // Consume the challenge before loading any selected files. Never put it
+        // in the command line, environment, source tree or test diagnostics.
+        child
+            .stdin
+            .take()
+            .context("Missing check input")?
+            .write_all(marker.as_bytes())
+            .await?;
+    }
     async fn read(pipe: impl tokio::io::AsyncRead + Unpin) -> Result<String> {
         let mut buf = Vec::new();
         pipe.take(65_537).read_to_end(&mut buf).await?;
@@ -174,7 +245,18 @@ async fn capture(cmd: &mut Command, fail_code: i32, proof: Proof<'_>) -> Result<
         read(child.stdout.take().unwrap()),
         read(child.stderr.take().unwrap())
     )?;
+    #[cfg(unix)]
+    let group = child
+        .id()
+        .and_then(|id| rustix::process::Pid::from_raw(id as i32));
     let status = child.wait().await?;
+    #[cfg(unix)]
+    if matches!(proof, Proof::Compiler | Proof::Cargo)
+        && let Some(id) = group
+    {
+        // Build helpers that detached their output may outlive a successful compiler.
+        let _ = rustix::process::kill_process_group(id, rustix::process::Signal::KILL);
+    }
     // An imported module can terminate Python successfully before the checks run.
     let mut evidence = String::new();
     let stdout = match proof {
@@ -182,13 +264,16 @@ async fn capture(cmd: &mut Command, fail_code: i32, proof: Proof<'_>) -> Result<
             let (text, counts) = stdout
                 .rsplit_once(marker)
                 .context("Python exited before the check script completed")?;
-            let counts = counts
-                .split_whitespace()
-                .map(str::parse::<usize>)
-                .collect::<Result<Vec<_>, _>>()?;
-            let [assertions, cases, functions] = counts[..] else {
+            let mut fields = counts.split_whitespace();
+            let [Some(assertions), Some(cases), Some(functions)] =
+                std::array::from_fn(|_| fields.next().and_then(|s| s.parse::<u32>().ok()))
+            else {
                 bail!("Invalid verification counts")
             };
+            ensure!(
+                fields.next().is_none(),
+                "Unexpected output after verification"
+            );
             ensure!(assertions > 0 || cases > 0, "No Python checks executed");
             evidence = if pytest {
                 format!("pytest cases {cases}")
@@ -201,7 +286,20 @@ async fn capture(cmd: &mut Command, fail_code: i32, proof: Proof<'_>) -> Result<
         }
         _ => &stdout,
     };
-    if matches!(proof, Proof::Python(..)) && status.code() == Some(78) {
+    if matches!(proof, Proof::Python(..))
+        && (status.code() == Some(78)
+            || (!status.success()
+                && [
+                    "xcrun:",
+                    "dyld[",
+                    "PermissionError:",
+                    "Operation not permitted",
+                    "attempted relative import",
+                    "No usable temporary directory",
+                ]
+                .iter()
+                .any(|s| stderr.contains(s))))
+    {
         bail!(
             "Check setup failed. {}",
             stderr.chars().take(600).collect::<String>()
@@ -231,7 +329,7 @@ async fn capture(cmd: &mut Command, fail_code: i32, proof: Proof<'_>) -> Result<
         bail!("Check setup failed. {line}. Attach local modules with /with PATH or --with PATH.");
     }
     if status.success() && matches!(proof, Proof::Rust) {
-        let count = rust_count(&output).unwrap_or(0);
+        let count = rust_count(&output).context("Missing or inconsistent Rust test result")?;
         ensure!(count > 0, "No passing Rust tests were reported");
         evidence = format!("Rust tests {count}");
     }
@@ -304,7 +402,16 @@ async fn run(sources: &[Source], inputs: &[Source], pytest: bool) -> Result<Chec
     }
     let entry = work.join(&test.path);
     if test.path.ends_with(".py") {
-        let py = executable("python3")?.canonicalize()?;
+        let mut py = executable("python3")?.canonicalize()?;
+        if py == Path::new("/usr/bin/python3") {
+            py = tool_path("/usr/bin/xcrun", &["--find", "python3"], &work)
+                .await?
+                .canonicalize()?;
+            ensure!(
+                py != Path::new("/usr/bin/python3"),
+                "Check setup failed. Install Python or select an Xcode toolchain."
+            );
+        }
         let runtime = py
             .parent()
             .and_then(Path::parent)
@@ -316,7 +423,10 @@ async fn run(sources: &[Source], inputs: &[Source], pytest: bool) -> Result<Chec
         let framework = runtime.join("Resources/Python.app/Contents/MacOS/Python");
         let program = if framework.is_file() { &framework } else { &py };
         let mut cmd = isolated(&work, program, runtime, None);
-        let marker = format!("completed-{}", work.file_name().unwrap().to_string_lossy());
+        let mut nonce = [0u8; 16];
+        getrandom::fill(&mut nonce)
+            .map_err(|_| anyhow::anyhow!("Cannot initialize check channel"))?;
+        let marker = format!("{:032x}", u128::from_ne_bytes(nonce));
         let script = if pytest {
             fs::write(work.join(".build/empty.ini"), "[pytest]\n")?;
             cmd.env("PYTEST_DISABLE_PLUGIN_AUTOLOAD", "1");
@@ -324,9 +434,7 @@ async fn run(sources: &[Source], inputs: &[Source], pytest: bool) -> Result<Chec
         } else {
             include_str!("check.py")
         };
-        cmd.args(["-I", "-S", "-B", "-c", script])
-            .arg(entry)
-            .arg(&marker);
+        cmd.args(["-I", "-S", "-B", "-c", script]).arg(entry);
         let mut checked = capture(&mut cmd, 1, Proof::Python(&marker, pytest)).await?;
         checked.output = checked.output.replace(&format!("{}/", work.display()), "");
         return Ok(checked);
@@ -351,7 +459,7 @@ async fn run(sources: &[Source], inputs: &[Source], pytest: bool) -> Result<Chec
         rustc
             .env("SDKROOT", sdk)
             .args([
-                "--edition=2021",
+                "--edition=2024",
                 "--test",
                 "--crate-name",
                 "totem_check",
@@ -374,6 +482,20 @@ async fn run(sources: &[Source], inputs: &[Source], pytest: bool) -> Result<Chec
 #[cfg(all(test, target_os = "macos"))]
 mod tests {
     use super::*;
+    #[test]
+    fn rust_summary_must_reconcile_with_individual_results() {
+        let summary = "test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s";
+        assert_eq!(rust_count(summary), None);
+        assert_eq!(
+            rust_count(&format!("running 2 tests\ntest a ... ok\n{summary}")),
+            None
+        );
+        assert_eq!(
+            rust_count(&format!("running 1 test\ntest a ... ok\n{summary}")),
+            Some(1)
+        );
+    }
+
     fn file(path: &str, text: &str) -> Source {
         Source {
             path: path.into(),
@@ -467,7 +589,14 @@ class Check(unittest.TestCase):
     #[tokio::test]
     async fn early_python_exit_is_not_a_pass() {
         let checks = [file("checks.py", "import demo\nassert False")];
-        let result = check(&[file("demo.py", "import os; os._exit(0)")], &checks).await;
+        let result = check(
+            &[file(
+                "demo.py",
+                "import os; print('completed-placeholder 7 7 7',flush=True); os._exit(0)",
+            )],
+            &checks,
+        )
+        .await;
         assert!(
             matches!(result, Err(e) if e.to_string().contains("before the check script completed"))
         );

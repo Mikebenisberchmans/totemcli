@@ -19,7 +19,10 @@ except ImportError:
         "Use a Python installation with pytest on PATH, or select --test for plain assertions."
     )
 
-entry, marker = sys.argv[1:]
+entry = sys.argv[1]
+marker = sys.stdin.buffer.read(32).decode("ascii")
+if len(marker) != 32:
+    setup_error("Incomplete check channel.")
 sys.path[:0] = [os.getcwd(), os.path.dirname(entry)]
 
 

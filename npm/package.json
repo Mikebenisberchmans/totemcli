@@ -1,6 +1,6 @@
 {
   "name": "totemcli",
-  "version": "0.4.1",
+  "version": "0.4.2",
   "description": "A Rust coding assistant for your terminal. Use Codex, Claude Code or your own models and review their changes together.",
   "license": "MIT",
   "repository": {

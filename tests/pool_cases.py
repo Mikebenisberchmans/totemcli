@@ -189,7 +189,7 @@ class PoolTests:
         self.assertIn("usage limit", reply)
         b.hints = {"x-ratelimit-remaining-requests": 0}
         self.assertIn("reply from second", ask("hello again"))
-        self.assertIn("abstained", ask("/route hello"))
+        self.assertIn("No eligible pool member", ask("/route hello"))
         self.assertEqual((len(a.calls), len(b.calls)), (2, 2))
         self.assertIn("rate limited", ask("@fast simple"))
         self.assertEqual(len(b.calls), 2)
@@ -306,6 +306,8 @@ class PoolTests:
             self.wizard(m, f"/connect {cli} @{name}\r".encode(), "[y/N]")
             ask("n", wait_for="Connected @" + name)
         self.add_worker(m, ask, a, "fast")
+        for task in ["what is a suffix tree", "preview the changelog"]:
+            self.assertIn("@fast", ask("/route " + task))
         self.assertIn("@review", ask("/route review this parser"))
         self.assertIn("@builder", ask("/route implement a parser"))
         self.assertFalse((bins / "requests").exists())

@@ -34,11 +34,12 @@ fn allowed(path: &str) -> bool {
                 ]
                 .iter()
                 .any(|k| name.contains(k))
-                && ![
-                    "pem", "p12", "pfx", "key", "sqlite", "sqlite3", "db", "sql", "der", "jks",
-                    "dump", "kdbx",
-                ]
-                .contains(&name.rsplit('.').next().unwrap())
+                && (Path::new(path).file_name() != Some(s)
+                    || ![
+                        "pem", "p12", "pfx", "key", "sqlite", "sqlite3", "db", "sql", "der", "jks",
+                        "dump", "kdbx",
+                    ]
+                    .contains(&name.rsplit('.').next().unwrap()))
         })
 }
 
@@ -252,7 +253,7 @@ impl Change {
             ..
         } = edit;
         ensure!(
-            (source.create || !before.is_empty()) && before != after,
+            (source.text.is_empty() || !before.is_empty()) && before != after,
             "Empty or unchanged proposal"
         );
         if source.text.contains("\r\n") && !source.text.replace("\r\n", "").contains('\n') {
@@ -326,10 +327,11 @@ impl Change {
         let new_end = new.len() - suffix;
         let tail = suffix.min(3);
         let mut result = format!(
-            "--- a/{0}\n+++ b/{0}\n@@ -{1},{2} +{1},{3} @@\n",
+            "--- a/{0}\n+++ b/{0}\n@@ -{1},{2} +{3},{4} @@\n",
             self.source.path,
-            start + 1,
+            if old.is_empty() { 0 } else { start + 1 },
             old_end + tail - start,
+            start + 1,
             new_end + tail - start
         );
         for (sign, lines) in [
@@ -406,6 +408,7 @@ impl Proposal {
         let answer = answer.trim();
         let answer = answer
             .strip_prefix("```json")
+            .or_else(|| answer.strip_prefix("```\n"))
             .and_then(|s| s.strip_suffix("```"))
             .unwrap_or(answer);
         let edits = if files.len() == 1 {
@@ -661,7 +664,25 @@ mod tests {
         Ok(())
     }
     #[test]
+    fn empty_existing_file_is_a_modification() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        fs::write(dir.path().join("empty.rs"), "")?;
+        let file = Source::read(&dir.path().canonicalize()?, "empty.rs")?;
+        let patch = Proposal::new(&[file], r#"{"before":"","after":"fn main() {}\n"}"#)?;
+        assert!(patch.preview().contains("@@ -0,0 +1,1 @@"));
+        patch.apply(&dir.path().canonicalize()?)?;
+        assert_eq!(
+            fs::read_to_string(dir.path().join("empty.rs"))?,
+            "fn main() {}\n"
+        );
+        Ok(())
+    }
+
+    #[test]
     fn private_paths_are_not_selectable() {
+        assert!(allowed("app/db/models.py"));
+        assert!(allowed("app/sql/queries.rs"));
+        assert!(!allowed("app/sql/private.db"));
         for path in [
             ".env",
             ".env.test",

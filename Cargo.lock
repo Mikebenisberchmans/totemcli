@@ -1265,7 +1265,7 @@ checksum = "06bdbd8cfc056b8d2e2e85f29b56a3bdbecb527cef81eb39e3e7b98af4652770"
 
 [[package]]
 name = "totemcli"
-version = "0.4.1"
+version = "0.4.2"
 dependencies = [
  "accessibility-sys",
  "anyhow",
@@ -1273,6 +1273,7 @@ dependencies = [
  "core-foundation",
  "core-graphics",
  "futures-util",
+ "getrandom 0.4.3",
  "reqwest",
  "rustix",
  "rustyline",

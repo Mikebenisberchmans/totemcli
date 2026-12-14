@@ -137,6 +137,7 @@ fn animations() -> impl Iterator<Item = Animation> {
 struct State {
     project: String,
     details: Vec<String>,
+    updates: super::update::Updates,
     active: bool,
     motion: bool,
     size: (usize, usize),
@@ -164,6 +165,7 @@ impl State {
     fn spin(&mut self, mark: Mark, details: usize, status: &str) {
         let (cols, mut rows) = self.size;
         let header = self.page(cols);
+        let releases = self.updates.clone();
         let status = status.to_owned();
         let (cancel, rx) = mpsc::channel();
         if let Ok(worker) = thread::Builder::new()
@@ -194,6 +196,9 @@ impl State {
                             rows = height;
                             mark = Mark::centered(cols, rows, details);
                             update.push_str(&header);
+                            if let Some(line) = releases.header(cols) {
+                                update.push_str(&line);
+                            }
                             if let Some(m) = mark {
                                 update.push_str(&m.still());
                                 update.push_str(&m.wordmark());
@@ -207,6 +212,11 @@ impl State {
                             write!(update, "\x1b7{frame}\x1b8").unwrap();
                         } else {
                             continue;
+                        }
+                        if releases.unseen()
+                            && let Some(line) = releases.header(cols)
+                        {
+                            update.push_str(&line);
                         }
                         let mut out = io::stdout().lock();
                         if out
@@ -228,6 +238,9 @@ impl State {
     fn page(&self, width: usize) -> String {
         let mut out = String::from("\x1b[H\x1b[J");
         out.push_str(&totemcli::masthead(width, &self.project));
+        if let Some(line) = self.updates.header(width) {
+            out.push_str(&line);
+        }
         for line in &self.details {
             writeln!(out, "{line}").unwrap();
         }
@@ -306,10 +319,16 @@ impl Logo {
         self.0.lock().unwrap().dock > 0
     }
 
-    pub fn new(decorated: bool, project: String, details: Vec<String>) -> Self {
+    pub fn new(
+        decorated: bool,
+        project: String,
+        details: Vec<String>,
+        updates: super::update::Updates,
+    ) -> Self {
         let (cols, rows) = dimensions();
         if !decorated || !(16..=300).contains(&rows) {
             println!("{}", totemcli::header(cols, &project, decorated));
+            updates.announce(decorated);
             for line in details {
                 println!("{line}");
             }
@@ -318,6 +337,7 @@ impl Logo {
         Self(Arc::new(Mutex::new(State {
             project,
             details,
+            updates,
             active: true,
             motion: std::env::var("TOTEMCLI_MOTION").as_deref() != Ok("off"),
             size: (0, 0),

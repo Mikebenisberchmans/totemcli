@@ -7,6 +7,7 @@ mod live;
 mod motion;
 pub(crate) mod reply;
 mod speaker;
+mod update;
 use crate::{HELP, Session, images, native::Adapter, provider::clean, split, summon};
 use anyhow::{Result, ensure};
 pub(crate) use motion::before_reply;
@@ -127,6 +128,8 @@ fn editor(
         } else {
             ColorMode::Disabled
         })
+        // Bound the wait for an escape sequence. A later slash starts a command.
+        .keyseq_timeout(Some(150))
         .history_ignore_space(true)
         .max_history_size(100)?
         .build();
@@ -145,6 +148,11 @@ fn editor(
     ] {
         editor.bind_sequence(key, EventHandler::Conditional(Box::new(draft.clone())));
     }
+    // A fast Esc followed by / can arrive as one Alt+/ event.
+    editor.bind_sequence(
+        KeyEvent(KeyCode::Char('/'), Modifiers::ALT),
+        EventHandler::Simple(rustyline::Cmd::Insert(1, "/".into())),
+    );
     let exit = composer::Exit::default();
     editor.bind_sequence(
         KeyEvent::ctrl('C'),
@@ -439,7 +447,12 @@ impl Session {
         Some(menu)
     }
 
-    fn welcome(&self, decorated: bool, warning: Option<String>) -> motion::Logo {
+    fn welcome(
+        &self,
+        decorated: bool,
+        warning: Option<String>,
+        updates: update::Updates,
+    ) -> motion::Logo {
         let project = env::var_os("HOME")
             .and_then(|home| self.root.strip_prefix(home).ok())
             .map(|path| std::path::Path::new("~").join(path))
@@ -470,9 +483,10 @@ impl Session {
             details.push("  External router configured".into());
         }
         if !self.state.history.is_empty() {
+            let n = self.state.history.len() / 2;
             details.push(format!(
-                "  Resumed · {} turns in context",
-                self.state.history.len() / 2
+                "  Resumed · {n} turn{} in context",
+                if n == 1 { "" } else { "s" }
             ));
         }
         if let Some(file) = &self.state.file {
@@ -491,6 +505,7 @@ impl Session {
             decorated,
             clean(&project.to_string_lossy()).into_owned(),
             details,
+            updates,
         )
     }
 
@@ -502,7 +517,7 @@ impl Session {
             .unwrap_or(".");
         let model = &self.state.model;
         let mode = if self.state.team.is_empty() {
-            "solo"
+            self.agent_label()
         } else if self.state.race {
             "race"
         } else {
@@ -698,9 +713,7 @@ impl Session {
             arg
         };
         ensure!(
-            !name.is_empty()
-                && name.len() <= 512
-                && !name.chars().any(|c| c.is_control() || c.is_whitespace()),
+            crate::provider::valid_worker(name) && !name.bytes().all(|b| b.is_ascii_digit()),
             "Use /model NAME, /model codex ID or /model claude ID"
         );
         if let Some(cli) = Adapter::from_model(name) {
@@ -723,8 +736,13 @@ impl Session {
             );
         }
         if self.state.model != name {
-            if !self.state.history.is_empty() {
-                println!("  Model changed · cleared earlier chat.");
+            if !self.state.history.is_empty()
+                || !self.state.goal.is_empty()
+                || !self.state.decisions.is_empty()
+            {
+                println!(
+                    "  Model changed · cleared earlier chat. Loading this worker's own notes."
+                );
             }
             self.state.forget();
             self.state.model = name.to_owned();
@@ -822,11 +840,43 @@ fn edit_answer(line: &str, just_asked: bool) -> Option<&'static str> {
     }
 }
 
-pub async fn run(mut session: Session, warning: Option<String>) -> Result<()> {
+pub async fn run(session: Session, warning: Option<String>) -> Result<()> {
+    #[cfg(unix)]
+    {
+        use rustix::termios::{OptionalActions, tcgetattr, tcsetattr};
+        // Readline waits synchronously. Keep signal delivery live while it owns
+        // the terminal, and let async turns drop their worker and temp guards.
+        let tty = tcgetattr(std::io::stdin())?;
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        std::thread::Builder::new()
+            .name("totem-signals".into())
+            .spawn(move || {
+                if crate::run_async(crate::shutdown()).is_ok() && tx.send(()).is_ok() {
+                    // An active turn unwinds normally. A blocked input prompt cannot
+                    // poll the receiver, so restore its original terminal explicitly.
+                    std::thread::sleep(Duration::from_millis(200));
+                    let _ = tcsetattr(std::io::stdin(), OptionalActions::Now, &tty);
+                    let _ =
+                        rustix::io::write(std::io::stdout(), b"\x1b[?2004l\x1b[?2026l\x1b[?25h");
+                    std::process::exit(1);
+                }
+            })?;
+        tokio::select! {
+            biased;
+            _ = rx => Ok(()),
+            result = Box::pin(conversation(session, warning)) => result,
+        }
+    }
+    #[cfg(not(unix))]
+    conversation(session, warning).await
+}
+
+async fn conversation(mut session: Session, warning: Option<String>) -> Result<()> {
     session.interactive = true;
     session.load_memory();
     let decorated = totemcli::styled() && totemcli::columns() >= 32;
-    let logo = session.welcome(decorated, warning);
+    let updates = update::Updates::start();
+    let logo = session.welcome(decorated, warning, updates.clone());
     let draft = images::Draft::default();
     let mut editor = editor(&session, &draft, logo, decorated)?;
     let exit = editor.helper().unwrap().exit.clone();
@@ -882,7 +932,9 @@ pub async fn run(mut session: Session, warning: Option<String>) -> Result<()> {
         helper.just_selected = false;
         let choice = helper.palette.choice(&raw);
         if let Some(picker) = &helper.picker {
-            if raw.is_empty() {
+            if picker.cancelled() {
+                raw = picker.items.len().to_string();
+            } else if raw.is_empty() {
                 raw = (picker.current() + 1).to_string();
             }
             if raw.bytes().all(|c| c.is_ascii_digit()) {
@@ -897,6 +949,10 @@ pub async fn run(mut session: Session, warning: Option<String>) -> Result<()> {
                 from_menu = true;
             }
             helper.picker = None;
+            editor.bind_sequence(
+                KeyEvent(KeyCode::Esc, Modifiers::NONE),
+                EventHandler::Conditional(Box::new(draft.clone())),
+            );
             bind_palette(&mut editor);
             if from_menu && raw.starts_with("/model ") && raw.ends_with(' ') {
                 initial = raw;
@@ -966,7 +1022,7 @@ pub async fn run(mut session: Session, warning: Option<String>) -> Result<()> {
         }
         if decorated && attachments.is_empty() {
             match raw.trim() {
-                "?" => raw = "/help".into(),
+                "?" | "/" => raw = "/help".into(),
                 "@" => raw = "/agents".into(),
                 _ => {}
             }
@@ -987,7 +1043,20 @@ pub async fn run(mut session: Session, warning: Option<String>) -> Result<()> {
                     )),
                 );
             }
+            // Escape selects the local Back entry, even if a number was typed.
+            editor.bind_sequence(
+                KeyEvent(KeyCode::Esc, Modifiers::NONE),
+                EventHandler::Conditional(Box::new(picker.cancel())),
+            );
             editor.helper_mut().unwrap().picker = Some(picker);
+            continue;
+        }
+        if action == "/update" {
+            if !arg.is_empty() || !attachments.is_empty() {
+                println!("  Use /update on its own. Nothing sent.");
+                continue;
+            }
+            updates.show();
             continue;
         }
         if action == "/summon" && arg.is_empty() && attachments.is_empty() {
@@ -1137,10 +1206,6 @@ pub async fn run(mut session: Session, warning: Option<String>) -> Result<()> {
         let clear_history = matches!(action, "/clear" | "/close" | "/forget" | "/replace")
             || action == "/memory" && matches!(arg, "clear" | "off" | "reload")
             || action == "/goal" && arg == "clear";
-        if clear_history {
-            editor.clear_history()?;
-            session.jobs.clear();
-        }
         let remember = !clear_history
             && session.mcp.is_none()
             && !matches!(action, "/apply" | "/discard" | "/default" | "/recover")
@@ -1306,6 +1371,11 @@ pub async fn run(mut session: Session, warning: Option<String>) -> Result<()> {
             println!("  What should the agents work on?");
             initial = format!("{line} ");
             continue;
+        }
+        updates.announce(decorated);
+        if clear_history && matches!(&outcome, Some(Ok(_))) {
+            editor.clear_history()?;
+            session.jobs.clear();
         }
         if remember {
             editor.add_history_entry(raw.as_str())?;

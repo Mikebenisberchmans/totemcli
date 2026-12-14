@@ -135,6 +135,15 @@ pub(super) struct Picker {
     focus: Arc<AtomicUsize>,
 }
 
+struct CancelPicker(Arc<AtomicUsize>);
+
+impl ConditionalEventHandler for CancelPicker {
+    fn handle(&self, _: &Event, _: RepeatCount, _: bool, _: &EventContext) -> Option<Cmd> {
+        self.0.store(usize::MAX, Ordering::Relaxed);
+        Some(Cmd::AcceptLine)
+    }
+}
+
 impl Picker {
     pub fn new(title: &'static str) -> Self {
         Self {
@@ -145,6 +154,14 @@ impl Picker {
 
     pub fn add(&mut self, label: impl Into<String>, action: impl Into<String>) {
         self.items.push((label.into(), action.into()));
+    }
+
+    pub fn cancel(&self) -> impl ConditionalEventHandler + 'static {
+        CancelPicker(self.focus.clone())
+    }
+
+    pub fn cancelled(&self) -> bool {
+        self.current() == usize::MAX
     }
 
     pub fn current(&self) -> usize {
@@ -185,10 +202,10 @@ impl Picker {
                 write!(text, "\n     {key}   {label}").unwrap();
             }
         }
-        let keys = if width >= 49 {
-            "↑↓ move    Enter select    Ctrl+C ×2 exit"
+        let keys = if width >= 42 {
+            "↑↓ move    Enter select    Esc back"
         } else {
-            "↑↓ move    Enter select"
+            "Enter select   Esc back"
         };
         if page < self.items.len() {
             write!(

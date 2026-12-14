@@ -104,7 +104,7 @@ class Endpoint(BaseHTTPRequestHandler):
             or not body["stream"]
             and "agentId" in body["messages"][0]["content"]
         ):
-            result = json.dumps({"agentId": "rust", "reason": "Rust specialist"})
+            result = getattr(self.server, "routing_reply", json.dumps({"agentId": "rust", "reason": "Rust specialist"}))
         elif not body["stream"]:
             if hasattr(self.server, "pair") and len(self.server.calls) <= 2:
                 self.server.pair.wait(timeout=3)
@@ -233,6 +233,7 @@ class Terminal(Preferences, PoolTests, McpTests, unittest.TestCase):
             COLUMNS="80",
             TERM="xterm-256color",
             NO_COLOR="1",
+            TOTEMCLI_NO_UPDATE_CHECK="1",
             TOTEMCODE_BASE_URL=url + "/v1",
             TOTEMCODE_ROUTER_URL=url,
             TOTEMCODE_MODEL="personal",
@@ -250,6 +251,195 @@ class Terminal(Preferences, PoolTests, McpTests, unittest.TestCase):
         )
         self.assertEqual(proc.returncode == 0, success, proc.stderr)
         return proc.stdout
+
+    def test_update_notice_is_local_and_respects_plain_output(self):
+        self.env.pop("TOTEMCLI_NO_UPDATE_CHECK")
+        self.env["HOME"] = str(self.root.parent)
+        directory = self.root.parent / ".totemcode"
+        directory.mkdir(mode=0o700)
+        version = self.run_cli("--version").split()[1]
+        cache = directory / "release-status"
+        for columns in (0, 45, 110):
+            with self.subTest(columns=columns):
+                if columns:
+                    self.env.pop("NO_COLOR", None)
+                    self.env["TOTEMCLI_MOTION"] = "off"
+                cache.write_text(json.dumps({"checked": int(time.time()), "installed": version, "latest": "99.10.1"}))
+                m, p, ask = self.interactive(columns=columns)
+                intro = ask()
+                self.assertIn("/update", intro)
+                if columns:
+                    self.assertIn("\x1b[1;92m", intro)
+                if columns != 45:
+                    self.assertIn(f"v{version} → v99.10.1", intro)
+                self.assertIn("releases/latest", ask("/update"))
+                self.quit(m, p)
+        self.env["NO_COLOR"] = "1"
+        cache.write_text(json.dumps({"checked": int(time.time()), "installed": "0.1.9", "latest": version}))
+        m, p, ask = self.interactive()
+        self.assertIn(f"Updated to v{version}", ask())
+        self.assertIn("up to date", ask("/update"))
+        self.quit(m, p)
+        self.env["TOTEMCLI_NO_UPDATE_CHECK"] = "1"
+        m, p, ask = self.interactive()
+        self.assertNotIn("/update", ask())
+        self.assertIn("checks disabled", ask("/update"))
+        self.quit(m, p)
+        self.assertFalse(self.server.calls)
+
+    def test_escape_never_eats_a_local_command(self):
+        self.env.pop("NO_COLOR")
+        self.env["TOTEMCLI_MOTION"] = "off"
+        master, proc, ask = self.interactive(columns=99)
+        ask()
+        for menu in ["/model", "/pool", "/settings"]:
+            ask(menu)
+            os.write(master, b"\x1b")
+            ask(wait_for="What should we build?")
+            self.assertIn("Agent · solo", ask("/status"))
+            self.assertFalse(self.server.calls)
+        self.assertIn("Agent · solo", ask("\x1b/status"))
+        self.assertIn("/help", ask("/"))
+        self.assertFalse(self.server.calls)
+        self.quit(master, proc)
+
+    def test_memory_revisions_do_not_rewrite_goal_fragments(self):
+        master, proc, ask = self.interactive()
+        ask()
+        goal = "Always use tabs for indentation in a.py"
+        ask("/goal " + goal)
+        ask("/decision a")
+        ask("/decision tabs")
+        self.assertIn(goal, ask("/forget 1"))
+        self.assertIn(goal, ask("/replace 2 spaces"))
+        self.assertIn(goal, ask("/memory"))
+        self.quit(master, proc)
+
+    def test_unconfigured_check_preserves_pending_edit(self):
+        master, proc, ask = self.interactive("--file", "add.rs")
+        ask()
+        ask("/edit fix addition")
+        self.assertIn("/test", ask("/check pending"))
+        self.assertIn("Applied", ask("/apply"))
+        self.assertIn("left + right", self.file.read_text())
+        self.quit(master, proc)
+
+    def test_worker_programming_questions_remain_solo(self):
+        for text in [
+            "use workers to parallelize the fetch loop",
+            "start a worker thread pool in this module",
+            "use agents as examples in the docs",
+            "@dataclass(frozen=True) explain",
+        ]:
+            self.server.calls.clear()
+            self.run_cli(text)
+            self.assertEqual(len(self.server.calls), 1)
+            self.assertEqual(json.loads(self.server.calls[0][1]["messages"][-1]["content"])["task"], text)
+
+    def test_scripts_cannot_send_local_commands_as_chat(self):
+        for line in ("/apply", "/check pending", "/status"):
+            self.run_cli(line, success=False)
+        self.assertFalse(self.server.calls)
+
+    def test_event_stream_accepts_final_done_without_line_break(self):
+        self.server.streams = {"personal": 'data: {"choices":[{"delta":{"content":"hello"}}]}\n\ndata: [DONE]'}
+        self.assertEqual(self.run_cli("test").strip(), "hello")
+
+    def test_model_router_accepts_one_wrapped_decision(self):
+        self.env.pop("TOTEMCODE_ROUTER_URL")
+        for reply in ('```json\n{"agentId":"RUST"}\n```', 'Here: {"agentId":"Rust"} (best match)'):
+            self.server.routing_reply = reply
+            self.assertEqual("rust", json.loads(self.run_cli("--route", "test"))["agentId"])
+        for reply in ('{"agentId":"rust"} {"agentId":"other"}', '{"agentId":"missing"}', "bad"):
+            self.server.routing_reply = reply
+            self.run_cli("--route", "test", success=False)
+        self.assertEqual(len(self.server.calls), 5)
+
+    def test_mixed_router_namespaces_do_not_call_a_chat_model(self):
+        self.env["TOTEMCLI_ROUTER_KEY"] = "test-only"
+        self.run_cli("--route", "test", success=False)
+        self.assertFalse(self.server.calls)
+
+    def test_local_session_restores_with_a_saved_api(self):
+        self.env["HOME"] = str(self.root.parent)
+        self.env.pop("TOTEMCODE_BASE_URL")
+        self.env.pop("TOTEMCODE_MODEL")
+        self.env["PATH"] = str(self.root.parent)
+        folder = self.root.parent / ".totemcode"
+        folder.mkdir(mode=0o700)
+        api = self.env["TOTEMCODE_ROUTER_URL"] + "/v1"
+        (folder / "connections").write_text(json.dumps(dict(active=api, servers=[api])))
+        self.run_cli("--resume", "typo", "test", success=False)
+        self.assertFalse((folder / "typo.lock").exists())
+        self.run_cli("--session", "empty", "test", success=False)
+        self.assertFalse((folder / "empty.json").exists())
+        for args, expected in [(("--model", "personal"), "11434"), ((), api)]:
+            name = "local" if args else "connected"
+            for flags in [(*args, "--session", name), ("--resume", name)]:
+                m, p, ask = self.interactive(*flags)
+                ask()
+                self.assertIn(expected, ask("/status"))
+                self.quit(m, p)
+        self.assertFalse(self.server.calls)
+
+    def test_closed_pipe_never_panics(self):
+        for args in [("--help",), ("--route", "fix it"), ("/summon two agents to review",)]:
+            reader, writer = os.pipe()
+            os.close(reader)
+            with os.fdopen(writer, "wb") as out:
+                result = subprocess.run([CLI, *args], env=self.env, cwd=self.root, stdin=subprocess.DEVNULL,
+                                        stdout=out, stderr=subprocess.PIPE, timeout=5)
+            self.assertNotIn(b"panicked", result.stderr)
+            self.assertNotEqual(result.returncode, 101)
+
+    def test_exit_signals_restore_terminal_and_stop_worker(self):
+        self.env["PATH"] = str(self.root.parent)
+        exe = self.root.parent / "codex"
+        exe.write_text(f"#!{sys.executable}\nimport os,sys,time,pathlib\n"
+                       "sys.stdin.read()\npathlib.Path(sys.argv[0]).with_suffix('.pid').write_text(str(os.getpid()))\ntime.sleep(8)\n")
+        exe.chmod(0o700)
+        for sig in (signal.SIGHUP, signal.SIGTERM):
+            for working in (True, False):
+                m, p, ask = self.interactive("--model", "codex")
+                ask()
+                note = exe.with_suffix(".pid")
+                if working:
+                    os.write(m, b"slow native\r")
+                    deadline = time.monotonic() + 4
+                    transcript = b""
+                    while not (note.exists() and note.stat().st_size):
+                        self.assertLess(time.monotonic(), deadline, transcript[-500:])
+                        if select.select([m], [], [], .01)[0]:
+                            transcript += os.read(m, 8192)
+                p.send_signal(sig)
+                p.wait(timeout=3)
+                flags = termios.tcgetattr(m)[3]
+                self.assertTrue(flags & termios.ECHO and flags & termios.ICANON)
+                if working:
+                    pid = int(note.read_text())
+                    note.unlink()
+                    with self.assertRaises(ProcessLookupError):
+                        os.kill(pid, 0)
+
+    @unittest.skipUnless(sys.platform == "darwin", "macOS verifier")
+    def test_check_setup_and_diagnostics_stay_local(self):
+        source = self.root / "maths.py"
+        source.write_text("def add(left,right): return left - right\n")
+        checks = self.root / "checks.py"
+        flags = ["--file", source.name, "--test", checks.name]
+        checks.write_text("from maths import add\nassert add(2,3)==-1\n")
+        self.env["PATH"] = "/usr/bin:/bin:" + self.env["PATH"]
+        self.assertIn("assertions 1", self.run_cli("--check", *flags))
+        for script in ["from .maths import add", "import tempfile\ntempfile.TemporaryFile()"]:
+            checks.write_text(script)
+            self.run_cli("--solve", *flags, "fix", success=False)
+            self.assertFalse(self.server.calls)
+        checks.write_text("from maths import add\nprint('local-' + 'only-value')\nassert add(2,3)==5\n")
+        self.server.retry = True
+        self.run_cli("--solve", *flags, "fix")
+        self.assertEqual(len(self.server.calls), 2)
+        self.assertNotIn("local-only-value", str(self.server.calls))
+        self.assertIn("AssertionError", str(self.server.calls))
 
     def test_personal_model_router(self):
         del self.env["TOTEMCODE_ROUTER_URL"]
@@ -462,6 +652,9 @@ else:
         self.assertIn("Apply this change?", ask("fix maths.py"))
         ask("no")
         self.assertIn("Apply this change?", ask(complex_fix))
+        self.assertIn("Pending change kept", ask("/clear"))
+        self.assertIn("pending edits kept", ask("/clear chat"))
+        self.assertIn("No pending changes", ask("/discard"))
         ask("/clear")
         solo = ask(complex_fix)
         self.assertIn("Apply this change?", solo)

@@ -47,6 +47,7 @@ def run(binary, folder, port):
     env = dict(
         PATH=os.environ["PATH"],
         HOME=folder,
+        TOTEMCLI_NO_UPDATE_CHECK="1",
         TERM="xterm-256color",
         TOTEMCODE_BASE_URL=f"http://127.0.0.1:{port}/v1",
         TOTEMCODE_MODEL="local",

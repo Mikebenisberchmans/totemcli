@@ -3,7 +3,7 @@
 [![CI](https://github.com/brandontautuan/totemcli/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/brandontautuan/totemcli/actions/workflows/ci.yml) · [Contribute](CONTRIBUTING.md) · [Report a bug](https://github.com/brandontautuan/totemcli/issues/new?template=bug.yml) · [Request a feature](https://github.com/brandontautuan/totemcli/issues/new?template=feature.yml) · [Security](SECURITY.md)
 
 ```text
-  ✦  TotemCLI  v0.4.1
+  ✦  TotemCLI  v0.4.2
      ~/workspace
 
                                           ⢀⣀
@@ -31,7 +31,24 @@ TotemCLI is a Rust coding assistant for one developer. Bring your own model, ask
 
 ## Quick start
 
-On macOS or Linux with [stable Rust](https://rustup.rs/), install the current version from GitHub. Run `totemcli` inside the project you want to work on.
+With Node.js and npm, run `npx totemcli@latest` inside your project. To keep both `totem` and `totemcli` on your PATH, install globally.
+
+```sh
+npm install -g totemcli@latest
+totem
+```
+
+The npm package contains native Rust binaries for macOS and Linux on arm64 and x64. It runs without an install script or a model download.
+
+### Updates
+
+A green **↑ Update available** notice shows your installed and available versions. Type `/update` to see the command for your installation. Run it in your shell, then restart TotemCLI. For a manual install, use the [release downloads](https://github.com/brandontautuan/totemcli/releases/latest).
+
+Interactive startup checks public npm version metadata in the background, at most daily after a successful check. It caches the versions and check time in `~/.totemcode/release-status`. Failed checks retry on a later startup after an hour. The request carries no project files, chat, credentials or model settings. Nothing installs automatically. Set `TOTEMCLI_NO_UPDATE_CHECK=1` or `NO_UPDATE_NOTIFIER=1` to opt out. Scripts and CI skip the check.
+
+### Install with Rust
+
+With [stable Rust](https://rustup.rs/), you can build the current version from GitHub.
 
 ```sh
 cargo install --locked --git https://github.com/brandontautuan/totemcli.git totemcli
@@ -56,12 +73,7 @@ Run `make install` to install from the checkout.
 
 </details>
 
-With Node.js and npm, install the [prebuilt release](https://github.com/brandontautuan/totemcli/releases/tag/v0.4.1) for macOS or Linux on arm64 or x64. It includes both `totemcli` and `totem` and needs no Rust toolchain or install script. Skip the shell alias above if you use this method.
-
-```sh
-npm install -g https://github.com/brandontautuan/totemcli/releases/download/v0.4.1/totemcli-0.4.1.tgz
-totem
-```
+### Start a conversation
 
 Type your task. TotemCLI uses your configured or saved model. Otherwise it looks on your PATH for Codex CLI first, then Claude Code. Startup runs neither CLI and makes no model request. Without an installed CLI, use `/connect` to add an API key or `/models` to browse your configured server. Solo runs one worker at a time. Routing and extra workers are opt-in. You can [ask for a second opinion in the conversation](#fix-a-bug-with-a-swarm).
 
@@ -69,7 +81,7 @@ Type your task. TotemCLI uses your configured or saved model. Otherwise it looks
 
 Open `/settings` to change the model, routing, context budget or backup. Use ↑ and ↓ and Enter, or type the item's number and press Enter. Use `/default` to save your choices. Press `/` to open the command menu immediately. Type to filter, move with ↑ or ↓, then use Tab to fill the draft or Enter to open a menu. Commands that change state need the full command before they run. Use `/help` for the full list or `NO_COLOR=1` for plain output.
 
-The new command reads existing `~/.totemcode` preferences and sessions. `TOTEMCLI_*` settings take priority over legacy `TOTEMCODE_*` names. Keep an endpoint and its key under the same prefix. A new endpoint never inherits a key from the old prefix.
+The new command reads existing `~/.totemcode` preferences and sessions. `TOTEMCLI_*` settings take priority over legacy `TOTEMCODE_*` names. Keep an endpoint and its key under the same prefix. A new endpoint never inherits a key from the old prefix. A legacy router URL combined with only a new router key stops with a configuration error.
 
 ### Connect an API key
 
@@ -204,7 +216,7 @@ Questions like “Can I use Claude to review code without signing in?” follow 
 | `/backup` | See the current backup. Use `/backup auto` to enable automatic selection and reset the list of exhausted accounts, or `/backup off` to disable switching. |
 | `/backup cli:claude` | Specify a particular backup for a usage or context limit. |
 | `/context` | Show chat usage and retained decisions. Choose `lean` (1 exchange, 8 KB), `balanced` (6, 64 KB) or `deep` (24, 160 KB). These are chat budgets in bytes. |
-| `/compact` | Trim to the lean budget once. Keep the goal, decisions, recent instruction and selected files. |
+| `/compact` | Trim to the lean budget once. Keep the goal, decisions, recent instruction and selected files. If the newest exchange is too long, keep excerpts from its start and end. |
 | `/switch MODEL` | Carry that compact context to a new model. `/model MODEL` changes models with a fresh conversation. |
 | `/default` | Save this combination, including an explicit Solo fallback. Use `--agent`, `--context` and `--backup` for a single run. |
 
@@ -280,7 +292,7 @@ For a focused repair, start with `/open` and `/test`. A normal question or Solo 
 | A question about a call chain | `/open api.py` then `/trace` | `/trace Where does the default limit come from?` |
 | A test covering several modules | `/test checks.py` then `/project` | Add any extra paths, then `/solve TASK` |
 
-Use a fresh selection for each example. `/close` clears session context and discards a pending change. Review the displayed scope before sending it. `/fix TASK` discovers and attempts the repair in one command. An ambiguous match stops before a model call.
+Use a fresh selection for each example. `/close` detaches files and checks and resets the conversation. Resolve a pending change first, or use `/clear chat` to keep the selection, notes and pending edits. Review the displayed scope before sending it. `/fix TASK` discovers and attempts the repair in one command. An ambiguous match stops before a model call.
 
 ```sh
 "$TC" --plan "repair parse_amount"
@@ -324,7 +336,7 @@ For interactive review in your own project, start `"$TC" --model codex` in its r
 If the check imports a local helper, use `/with helpers.py` after `/test`. You can add up to six supporting files. List them with `/status` and remove them with `/with clear`. Selecting a new test clears the previous helpers and guards. Review the list before running `/solve`, which shares these files with the worker.
 
 1. TotemCLI runs the original check. If it passes, the run stops before contacting a model. Missing modules, inactive checks and Python test syntax errors also stop the run. A failing assertion or syntax error in the implementation can start a repair.
-2. The selected model receives the task, selected source, check, supporting files and failure output. It gets at most two attempts, including feedback on the first rejected edit or failing test.
+2. The selected model receives the task, selected source, check, supporting files and a short failure category. Raw test output stays local. It gets at most two attempts, including feedback on the first rejected edit or failing test.
 3. Each attempt uses a fresh temporary copy. TotemCLI checks whether the source or test inputs changed after routing and before retrying. Only a passing proposal appears for review. Inspect the change for correctness beyond the supplied tests.
 4. Answer `yes` to write or `no` to drop the proposal. You can also use `/apply` or `/discard`. TotemCLI rechecks the source, test and supporting files for changes before writing. Resolve a pending change before switching files. Switching to a different file clears the current checks.
 
@@ -338,6 +350,8 @@ If the check imports a local helper, use `/with helpers.py` after `/test`. You c
 | `/test Cargo.toml` | A self-contained package compiled with `cargo test --offline --no-run --tests` and a private empty Cargo home. Run the resulting test binaries in a separate read-only sandbox. Select integration tests and an optional lockfile with `/with`. No registry downloads, build scripts or doctests. |
 
 `--pytest PATH` replaces `--test PATH` in scripts. For Cargo, try `--project --test Cargo.toml --with tests/api.rs --check`. Only the selected files enter the sandbox. Check the reported counts. A green result covers these checks, and can still miss other bugs.
+
+**What a pass means.** The local runner observed completed checks. Python uses a per-run completion value. Rust test counts must match the individual results. Code and checks still share a process, so treat results from untrusted code as evidence to review. Use a separate, trusted environment for unattended validation.
 
 Add up to three independent `/guard PATH` or `--guard PATH` checks. Use standalone scripts or Rust test roots as guards. Each runs separately with the selected sources and helpers. TotemCLI keeps the guard contents and results out of worker prompts. A guard failure blocks acceptance. If only the guard fails at baseline, provide a visible regression for the worker.
 
@@ -399,7 +413,7 @@ Use the first command once. After exiting, the second prints a pending patch, if
 
 `/memory` shows your session goal, recent instruction and active decisions. The first ordinary chat request can supply a temporary goal. The latest instruction follows into repairs even when chat rolls off. Both are limited to 4,096 characters. `/goal TEXT` pins a requirement for all selected workers, including other models.
 
-TotemCLI also recognizes short user directives such as “Always preserve leading zeros” and shows a turn number when it remembers one. This is a local wording heuristic and can miss or misclassify rules. Inspect with `/memory`. Use `/decision TEXT` to add a rule, `/replace 7 TEXT` to revise decision 7 or `/forget 7` to remove it. Edits to remembered rules clear old chat to avoid reintroducing stale text. The list holds 16 rules of up to 512 bytes each. Decisions carry over during `/switch` and automatic handoffs. `/goal clear` also removes saved project notes for the active worker. `/close` and `/clear` reset the current conversation. If there are saved project notes, these commands pause them until `/memory reload` or your next session.
+TotemCLI also recognizes short user directives such as “Always preserve leading zeros” and shows a turn number when it remembers one. This is a local wording heuristic and can miss or misclassify rules. Inspect with `/memory`. Use `/decision TEXT` to add a rule, `/replace 7 TEXT` to revise decision 7 or `/forget 7` to remove it. Changing a rule removes its original matching exchange. Your pinned goal is independent. Use `/clear chat` to clear the transcript and recent instruction while keeping notes, selected files and pending edits. The list holds 16 rules of up to 512 bytes each. Decisions carry over during `/switch` and automatic handoffs. `/goal clear` also removes saved project notes for the active worker. `/close` and `/clear` reset the current conversation. If there are saved project notes, these commands pause them until `/memory reload` or your next session.
 
 Full checkpoint storage is opt-in. The private `~/.totemcode/NAME.json` checkpoint contains local plaintext, including chat, goals, decisions, selected paths, model, fallback preference, team and any pending proposal with its original source and verification inputs. A reviewed change can also save the reviewer and their approval reason, or a paused review with its task and diff. Keep it private. `/close` clears the conversation, attachment, tests and proposal. `/clear` also resets the team to solo.
 
