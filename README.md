@@ -1,6 +1,6 @@
 # TotemCLI
 
-[![CI](https://github.com/brandontautuan/totemcli/actions/workflows/ci.yml/badge.svg)](https://github.com/brandontautuan/totemcli/actions/workflows/ci.yml) · [Contribute](CONTRIBUTING.md) · [Report a security issue](SECURITY.md)
+[![CI](https://github.com/brandontautuan/totemcli/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/brandontautuan/totemcli/actions/workflows/ci.yml) · [Contribute](CONTRIBUTING.md) · [Report a bug](https://github.com/brandontautuan/totemcli/issues/new?template=bug.yml) · [Request a feature](https://github.com/brandontautuan/totemcli/issues/new?template=feature.yml) · [Security](SECURITY.md)
 
 ```text
   ✦  TotemCLI  v0.2.0
@@ -31,7 +31,17 @@ TotemCLI is a Rust coding assistant for one developer. Bring your own model, rep
 
 ## Quick start
 
-Use a recent stable Rust toolchain. Build from the repository root and preview the monochrome welcome screen without contacting a model.
+On macOS or Linux with [stable Rust](https://rustup.rs/), install the current version from GitHub. Run `totemcli` inside the project you want to work on.
+
+```sh
+cargo install --locked --git https://github.com/brandontautuan/totemcli.git totemcli
+totemcli
+```
+
+Rerun the install command to update. For the shorter command, add `alias totem=totemcli` to your shell profile if the name is free. The examples below use `TC=totemcli`.
+
+<details>
+<summary>Build from a checkout and preview the welcome screen</summary>
 
 ```sh
 git clone https://github.com/brandontautuan/totemcli.git
@@ -42,13 +52,15 @@ TC="$PWD/target/release/totemcli"
 "$TC" --help
 ```
 
-Start `"$TC"` and type your task. TotemCLI uses your configured or saved model. Otherwise it looks on your PATH for Codex CLI first, then Claude Code. Startup runs neither CLI and makes no model request. Without an installed CLI, use `/connect` to add an API key or `/models` to browse your configured server. Solo runs one worker at a time. Routing and parallel workers are opt-in.
+Run `make install` to install from the checkout.
+
+</details>
+
+Type your task. TotemCLI uses your configured or saved model. Otherwise it looks on your PATH for Codex CLI first, then Claude Code. Startup runs neither CLI and makes no model request. Without an installed CLI, use `/connect` to add an API key or `/models` to browse your configured server. Solo runs one worker at a time. Routing and parallel workers are opt-in.
 
 **Automatic backup is on for fresh interactive setups.** With both CLIs installed, the line below the prompt shows which account can take over on a usage limit. Sign in to each CLI you want to use. A handoff shares the task and selected inputs with that provider and can incur charges. Use `/backup off` before your first request to stay on one account, then `/default` to remember that choice.
 
 Open `/settings` to change the model, routing, context budget or backup. Use ↑ and ↓ and Enter, or type the item's number and press Enter. Use `/default` to save your choices. Press `/` to open the command menu immediately. Type to filter, move with ↑ or ↓, then use Tab to fill the draft or Enter to open a menu. Commands that change state need the full command before they run. Use `/help` for the full list or `NO_COLOR=1` for plain output.
-
-Run `make install` to put `totemcli` in Cargo’s bin directory. Start `totemcli` from the project you want to work in. If you want the shorter `totem` command and it’s free, add `alias totem=totemcli` to your shell profile.
 
 The new command reads existing `~/.totemcode` preferences and sessions. `TOTEMCLI_*` settings take priority over legacy `TOTEMCODE_*` names. Keep an endpoint and its key under the same prefix. A new endpoint never inherits a key from the old prefix.
 
@@ -438,5 +450,7 @@ Each proposal can replace one unambiguous span per selected file. Choose up to e
 When two or more files change, TotemCLI saves a temporary plaintext record in `~/.totemcode/apply-*.txn`, including original and proposed contents, paths and hashes of unchanged inputs. This also applies to unnamed runs. The private directory must be outside your project. The record is removed on success, complete rollback or explicit recovery. An empty lock file can remain. After a hard stop, follow [the recovery steps](#interrupted-multi-file-writes).
 
 ## Development
+
+New here? [Find a first issue](https://github.com/brandontautuan/totemcli/contribute) or [start with a small change](CONTRIBUTING.md#your-first-contribution). You can run the local tests without an API key or a GPU. See the [contributors](CONTRIBUTORS.md) and [community guidelines](CODE_OF_CONDUCT.md).
 
 For repeatable CLI timings, router accuracy and a three-way comparison with direct Codex, see the [testing guide](docs/testing.md). Run `make check` for local checks with synthetic fixtures. The [contribution guide](CONTRIBUTING.md) covers setup, platform requirements and submitting a change. The [roadmap](docs/roadmap.md) tracks the limits of the current verifier and the methodology for the optional live benchmark.

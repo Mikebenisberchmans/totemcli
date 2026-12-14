@@ -2,11 +2,20 @@
 
 A bug report with a small, reproducible project is a great first contribution. Documentation, accessibility improvements, tests and code are all welcome.
 
+## Your first contribution
+
+- [Browse first issues](https://github.com/brandontautuan/totemcli/contribute) or pick a small improvement you noticed. You can send a typo fix, a clearer command example or a regression test directly.
+- [Report a bug](https://github.com/brandontautuan/totemcli/issues/new?template=bug.yml) with a minimal example, or [suggest a feature](https://github.com/brandontautuan/totemcli/issues/new?template=feature.yml). For a larger change, start a discussion on an issue so others can help with the design.
+- For a vulnerability, use the [private reporting process](SECURITY.md). Keep sensitive details out of issues and pull requests.
+
 ## Get started
 
-Clone the repository or your fork and create a branch from the version you want to change. Use stable Rust with rustfmt and Clippy, Git, Make and Python 3.10 or newer. From the repository root, run the following.
+[Fork TotemCLI](https://github.com/brandontautuan/totemcli/fork) into your account. On macOS or Linux, install [stable Rust](https://rustup.rs/), Git, Make and Python 3.10 or newer. Replace `YOUR-USERNAME` with your GitHub username, then run these commands.
 
 ```sh
+git clone https://github.com/YOUR-USERNAME/totemcli.git
+cd totemcli
+git switch -c improve-terminal-help
 rustup component add rustfmt clippy
 make check
 ```
@@ -32,6 +41,11 @@ Linux covers portable behavior. Isolated verification requires macOS with the Xc
 - [Terminal tests](tests/terminal.py) exercise the CLI through a real pseudo-terminal. Use small synthetic fixtures and add a regression for the behavior you change.
 
 ## Submit a pull request
+
+1. Review `git status --short` and `git diff`. Stage only the files you meant to change and read `git diff --cached` before committing.
+2. Commit the change and run `git push -u origin HEAD` to push the branch to your fork.
+3. Open a pull request from your fork into [`brandontautuan/totemcli` on `main`](https://github.com/brandontautuan/totemcli/compare). Fill in the template and link the relevant issue if there is one. A draft is welcome if you want early feedback.
+4. Follow the checks on the pull request. Push follow-up commits to the same branch to address review comments or failing checks.
 
 Keep changes focused. Include the problem, test evidence and platform limits. For a terminal change, show a sanitized before and after at typical and narrow widths. For performance changes, report the comparison build and sample count. Add your preferred credit to [CONTRIBUTORS.md](CONTRIBUTORS.md) if you like.
 

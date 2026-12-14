@@ -1,0 +1,8 @@
+blank_issues_enabled: true
+contact_links:
+  - name: Report a security vulnerability privately
+    url: https://github.com/brandontautuan/totemcli/security/advisories/new
+    about: Send the details directly to the maintainers.
+  - name: Make your first contribution
+    url: https://github.com/brandontautuan/totemcli/blob/main/CONTRIBUTING.md
+    about: Set up the project, run the offline tests and open a pull request.

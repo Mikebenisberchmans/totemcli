@@ -1,5 +1,6 @@
 name: Bug report
 description: Report unexpected behavior with a small reproduction
+labels: ["bug"]
 body:
   - type: markdown
     attributes:
