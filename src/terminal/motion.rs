@@ -145,6 +145,9 @@ struct State {
     pending: String,
     dock: usize,
     overlay: usize,
+    // While editing, the saved terminal cursor marks the end of real output.
+    // Reserve lines with ordinary line feeds so history stays in scrollback.
+    reserved: usize,
     spin: Option<(mpsc::Sender<()>, thread::JoinHandle<usize>)>,
 }
 
@@ -228,8 +231,56 @@ impl State {
         for line in &self.details {
             writeln!(out, "{line}").unwrap();
         }
-        out.push('\n');
         out
+    }
+
+    fn place_guide(&mut self, top: usize, guide: &mut String) {
+        if self.overlay > 0 {
+            write!(self.pending, "\x1b[{};1H\x1b[J", self.overlay).unwrap();
+            self.overlay = 0;
+        }
+        if let Some(lines) = guide.strip_prefix('\n') {
+            write!(self.pending, "\x1b[{top};1H{lines}").unwrap();
+            self.overlay = top;
+            guide.clear();
+        }
+    }
+
+    fn transcript(
+        &mut self,
+        size: (usize, usize),
+        dock: usize,
+        top: usize,
+        guide: &mut String,
+    ) -> bool {
+        let (cols, rows) = size;
+        let needed = rows + 1 - top;
+        if self.size != size {
+            self.release();
+            self.size = size;
+        }
+        if cols < 32 || !(16..=300).contains(&rows) || needed >= rows {
+            self.release();
+            return false;
+        }
+        if needed > self.reserved {
+            self.release();
+            let gap = needed - 1;
+            write!(self.pending, "{}\r\x1b[{gap}A\x1b7", "\n".repeat(gap)).unwrap();
+            self.reserved = needed;
+        }
+        self.dock = dock;
+        self.place_guide(top, guide);
+        true
+    }
+
+    fn release(&mut self) {
+        if self.reserved > 0 {
+            self.pending.push_str("\x1b8\x1b[J");
+            self.reserved = 0;
+        }
+        self.dock = 0;
+        self.overlay = 0;
     }
 }
 
@@ -275,6 +326,7 @@ impl Logo {
             pending: String::new(),
             dock: 0,
             overlay: 0,
+            reserved: 0,
             spin: None,
         })))
     }
@@ -298,6 +350,18 @@ impl Logo {
                 state.pending = state.page(state.size.0);
                 state.dock = 0;
             }
+            state.overlay = 0;
+        } else {
+            state.release();
+        }
+    }
+
+    pub fn close(&self) {
+        let mut state = self.0.lock().unwrap();
+        state.stop();
+        if state.reserved > 0 {
+            print!("\x1b8\x1b[J");
+            state.reserved = 0;
         }
     }
 
@@ -321,9 +385,6 @@ impl Logo {
         guide: &mut String,
     ) -> bool {
         let mut state = self.0.lock().unwrap();
-        if !state.active {
-            return false;
-        }
         let (cols, rows) = size;
         let changed = state.size != size;
         let overlay = guide.matches('\n').count();
@@ -334,6 +395,9 @@ impl Logo {
             .sum::<usize>();
         let dock = rows.saturating_sub(lines + 2);
         let top = dock.saturating_sub(overlay);
+        if !state.active {
+            return state.transcript(size, dock, top, guide);
+        }
         let details = state
             .details
             .iter()
@@ -365,7 +429,7 @@ impl Logo {
         }
         // Short windows can lose the artwork while a guide is open.
         // Keep the caret in place and restore the artwork on dismiss.
-        if cols < 62 || top < 6 + details {
+        if cols < 32 || top < 6 + details {
             if state.dock > 0 {
                 state.pending = state.page(cols);
             }
@@ -373,18 +437,10 @@ impl Logo {
             state.overlay = 0;
             return false;
         }
-        if state.overlay > 0 {
-            let old = state.overlay;
-            write!(state.pending, "\x1b[{old};1H\x1b[J").unwrap();
-        }
         state.dock = dock;
-        // The compact transcript starts with the header, rule and working notice.
-        state.first_free = 7 + details + lines;
-        state.overlay = if overlay > 0 { top } else { 0 };
-        if let Some(lines) = guide.strip_prefix('\n') {
-            write!(state.pending, "\x1b[{top};1H{lines}").unwrap();
-            guide.clear();
-        }
+        // Leave the submitted input and its transient progress line clear.
+        state.first_free = 6 + details + lines;
+        state.place_guide(top, guide);
         if state.motion
             && line.is_empty()
             && overlay == 0

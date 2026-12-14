@@ -261,6 +261,28 @@ pub struct Turn {
 }
 
 impl Turn {
+    async fn request(
+        session: &Session,
+        model: &str,
+        agent: Option<&Agent>,
+        messages: &[Value],
+        output: Output,
+        images: &[crate::images::Image],
+    ) -> Result<String> {
+        let request = session.provider.chat(model, messages, output, images);
+        if session.interactive
+            && totemcli::styled()
+            && (output != Output::Silent || !session.jobs.running())
+        {
+            let id = agent
+                .map(|a| a.id.as_str())
+                .or_else(|| model.strip_prefix('@'));
+            crate::terminal::reply::run(session, model, id.unwrap_or_default(), request).await
+        } else {
+            request.await
+        }
+    }
+
     pub fn new(ordinary: bool, target: &str, agent: Option<&Agent>) -> Self {
         let fixed = agent.is_some_and(|a| !a.model.is_empty());
         let pooled_auto = target == "@auto" && agent.is_some_and(|a| a.model.starts_with('@'));
@@ -304,10 +326,15 @@ impl Turn {
             ));
             plain = Some(original);
         }
-        let first = session
-            .provider
-            .chat(self.model(primary), &messages, output, &session.images)
-            .await;
+        let first = Self::request(
+            session,
+            self.model(primary),
+            agent.filter(|_| self.model(primary) == primary),
+            &messages,
+            output,
+            &session.images,
+        )
+        .await;
         let error = match first {
             Ok(answer) => return Ok(answer),
             Err(error) => error,
@@ -372,10 +399,15 @@ impl Turn {
             native::describe(primary),
             native::describe(destination)
         );
-        let answer = session
-            .provider
-            .chat(destination, &compact, output, &[])
-            .await?;
+        let answer = Self::request(
+            session,
+            destination,
+            agent.filter(|_| destination == primary),
+            &compact,
+            output,
+            &[],
+        )
+        .await?;
         self.next = Some(destination.to_owned());
         Ok(answer)
     }

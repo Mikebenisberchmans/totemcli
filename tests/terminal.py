@@ -383,6 +383,13 @@ else:
             self.assertNotIn(token, checkpoint)
 
     def test_summon_live_controls_stop_only_the_selected_cli(self):
+        self.check_live_controls(styled=False)
+
+    def test_conversation_live_controls_clear_the_status_before_jobs(self):
+        self.env.pop("NO_COLOR")
+        self.check_live_controls(styled=True)
+
+    def check_live_controls(self, styled):
         bins = self.mock_native_pair()
         for name in ("codex", "claude"):
             exe = bins / name
@@ -405,12 +412,16 @@ print(path.name+" finished")
         while len(list(bins.glob("*.started"))) != 2:
             self.assertLess(time.monotonic(), deadline)
             time.sleep(.01)
-        live = self.wizard(m, b"/jobs\r", "Claude agent")
-        self.assertIn(b"Codex agent", live)
+        live = self.wizard(m, b"/jobs\r", "Claude\x1b[0m" if styled else "Claude agent")
+        if styled:
+            self.assertIn(b"\r\x1b[2K  Task", live)
+            self.assertIn(b"\x1b[1mCodex\x1b[0m", live)
+        else:
+            self.assertIn(b"Codex agent", live)
         self.assertIn(b"running", live)
         self.wizard(m, b"/apply\r", "Input ignored")
         self.wizard(m, b"/jobs clear\r", "Wait for workers")
-        self.wizard(m, b"/stop 2\r", "@claude · stopped")
+        self.wizard(m, b"/stop 2\r", "Claude\x1b[0m · stopped" if styled else "@claude · stopped")
         self.wizard(m, b"/jobs 2\r", "Stopped locally")
         os.kill(int((bins / "codex.started").read_text()), 0)
         dead = int((bins / "claude.started").read_text())
@@ -515,7 +526,8 @@ print(path.name+" finished")
         self.wizard(master, b"summon agents\r", "What should the agents work on?")
         self.assertFalse(self.server.calls)
         result = prompt("review the parser")
-        self.assertIn("Summoning 2", result)
+        for name in ("@builder", "@reviewer"):
+            self.assertIn(f"\x1b[1mpersonal\x1b[0m  \x1b[2m{name}\x1b[0m", result)
         self.assertEqual(len(self.server.calls), 2)
         for _, body in self.server.calls:
             task = json.loads(body["messages"][-1]["content"])["task"]
@@ -2475,6 +2487,107 @@ else:
             check=True,
         )
 
+    def test_conversation_dock_and_follow_up_after_two_turns(self):
+        self.env.pop("NO_COLOR")
+        self.env["TOTEMCLI_MOTION"] = "off"
+        master, proc, prompt = self.interactive(columns=200)
+        self.assertIn("What should we build?", prompt())
+        for message in ("hey", "what next?"):
+            transcript, end, editor = prompt(message).partition("\x1b[?2004h")
+            self.assertTrue(end)
+            self.assertIn(f"❯ {message}", transcript)
+            self.assertNotIn("────", transcript)
+            self.assertNotIn("· working", transcript)
+            self.assertNotIn("elapsed", transcript)
+            self.assertEqual(transcript.count("●\x1b[0m \x1b[1mpersonal\x1b[0m"), 1)
+            self.assertIn("\n  \x1b[2m│\x1b[0m ok ✓", transcript)
+            self.assertIn("\x1b[38;1H", editor)
+            self.assertIn("Ask a follow-up…", editor)
+            if message == "hey":
+                palette = self.wizard(master, b"/", "Tab complete")
+                self.assertIn(b"/summon", palette)
+                self.assertIn(b"\x1b[38;1H", palette)
+                os.write(master, b"\x1b\x1b")
+                self.assertIn("Ask a follow-up…", prompt())
+            else:
+                self.assertIn("\x1b8\x1b[J", transcript)
+        self.assertEqual(len(self.server.calls), 2)
+        self.assertIn("hey", str(self.server.calls[1][1]["messages"]))
+        self.quit(master, proc, b"\x03\x03")
+
+    def test_conversation_labels_only_the_model_that_answered(self):
+        bins = self.mock_native_pair()
+        self.env.pop("NO_COLOR")
+        self.env["TOTEMCLI_MOTION"] = "off"
+        master, proc, prompt = self.interactive(columns=96)
+        prompt()
+        self.assertIn("\x1b[1mCodex\x1b[0m\r\n  \x1b[2m│\x1b[0m codex answered", prompt("hello"))
+        (bins / "codex.mode").write_text("quota")
+        switched = prompt("continue")
+        self.assertIn("usage limit", switched)
+        self.assertNotIn("\x1b[1mCodex", switched)
+        self.assertIn("\x1b[1mClaude\x1b[0m\r\n  \x1b[2m│\x1b[0m claude answered", switched)
+        self.assertIn("Claude Code", switched.partition("\x1b[?2004h")[2])
+        self.quit(master, proc)
+
+    def test_cancel_clears_the_live_wait_before_an_answer(self):
+        self.env.pop("NO_COLOR")
+        self.env["TOTEMCLI_MOTION"] = "off"
+        master, proc, prompt = self.interactive(columns=80)
+        prompt()
+        self.wizard(master, b"slow call\r", "Ctrl+C to stop")
+        self.assertTrue(self.server.waiting.wait(2))
+        proc.send_signal(signal.SIGINT)
+        stopped = prompt()
+        before, notice, after = stopped.partition("Interrupted locally")
+        self.assertTrue(notice)
+        self.assertIn("\r\x1b[2K", before)
+        self.assertNotIn("\x1b[1mpersonal", stopped)
+        self.assertIn("\x1b[38;1H", after)
+        self.assertIn("ok ✓", prompt("new question"))
+        self.quit(master, proc)
+
+    def test_conversation_distinguishes_two_workers_on_the_same_model(self):
+        bins = self.mock_native_pair()
+        self.env.pop("NO_COLOR")
+        self.env["TOTEMCLI_MOTION"] = "off"
+        exe = bins / "codex"
+        exe.write_text(f"#!{sys.executable}\n" + """
+import sys, time
+from pathlib import Path
+done = Path(__file__).with_suffix(".reviewed")
+if "@reviewer" in sys.stdin.read():
+    print("review result")
+    done.touch()
+else:
+    for _ in range(100):
+        if done.exists():
+            break
+        time.sleep(0.01)
+    time.sleep(0.1)
+    print("builder result")
+""")
+        master, proc, prompt = self.interactive(columns=98)
+        prompt()
+        result = prompt("summon two agents to review the cache").partition("\x1b[?2004l")[2]
+        for role, answer in (("builder", "builder result"), ("reviewer", "review result")):
+            self.assertIn(
+                f"\x1b[1mCodex\x1b[0m  \x1b[2m@{role}\x1b[0m\r\n  \x1b[2m│\x1b[0m {answer}",
+                result,
+            )
+        self.assertLess(result.index("review result"), result.index("builder result"))
+        self.assertNotIn("Summoning", result)
+        self.assertNotIn("0.0s", result)
+        self.assertNotIn("Prioritize a concrete", result)
+        self.assertIn("/jobs", result)
+        self.assertIn("builder result", prompt("/jobs 1"))
+        self.assertIn("review result", prompt("/jobs 2"))
+        mixed = prompt("/summon @codex plan | @claude review")
+        self.assertIn("\x1b[1mCodex\x1b[0m\r\n", mixed)
+        self.assertIn("\x1b[1mClaude\x1b[0m\r\n", mixed)
+        self.assertNotIn("\x1b[1;7m", mixed)
+        self.quit(master, proc)
+
     def test_send_burst_clears_before_the_first_streamed_token(self):
         self.env.pop("NO_COLOR")
         self.server.first_token = threading.Event()
@@ -2487,7 +2600,7 @@ else:
         def until(marker):
             nonlocal output
             deadline = time.monotonic() + 3
-            while marker not in output.partition(b"working")[2]:
+            while marker not in output.partition(b"\x1b[?2004l")[2]:
                 remaining = max(0, deadline - time.monotonic())
                 self.assertTrue(select.select([master], [], [], remaining)[0], output[-120:])
                 output += os.read(master, 8192)
@@ -2496,12 +2609,13 @@ else:
         self.assertTrue(self.server.waiting.wait(2))
         self.server.first_token.set()
         until(b"partial-text")
-        self.assertIn(b"\x1b8\x1b[Jpartial-text", output)
+        self.assertIn(b"\x1b8\x1b[J", output)
+        self.assertIn("personal\x1b[0m\r\n  \x1b[2m│\x1b[0m partial-text".encode(), output)
         self.assertFalse(select.select([master], [], [], 0.15)[0])
         proc.send_signal(signal.SIGINT)
         self.assertIn("Interrupted locally", prompt())
         self.assertEqual(len(self.server.calls), 1)
-        self.assertNotIn("\x1b7", prompt("next task"))
+        self.assertNotIn("\x1b7", prompt("next task").partition("\x1b[?2004h")[0])
         self.quit(master, proc)
 
     def test_send_burst_runs_once_while_the_worker_is_busy(self):
@@ -2509,13 +2623,17 @@ else:
         self.server.candidates = {"personal": (0.7, "worker reply")}
         master, proc, prompt = self.interactive(columns=100)
         prompt()
-        result = prompt("a normal prompt").partition("working")[2]
+        # Inspect the foreground request, between the two editor sessions.
+        result = prompt("a normal prompt").partition("\x1b[?2004l")[2].partition("\x1b[?2004h")[0]
         frames, clear, answer = result.partition("\x1b[J")
         self.assertTrue(clear)
         self.assertGreater(frames.count("\x1b7"), 2)
         self.assertEqual(frames.count("\x1b7"), frames.count("\x1b8"))
         self.assertIn("worker reply", answer)
         self.assertNotIn("\x1b7", answer)
+        self.assertIn("Ctrl+C to stop", result)
+        self.assertIn("\r\x1b[2K\r\n  \x1b[2m●\x1b[0m \x1b[1mpersonal", result)
+        self.assertNotIn("elapsed", result)
         self.assertEqual(len(self.server.calls), 1)
         body = self.server.calls[0][1]["messages"][-1]["content"]
         self.assertEqual(json.loads(body)["task"], "a normal prompt")
@@ -2571,10 +2689,10 @@ else:
         resize(158, 44)
         os.write(master, b"next")
         redrawn = read_until(b"next")
-        self.assertIn(("─" * 154).encode(), redrawn)
+        self.assertIn(b"\x1b[41;1H", redrawn)
         if select.select([master], [], [], 0.15)[0]:
             redrawn += os.read(master, 8192)
-        self.assertNotIn(b"\x1b7", redrawn)
+        self.assertNotIn(b"\x1b7", redrawn.replace(b"\x1b7\x1b[41;1H", b""))
         self.quit(master, proc, b"\x03\x03")
 
     def test_motion_opt_out_keeps_the_monochrome_header(self):
@@ -2587,12 +2705,13 @@ else:
         self.assertIn("@ agents", start)
         self.assertFalse(select.select([master], [], [], 0.2)[0])
         status = prompt("/status")
-        self.assertNotIn("\x1b7", status)
+        self.assertNotIn("\x1b7", status.partition("\x1b[?2004h")[0])
         self.assertIn("Agent · solo", status.rpartition("\x1b[J")[2])
         self.quit(master, proc, b"\x03\x03")
         master, proc, prompt = self.interactive(columns=100)
         prompt()
-        self.assertNotIn("\x1b7", prompt("send without motion"))
+        result = prompt("send without motion").partition("\x1b[?2004h")[0]
+        self.assertNotIn("\x1b7", result)
         self.quit(master, proc)
 
     def test_welcome_guides_are_local_and_match_the_agent_list(self):
@@ -2653,7 +2772,8 @@ else:
         os.write(master, b"\r")
         chosen = prompt(wait_for="What should we build?")
         self.assertIn("Claude Code  ·  solo  ·  balanced", chosen)
-        self.assertIn("─" * 95, chosen)
+        self.assertIn("\x1b[38;1H", chosen)
+        self.assertNotIn("────", chosen)
         self.assertIn("/default to save", chosen)
         self.assertNotIn("no file attached", chosen)
         self.assertIn("Saved cli:claude", prompt("/default"))

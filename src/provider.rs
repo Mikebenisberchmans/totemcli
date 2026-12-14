@@ -1,4 +1,4 @@
-use crate::{computer::task::Call, continuity::Limit, native::Adapter};
+use crate::{computer::task::Call, continuity::Limit, native::Adapter, terminal::reply};
 pub mod connection;
 pub mod pool;
 mod tunnel;
@@ -6,13 +6,7 @@ use anyhow::{Context, Result, bail, ensure};
 use reqwest::{Client, Response, Url};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::{
-    borrow::Cow,
-    env,
-    io::{IsTerminal, Write},
-    sync::LazyLock,
-    time::Duration,
-};
+use std::{borrow::Cow, env, io::IsTerminal, sync::LazyLock, time::Duration};
 pub use tunnel::serve;
 
 pub const DEFAULT_BASE: &str = "http://127.0.0.1:11434/v1";
@@ -26,14 +20,15 @@ pub enum Output {
 }
 
 impl Output {
-    fn print(self, text: &str) {
+    fn print(self, text: &str) -> Result<()> {
         crate::terminal::before_reply();
         if self != Self::Silent
             && !(self == Self::WithTools && Call::parse(text).is_some())
             && !(self == Self::WithMcp && crate::mcp::Call::parse(text).is_some())
         {
-            println!("{}", clean(text));
+            reply::write(&clean(text), true)?;
         }
+        Ok(())
     }
 
     // Hold only a possible short tool envelope. Prose streams immediately.
@@ -112,7 +107,7 @@ pub struct Provider {
 
 // Keep the same in-flight request. A slow response never triggers a new call.
 async fn wait_for<T>(service: &str, request: impl Future<Output = T>) -> T {
-    if std::io::stderr().is_terminal() {
+    if std::io::stderr().is_terminal() && !reply::active() {
         tokio::pin!(request);
         if let Ok(reply) = tokio::time::timeout(WAIT_NOTICE, &mut request).await {
             return reply;
@@ -314,7 +309,7 @@ impl Provider {
             )
             .await
             .with_context(|| format!("{} timed out after five minutes", adapter.label()))??;
-            output.print(&answer);
+            output.print(&answer)?;
             return Ok(answer);
         }
         let stream = output != Output::Silent;
@@ -354,7 +349,7 @@ impl Provider {
             bail!("Provider reported an error");
         }
         let text = content(&value)?;
-        output.print(text);
+        output.print(text)?;
         Ok(text.to_owned())
     }
 
@@ -577,7 +572,7 @@ async fn stream_text(mut response: Response, output: Output) -> Result<String> {
     // Keep one timer until the first content arrives, then take the fast path.
     let notice = tokio::time::sleep(WAIT_NOTICE);
     tokio::pin!(notice);
-    let mut waiting = std::io::stderr().is_terminal();
+    let mut waiting = std::io::stderr().is_terminal() && !reply::active();
     loop {
         let next = if waiting {
             tokio::select! {
@@ -619,9 +614,7 @@ async fn stream_text(mut response: Response, output: Output) -> Result<String> {
             if printed == 0 {
                 crate::terminal::before_reply();
             }
-            let mut out = std::io::stdout().lock();
-            out.write_all(clean(&text[printed..]).as_bytes())?;
-            out.flush()?;
+            reply::write(&clean(&text[printed..]), false)?;
             printed = text.len();
         }
         if stopped {
@@ -629,14 +622,14 @@ async fn stream_text(mut response: Response, output: Output) -> Result<String> {
         }
     }
     if printed != 0 {
-        println!();
+        reply::write("", true)?;
     }
     ensure!(
         stopped && !text.trim().is_empty(),
         "Incomplete or empty model stream"
     );
     if printed == 0 {
-        output.print(&text);
+        output.print(&text)?;
     }
     Ok(text)
 }

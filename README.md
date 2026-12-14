@@ -190,6 +190,8 @@ Type `?` for keyboard shortcuts or `@` to browse agents. Keep typing to filter n
 
 When there’s room, the welcome screen centers the Totem mark above the prompt. It opens with a spin, then shuffles through six animations while the draft is empty. Each ends in the original pose. Typing stops the motion immediately. Send your first message or `/edit` and the dots scatter as the request starts. The effect ends as soon as the reply arrives. Short windows and long drafts can leave too little room for the animation. Use `TOTEMCLI_MOTION=off totemcli` for a still logo or `NO_COLOR=1 totemcli` for plain text.
 
+After you send a message, the input stays near the bottom of the terminal. Type `/` for commands or `@` for agents. The menu opens above your draft. The waiting indicator clears when the reply starts, and the heading shows which model answered. Scroll up in your terminal to read earlier turns. Long prose wraps for reading, while saved responses and piped output keep their original formatting.
+
 ### Desktop on macOS
 
 Describe the result you want at the normal prompt. The active agent can choose the computer tool as part of its reply. There is no extra classification request. Both Codex CLI and Claude Code work through TotemCLI, with no global configuration changes.
@@ -369,14 +371,14 @@ Use a direct request at the start of a message. With both CLIs installed, you ca
 ```text
 ❯ /summon @codex implement pagination | @claude review cursor edge cases
 
-  Summoning 2 · one turn
-  Separate assignments
-  1  ● Codex agent  ·  running  0.0s  ·  @codex
-     └ implement pagination
-  2  ● Claude agent  ·  running  0.0s  ·  @claude
-     └ review cursor edge cases
-  /jobs [N] inspect · /stop N cancel one · Ctrl+C stop all
+  ● Codex
+  │ Fetch one extra row to check for another page.
+
+  ● Claude
+  │ Test an empty result and a last page with exactly the page size.
 ```
+
+The live line shows which agents are still working. Each answer appears under its own name. When the same model takes both roles, look for `@builder` and `@reviewer`. Use `/jobs` to see worker numbers, assignments and timing. Numbers follow the original assignment order even when the second agent finishes first.
 
 Type the command **inside TotemCLI**. The separator ` | @` starts a new assignment only in an explicit `/summon` request. Each named worker gets its own task text. They share the selected files, pending diff and any pinned goal. This is an advice request. Use `/edit` with a shared task for proposed changes.
 

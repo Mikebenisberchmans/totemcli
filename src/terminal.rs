@@ -2,6 +2,8 @@
 mod composer;
 mod connect;
 mod motion;
+pub(crate) mod reply;
+mod speaker;
 use crate::{HELP, Session, images, native::Adapter, provider::clean, split};
 use anyhow::{Result, ensure};
 pub(crate) use motion::before_reply;
@@ -9,10 +11,8 @@ use rustyline::{
     ColorMode, Config, Context, Editor, EventHandler, Helper, KeyCode, KeyEvent, Modifiers,
     completion::Completer, error::ReadlineError, history::MemHistory, validate::Validator,
 };
-use std::{
-    env,
-    time::{Duration, Instant},
-};
+pub(crate) use speaker::Speaker;
+use std::{env, time::Duration};
 
 struct Shortcuts {
     words: Vec<String>,
@@ -22,6 +22,7 @@ struct Shortcuts {
     picker: Option<composer::Picker>,
     palette: composer::Palette,
     status: String,
+    follow_up: bool,
     just_selected: bool,
     exit: composer::Exit,
     draft: images::Draft,
@@ -162,6 +163,7 @@ fn editor(
         picker: None,
         palette: composer::Palette::default(),
         status: String::new(),
+        follow_up: false,
         just_selected: false,
         exit,
         draft: draft.clone(),
@@ -182,7 +184,7 @@ impl Session {
         Adapter::display(&self.state.model)
     }
 
-    fn summary(&self) -> String {
+    fn summary(&self, follow_up: bool) -> String {
         if let Some(link) = &self.mcp {
             return format!("{}  ·  {}  ·  /tools", clean(self.model_label()), link.id);
         }
@@ -201,11 +203,17 @@ impl Session {
             return String::new();
         }
         let model = clean(self.model_label());
-        let mut label = format!(
-            "{model}  ·  {}  ·  {}",
-            clean(self.agent_label()),
-            self.state.settings.window.name(),
-        );
+        let mut label = model.into_owned();
+        if !follow_up || self.agent_label() != "solo" {
+            label.push_str(&format!("  ·  {}", clean(self.agent_label())));
+        }
+        let window = self.state.settings.window.name();
+        if !follow_up || window != "balanced" {
+            label.push_str(&format!("  ·  {window}"));
+        }
+        if follow_up && let Some(file) = &self.state.file {
+            label.push_str(&format!("  ·  {}", clean(file)));
+        }
         if let Some(target) = self.backup_target() {
             let next = clean(Adapter::display(target));
             let mode = if self.state.settings.auto_backup {
@@ -214,7 +222,7 @@ impl Session {
                 "backup"
             };
             if totemcli::columns() < 72 {
-                return format!("{model} · backup {next}");
+                return format!("{} · backup {next}", clean(self.model_label()));
             }
             label.push_str(&format!("  ·  {mode} → {next}"));
         }
@@ -329,7 +337,7 @@ impl Session {
                 "  No active model · /connect for an API key · /model to choose a model".into(),
             );
         } else if !decorated {
-            details.push(format!("  {}", self.summary()));
+            details.push(format!("  {}", self.summary(false)));
         }
         if self.provider.uses_tunnel() {
             details.push("  AWS router on demand".into());
@@ -609,7 +617,9 @@ pub async fn run(mut session: Session, warning: Option<String>) -> Result<()> {
     let mut desktop = crate::computer::Desktop::default();
     loop {
         let prompt = if decorated {
-            editor.helper_mut().unwrap().status = session.summary();
+            let helper = editor.helper_mut().unwrap();
+            helper.follow_up = !session.state.history.is_empty();
+            helper.status = session.summary(helper.follow_up);
             // Menu and file-drop erasures must reach the terminal before
             // rustyline paints the next prompt through its own writer.
             std::io::Write::flush(&mut std::io::stdout())?;
@@ -620,7 +630,10 @@ pub async fn run(mut session: Session, warning: Option<String>) -> Result<()> {
         editor.helper().unwrap().palette.reset();
         let mut raw = match editor.readline_with_initial(prompt, (&initial, "")) {
             Ok(line) => line,
-            Err(ReadlineError::Eof | ReadlineError::Interrupted) => break,
+            Err(ReadlineError::Eof | ReadlineError::Interrupted) => {
+                editor.helper().unwrap().logo.close();
+                break;
+            }
             Err(err) => return Err(err.into()),
         };
         exit.disarm();
@@ -928,10 +941,9 @@ pub async fn run(mut session: Session, warning: Option<String>) -> Result<()> {
                     | "/project"
                     | "/trace"
             );
-        if waiting {
+        if waiting && !decorated {
             eprintln!("  · working   Ctrl+C to stop");
         }
-        let started = Instant::now();
         session.images = attachments;
         let desktop_model = desktop.attached().then(|| session.state.model.clone());
         let departure =
@@ -977,9 +989,6 @@ pub async fn run(mut session: Session, warning: Option<String>) -> Result<()> {
                 println!("  Review only · /apply to write · /discard to drop")
             }
             _ => {}
-        }
-        if waiting && started.elapsed() >= Duration::from_secs(1) {
-            eprintln!("  {:.1}s elapsed", started.elapsed().as_secs_f32());
         }
     }
     println!();

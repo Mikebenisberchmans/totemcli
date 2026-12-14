@@ -449,9 +449,9 @@ impl Session {
         }
         let session = &*self;
         let count = workers.len();
-        if session.interactive {
+        if session.interactive && !totemcli::styled() {
             eprintln!("  Summoning {count} · one turn");
-        } else {
+        } else if !session.interactive {
             eprintln!(
                 "  Summoning {count} · {}",
                 workers
@@ -522,17 +522,23 @@ impl Session {
         session
             .jobs
             .watch(session, task, &workers, Some(assignments), async {
-                while let Some((id, answer)) = pending.next().await {
+                while let Some((id, answer)) = session.jobs.next_reply(pending.next()).await {
                     terminal::before_reply();
                     let seconds = started.elapsed().as_secs_f32();
                     let title = session.jobs.title(id);
-                    let result = answer.map(|(patch, text)| {
+                    let result = answer.and_then(|(patch, text)| {
                         if let Some(patch) = patch {
                             patches.push((id.clone(), patch));
                         } else {
-                            println!("\n  {title}  ·  {seconds:.1}s\n{}", clean(&text));
+                            if session.interactive && totemcli::styled() {
+                                println!("\n  {title}");
+                                terminal::reply::block(&clean(&text))?;
+                            } else {
+                                println!("\n  {title}  ·  {seconds:.1}s\n{}", clean(&text));
+                            }
                             replies.push(format!("@{id}\n{text}"));
                         }
+                        Ok(())
                     });
                     if let Err(e) = result {
                         if e.is::<futures_util::future::Aborted>() {

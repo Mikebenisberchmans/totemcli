@@ -15,7 +15,7 @@ use std::{
     },
     time::{Duration, Instant},
 };
-use totemcli::{BAR, DOCK_HINT, DOCK_PROMPT, columns, dimensions, fit, footer, rule};
+use totemcli::{BAR, DOCK_HINT, DOCK_PROMPT, columns, dimensions, fit, footer};
 
 // Stay inside readline on the first press. This preserves the cursor, pasted
 // images and draft, even when both keys arrive in a single terminal read.
@@ -60,12 +60,11 @@ impl ConditionalEventHandler for Exit {
 }
 
 impl rustyline::highlight::Highlighter for Shortcuts {
-    // Rustyline redraws the submitted line *before* validation. Collapse the
-    // welcome screen in that redraw, so the next prompt cannot erase a reply.
+    // Commit the draft at the transcript cursor on the last editor redraw.
     fn highlight_char(&self, line: &str, _: usize, kind: CmdKind) -> bool {
         if matches!(kind, CmdKind::ForcedRefresh)
             && self.logo.docked()
-            && !line.trim().is_empty()
+            && (!line.trim().is_empty() || self.picker.is_some())
             && super::images::dropped(line).is_none()
             && !matches!(crate::split(line.trim()).0, "/image" | "/paste")
         {
@@ -79,7 +78,7 @@ impl rustyline::highlight::Highlighter for Shortcuts {
         if self.logo.docked() {
             Cow::Owned(format!("{text}\x1b[48;5;236m\x1b[K\x1b[0m"))
         } else {
-            text
+            Cow::Owned(format!("{text}\x1b[0m"))
         }
     }
 
@@ -94,7 +93,7 @@ impl rustyline::highlight::Highlighter for Shortcuts {
             if docked {
                 page.push_str(DOCK_PROMPT);
             } else {
-                write!(page, "\x1b[2m{}\x1b[0m{prompt}", rule(columns())).unwrap();
+                page.push_str("\n\x1b[1m  ❯ ");
             }
             Cow::Owned(page)
         } else {
@@ -135,7 +134,7 @@ impl Picker {
         }
     }
 
-    fn hint(&self, line: &str, width: usize) -> Option<Guide> {
+    fn hint(&self, line: &str, width: usize) -> Option<String> {
         let active = if line.is_empty() {
             self.current()
         } else {
@@ -143,14 +142,6 @@ impl Picker {
         };
         self.items.get(active)?;
         let mut text = String::new();
-        if line.is_empty() {
-            write!(
-                text,
-                "\x1b[2m{}\x1b[0m",
-                fit(self.title, width.saturating_sub(5))
-            )
-            .unwrap();
-        }
         text.push('\n');
         let rows = dimensions().1;
         let page = if rows == 0 {
@@ -184,7 +175,7 @@ impl Picker {
         } else {
             write!(text, "\n\n     \x1b[2m{keys}\x1b[0m").unwrap();
         }
-        Some(Guide(text))
+        Some(text)
     }
 }
 
@@ -354,12 +345,6 @@ impl Hinter for Shortcuts {
         }
         let size = dimensions();
         let width = size.0;
-        if notice.is_none()
-            && let Some(picker) = &self.picker
-            && let Some(menu) = picker.hint(line, width)
-        {
-            return Some(menu);
-        }
         let mut text = String::new();
         if width < 32 {
             self.logo.refresh(size, line, &self.status, &mut text);
@@ -371,8 +356,20 @@ impl Hinter for Shortcuts {
             "Enter send"
         };
         let mut label = String::new();
-        if line.is_empty() {
-            label = totemcli::empty_prompt(width, totemcli::placeholder(&self.status));
+        if let Some(picker) = &self.picker
+            && let Some(menu) = picker.hint(line, width)
+        {
+            text = menu;
+            if line.is_empty() {
+                label = fit(picker.title, width - 5);
+            }
+            action = "Enter select";
+        } else if line.is_empty() {
+            label = if self.follow_up {
+                "Ask a follow-up…".into()
+            } else {
+                totemcli::empty_prompt(width, totemcli::placeholder(&self.status))
+            };
             if self.just_selected {
                 action = "/default to save";
             }
@@ -422,16 +419,15 @@ impl Hinter for Shortcuts {
             text = format!("\n    {}", fit(&notice, width - 6));
         }
         let docked = self.logo.refresh(size, line, &self.status, &mut text);
-        if text.is_empty() && !label.is_empty() {
+        if !label.is_empty() {
             let style = if docked { DOCK_HINT } else { "\x1b[2m" };
-            write!(text, "{style}{label}\x1b[0m").unwrap();
+            text.insert_str(0, &format!("{style}{label}\x1b[0m"));
         }
+        let status = footer(width, &self.status, action);
         if docked {
-            let status = footer(width, &self.status, action);
             write!(text, "\n{BAR}\x1b[0m\n{status}").unwrap();
-        } else if !self.status.is_empty() {
-            let status = footer(width, &self.status, action);
-            write!(text, "\n\x1b[2m{}\n{status}\x1b[0m", rule(width)).unwrap();
+        } else {
+            write!(text, "\n\x1b[2m{status}\x1b[0m").unwrap();
         }
         (!text.is_empty()).then_some(Guide(text))
     }
