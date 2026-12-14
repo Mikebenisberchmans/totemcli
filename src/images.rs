@@ -158,9 +158,15 @@ fn screenshot() -> Result<Option<Vec<u8>>> {
 pub struct Draft {
     items: Arc<Mutex<Vec<(String, Image)>>>,
     notice: Arc<Mutex<Option<String>>>,
+    pasted: Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl Draft {
+    pub fn take_paste(&self) -> bool {
+        self.pasted
+            .swap(false, std::sync::atomic::Ordering::Relaxed)
+    }
+
     pub fn highlight<'a>(&self, line: &'a str) -> std::borrow::Cow<'a, str> {
         if !line.contains("[Image ") {
             return line.into();
@@ -253,8 +259,14 @@ impl ConditionalEventHandler for Draft {
         let KeyEvent(key, _) = *event.get(0)?;
         let line = ctx.line();
         match key {
+            KeyCode::BracketedPasteStart => {
+                self.pasted
+                    .store(true, std::sync::atomic::Ordering::Relaxed);
+                return None;
+            }
             KeyCode::Esc => {
                 self.items.lock().unwrap().clear();
+                self.take_paste();
                 return Some(Cmd::Kill(Movement::WholeBuffer));
             }
             KeyCode::Backspace => {

@@ -23,10 +23,10 @@ tempfile = "3"
 toml = { version = "1.1", default-features = false, features = ["parse", "serde", "std"] }
 unicode-width = "0.2"
 zeroize = "1"
-tokio = { version = "1", features = ["macros", "rt", "signal", "sync", "time", "process", "io-util"] }
+tokio = { version = "1", features = ["macros", "rt", "signal", "sync", "time", "process", "io-util", "net"] }
 
 [target.'cfg(unix)'.dependencies]
-rustix = { version = "1", features = ["termios", "process"] }
+rustix = { version = "1", features = ["termios", "process", "fs"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 accessibility-sys = "0.2"

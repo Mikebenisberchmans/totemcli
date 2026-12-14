@@ -2,6 +2,7 @@ mod computer;
 mod continuity;
 mod images;
 use continuity::{Turn, Window};
+mod jobs;
 mod journal;
 mod mcp;
 mod native;
@@ -57,6 +58,7 @@ TotemCLI    totemcli [--model NAME] [--file PATH] [--edit | --solve] [PROMPT]
   /tools [FILTER]  Browse tools on the connected MCP server
   /pool            Add and manage models for automatic routing
   /model [NAME]    Choose a CLI, @alias or server model
+  /jobs [N]        Inspect the latest parallel run or one worker · /jobs clear
   /agent [NAME]    Select Solo, automatic routing or a profile
   /settings        Change model, agent, context and automatic backup
   /help            Show all commands and keyboard shortcuts
@@ -80,6 +82,7 @@ TotemCLI    totemcli [--model NAME] [--file PATH] [--edit | --solve] [PROMPT]
   /create PATH     Plan a new file in an existing directory · writes only on /apply
   /close           Detach source and checks, clear conversation and proposal
   /agents          Show personal profiles
+  /stop N          Stop one active worker · Ctrl+C stops the whole run
   /goal TEXT       Pin a goal across files · /goal clear to forget chat and goal
   /memory          Inspect the goal, decisions and recent instruction
   /decision TEXT   Keep a session rule alongside automatically captured decisions
@@ -122,6 +125,7 @@ struct Session {
     interactive: bool,
     images: Vec<images::Image>,
     alternatives: Vec<(String, Proposal)>,
+    jobs: jobs::Jobs,
     plan: Option<workspace::plan::Plan>,
 }
 
@@ -175,6 +179,7 @@ impl Session {
     }
 
     fn clear(&mut self) {
+        self.jobs.clear();
         self.plan = None;
         self.alternatives.clear();
         self.state.history.clear();
@@ -436,7 +441,7 @@ impl Session {
         Ok(())
     }
 
-    async fn fix(&mut self, task: &str) -> Result<()> {
+    async fn fix(&mut self, task: &str, mentions: bool) -> Result<()> {
         ensure!(
             self.state.proposal.is_none(),
             "Use /apply or /discard before planning another repair."
@@ -465,7 +470,7 @@ impl Session {
         self.state.file = Some(plan.target.path);
         self.state.pytest = false;
         self.state.inputs = plan.checks.into_iter().map(|s| s.path).collect();
-        self.solve(&plan.task, true).await
+        self.solve(&plan.task, mentions).await
     }
 
     async fn command(&mut self, line: &str) -> Result<Option<Invocation>> {
@@ -544,6 +549,7 @@ impl Session {
                 }
             }
             "/goal" if arg == "clear" => {
+                self.jobs.clear();
                 self.state.forget();
                 println!("  Cleared goal, decisions, recent instruction and chat.");
             }
@@ -595,7 +601,7 @@ impl Session {
                     "  Local selection · /add or /create for other files · /solve TASK to start"
                 );
             }
-            "/fix" => self.fix(arg).await?,
+            "/fix" => self.fix(arg, true).await?,
             "/create" => {
                 self.create(arg)?;
                 self.status();
@@ -744,7 +750,9 @@ impl Session {
                     }
                 }
             }
+            "/jobs" | "/stop" => self.jobs.command(action, arg)?,
             "/agents" => {
+                println!("  /jobs shows your last parallel run · /summon TASK starts one");
                 if self.profiles.is_empty() {
                     println!("  Set TOTEMCLI_AGENTS to your personal profiles JSON file.");
                 }
@@ -975,7 +983,8 @@ impl Session {
         } else {
             None
         };
-        let task = group.as_ref().map_or(task, |r| r.task);
+        let resolved = summon::task(group.as_ref(), task, self, target)?;
+        let task = resolved.as_ref();
         let named = group.as_ref().is_some_and(|r| !r.names.is_empty());
         ensure!(
             !named || target.is_empty(),
@@ -1069,8 +1078,15 @@ impl Session {
         messages.push(json!({"role":"user","content":data.to_string()}));
         if let Some(request) = group {
             let workers = request.workers(self, agent)?;
-            self.summon(workers, messages, &files, edit, conversational, task)
-                .await?;
+            Box::pin(self.summon(
+                workers,
+                messages,
+                &files,
+                edit,
+                conversational,
+                (task, &request.assignments),
+            ))
+            .await?;
             return Ok(None);
         }
         let mut turn = Turn::new(ordinary, target, agent);
@@ -1426,6 +1442,7 @@ fn main() -> Result<()> {
         interactive: false,
         images: vec![],
         alternatives: Vec::new(),
+        jobs: jobs::Jobs::default(),
         plan: None,
         choices: Vec::new(),
     };
@@ -1586,7 +1603,7 @@ fn main() -> Result<()> {
         return run_async(session.command("/check")).map(drop);
     }
     if interactive {
-        return run_async(terminal::run(session, startup_warning));
+        return run_async(Box::pin(terminal::run(session, startup_warning)));
     }
     let mut input = prompt.join(" ");
     let piped = input.is_empty() && !io::stdin().is_terminal();
@@ -1600,7 +1617,7 @@ fn main() -> Result<()> {
     );
     session.checkpoint("turn")?;
     let outcome = if fix {
-        run_async(interruptible(session.fix(input.trim())))
+        run_async(interruptible(session.fix(input.trim(), !piped)))
     } else if solve {
         run_async(interruptible(session.solve(input.trim(), !piped)))
     } else {

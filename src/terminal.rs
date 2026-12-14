@@ -129,6 +129,7 @@ fn editor(
     for key in [
         KeyEvent(KeyCode::Esc, Modifiers::NONE),
         KeyEvent(KeyCode::Backspace, Modifiers::NONE),
+        KeyEvent(KeyCode::BracketedPasteStart, Modifiers::NONE),
         KeyEvent(KeyCode::Enter, Modifiers::NONE),
         KeyEvent::ctrl('J'),
         KeyEvent::ctrl('M'),
@@ -623,6 +624,7 @@ pub async fn run(mut session: Session, warning: Option<String>) -> Result<()> {
             Err(err) => return Err(err.into()),
         };
         exit.disarm();
+        let pasted = draft.take_paste();
         let mut from_menu = false;
         let helper = editor.helper_mut().unwrap();
         // Very small terminals have no guide and skip the final editor repaint.
@@ -664,6 +666,7 @@ pub async fn run(mut session: Session, warning: Option<String>) -> Result<()> {
                     | "/model"
                     | "/agent"
                     | "/agents"
+                    | "/jobs"
                     | "/settings"
                     | "/help"
                     | "/tools"
@@ -677,6 +680,13 @@ pub async fn run(mut session: Session, warning: Option<String>) -> Result<()> {
             from_menu = true;
         }
         initial.clear();
+        if pasted && crate::summon::pasted_request(raw.trim()) {
+            // Keep it in the editor. Only a separate submit can authorize a
+            // pasted instruction that would start additional workers.
+            println!("  Pasted agent request · nothing sent. Enter to run or Esc Esc to clear.");
+            initial = raw;
+            continue;
+        }
         let attachments = match draft.take(&mut raw) {
             Ok(images) => images,
             Err(e) => {
@@ -713,6 +723,8 @@ pub async fn run(mut session: Session, warning: Option<String>) -> Result<()> {
         if action == "/summon" && arg.is_empty() && attachments.is_empty() {
             println!("  Two workers by default · builder and reviewer on your selected model");
             println!("  Name up to four workers · /summon @codex @claude review this change");
+            println!("  Split work · /summon @codex plan the fix | @claude design the tests");
+            println!("  /jobs shows assignments and results · /stop 2 stops one worker");
             initial = "/summon ".into();
             continue;
         }
@@ -856,6 +868,7 @@ pub async fn run(mut session: Session, warning: Option<String>) -> Result<()> {
             || action == "/goal" && arg == "clear";
         if clear_history {
             editor.clear_history()?;
+            session.jobs.clear();
         }
         let remember = !clear_history
             && session.mcp.is_none()

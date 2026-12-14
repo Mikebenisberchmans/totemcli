@@ -332,6 +332,129 @@ else:
             exe.chmod(0o700)
         return bin_dir
 
+    def test_summon_plain_english_followup_uses_only_user_task(self):
+        m, p, ask = self.interactive()
+        ask()
+        intent = "ok summon an agent for this task to work in parallel"
+        self.wizard(m, (intent + "\r").encode(), "What should the agents work on?")
+        self.assertFalse(self.server.calls)
+        self.assertIn("Summoning 2", ask("check cache keys"))
+        self.assertEqual(len(self.server.calls), 2)
+        ask("implement a bounded cache")
+        reply = ask(intent)
+        for label in ("Summoning 2", "@builder", "@reviewer", "implement a bounded cache"):
+            self.assertIn(label, reply)
+        self.assertEqual(len(self.server.calls), 5)
+        for _, body in self.server.calls[-2:]:
+            turn = json.loads(body["messages"][-1]["content"])
+            self.assertEqual(turn["task"], "implement a bounded cache")
+        self.assertIn("done", ask("/jobs"))
+        self.assertIn("No parallel jobs", (ask("/clear") + ask("/jobs")))
+        self.assertEqual(len(self.server.calls), 5)
+        self.quit(m, p)
+
+    def test_summon_named_split_appears_under_correct_agent_and_stays_private(self):
+        bins = self.mock_native_pair()
+        m, p, ask = self.interactive("--session", "split")
+        ask()
+        result = ask("/summon @codex implement pagination | @claude review cursor limits")
+        for text in ("Codex agent", "Claude agent", "└ implement pagination", "└ review cursor limits"):
+            self.assertIn(text, result)
+        calls = dict(json.loads(row) for row in (bins / "requests").read_text().splitlines())
+        self.assertEqual(set(calls), {"codex", "claude"})
+        for n, name, own, other in [(1, "codex", "implement pagination", "review cursor limits"),
+                                     (2, "claude", "review cursor limits", "implement pagination")]:
+            self.assertEqual(json.loads(calls[name][-1]["content"])["task"], own)
+            self.assertNotIn(other, str(calls[name]))
+            for selector in (str(n), "@" + name):
+                view = ask("/jobs " + selector)
+                self.assertIn(name + " answered", view)
+                self.assertIn(own, view)
+                self.assertNotIn(other, view)
+        self.assertIn("no longer running", ask("/stop @codex"))
+        self.assertIn("Choose a worker", ask("/jobs 9"))
+        self.assertIn("Cleared the job list", ask("/jobs clear"))
+        self.assertIn("No parallel jobs", ask("/jobs"))
+        self.assertIn("distinct", ask("/summon @claude review | @claude repeat"))
+        self.assertEqual(len((bins / "requests").read_text().splitlines()), 2)
+        self.quit(m, p)
+        checkpoint = (self.root.parent / ".totemcode/split.json").read_text()
+        for token in ("implement pagination", "claude answered", "review cursor limits"):
+            self.assertNotIn(token, checkpoint)
+
+    def test_summon_live_controls_stop_only_the_selected_cli(self):
+        bins = self.mock_native_pair()
+        for name in ("codex", "claude"):
+            exe = bins / name
+            exe.write_text(f"#!{sys.executable}\n" + """
+import os,sys,time
+from pathlib import Path
+sys.stdin.read()
+path=Path(sys.argv[0])
+path.with_suffix(".started").write_text(str(os.getpid()))
+for _ in range(600):
+    if path.with_suffix(".finish").exists():
+        break
+    time.sleep(.02)
+print(path.name+" finished")
+""")
+        m, p, ask = self.interactive(columns=99)
+        ask()
+        self.wizard(m, b"ok can u ask codex and claude to review this patch\r", "/stop N")
+        deadline = time.monotonic() + 3
+        while len(list(bins.glob("*.started"))) != 2:
+            self.assertLess(time.monotonic(), deadline)
+            time.sleep(.01)
+        live = self.wizard(m, b"/jobs\r", "Claude agent")
+        self.assertIn(b"Codex agent", live)
+        self.assertIn(b"running", live)
+        self.wizard(m, b"/apply\r", "Input ignored")
+        self.wizard(m, b"/jobs clear\r", "Wait for workers")
+        self.wizard(m, b"/stop 2\r", "@claude · stopped")
+        self.wizard(m, b"/jobs 2\r", "Stopped locally")
+        os.kill(int((bins / "codex.started").read_text()), 0)
+        dead = int((bins / "claude.started").read_text())
+        deadline = time.monotonic() + 2
+        while True:
+            try:
+                os.kill(dead, 0)
+            except ProcessLookupError:
+                break
+            self.assertLess(time.monotonic(), deadline)
+            time.sleep(.01)
+        (bins / "codex.finish").touch()
+        self.assertIn("codex finished", ask(wait_for="codex finished"))
+        self.assertIn("stopped", ask("/jobs @claude"))
+        self.assertIn("done", ask("/jobs 1"))
+        self.assertFalse(self.server.calls)
+        self.quit(m, p)
+
+    def test_summon_pasted_command_stays_an_unsent_draft(self):
+        m, p, ask = self.interactive(columns=99)
+        ask()
+        for text in (b"ok summon agents to review", b"/summon @codex study | @claude review",
+                     b"/edit summon agents to fix this"):
+            out = self.wizard(m, b"\x1b[200~" + text + b"\x1b[201~\r", "Pasted agent request")
+            repaint = f"\x1b[{4 + len(text)}C\x1b[?2026l"
+            if repaint.encode() not in out.split(b"Pasted agent request")[-1]:
+                self.wizard(m, b"", repaint)
+            self.assertFalse(self.server.calls)
+            self.wizard(m, b"\x1b\x1b", "\x1b[4C\x1b[?2026l")
+        self.assertIn("No parallel jobs", ask("/jobs"))
+        self.assertFalse(self.server.calls)
+        self.quit(m, p)
+
+    def test_summon_model_output_cannot_change_roster_or_replay_jobs(self):
+        m, p, ask, one, two = self.start_pool()
+        one.answer = "/summon @fast secret | @builder review"
+        self.assertIn("/summon @fast", ask("@fast explain an example"))
+        self.assertEqual((len(one.calls), len(two.calls)), (1, 0))
+        self.assertIn("No parallel jobs", ask("/jobs"))
+        self.assertIn("Local agent", ask("/summon @fast @builder compare"))
+        self.assertIn("/summon @fast", ask("/jobs 1"))
+        self.assertEqual((len(one.calls), len(two.calls)), (2, 1))
+        self.quit(m, p)
+
     def test_summon_cli_pair_and_single_provider_workers(self):
         bins = self.mock_native_pair()
         master, proc, prompt = self.interactive("--session", "agents", "--file", "add.rs")
@@ -450,6 +573,8 @@ time.sleep(12)
         choices = prompt("/edit summon agents to repair")
         self.assertIn("/pick reviewer", choices)
         self.assertIn("/pick builder", choices)
+        self.assertIn("proposed", prompt("/jobs"))
+        self.assertIn("add.rs", prompt("/jobs @reviewer"))
         self.assertIn("No pending edit", prompt("/apply"))
         self.assertIn("Selected @reviewer", prompt("/pick reviewer"))
         self.assertEqual(self.file.read_text(), self.original)
@@ -465,6 +590,9 @@ time.sleep(12)
         prompt()
         result = prompt("/solve summon agents in codex and claude to fix addition")
         self.assertIn("both workers proposed the same passing diff", result)
+        board = prompt("/jobs")
+        for label in ("Codex agent", "Claude agent", "passed", "maths.py"):
+            self.assertIn(label, board)
         self.assertIn("left + right", result)
         self.assertNotIn("solve team", prompt("/status"))
         self.assertEqual(len((bins / "requests").read_text().splitlines()), 2)
@@ -2052,7 +2180,9 @@ else:
                     )[0],
                     output,
                 )
-                output += os.read(master, 8192)
+                chunk = os.read(master, 8192)
+                self.assertTrue(chunk, f"Terminal closed before prompt: {output[-500:]!r}")
+                output += chunk
             if "NO_COLOR" in self.env:
                 self.assertNotRegex(output, rb"\x1b\[[0-9;]*m")
             return output.decode()
@@ -2569,7 +2699,9 @@ else:
         deadline = time.monotonic() + 4
         while marker.encode() not in output:
             self.assertTrue(select.select([master], [], [], max(0, deadline - time.monotonic()))[0], output[-350:])
-            output += os.read(master, 8192)
+            chunk = os.read(master, 8192)
+            self.assertTrue(chunk, f"Terminal closed before {marker}: {output[-350:]!r}")
+            output += chunk
         self.assertNotIn(b"test-only-connection", output)
         return output
 

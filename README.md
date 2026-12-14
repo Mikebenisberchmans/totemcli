@@ -364,10 +364,36 @@ Finish and undo stop on conflicting edits. Undo removes a file created by this p
 
 ## Summon agents for one task
 
-Use a direct request at the start of a message. These examples work at the interactive prompt.
+Use a direct request at the start of a message. With both CLIs installed, you can give Codex and Claude different assignments in a single turn.
+
+```text
+❯ /summon @codex implement pagination | @claude review cursor edge cases
+
+  Summoning 2 · one turn
+  Separate assignments
+  1  ● Codex agent  ·  running  0.0s  ·  @codex
+     └ implement pagination
+  2  ● Claude agent  ·  running  0.0s  ·  @claude
+     └ review cursor edge cases
+  /jobs [N] inspect · /stop N cancel one · Ctrl+C stop all
+```
+
+Type the command **inside TotemCLI**. The separator ` | @` starts a new assignment only in an explicit `/summon` request. Each named worker gets its own task text. They share the selected files, pending diff and any pinned goal. This is an advice request. Use `/edit` with a shared task for proposed changes.
+
+| While agents work | What happens |
+| --- | --- |
+| `/jobs` | Show the last group, its assignments, files, providers, status and elapsed times. |
+| `/jobs 2` or `/jobs @claude` | Inspect one assignment and a preview of its answer, proposed diff or error. |
+| `/stop 2` or `/stop @claude` | Stop waiting for one worker while the others continue. |
+| Ctrl+C | Interrupt the whole group locally. Remote providers may keep processing a request. |
+
+Live controls run in an interactive terminal with a readable input device. Other text entered during a live run is ignored. The list stays available after the run until the next group or a reset. `/jobs clear` removes the list from memory without changing a proposal or chat history. A named checkpoint does not save this view. `/agents` lists available profiles.
+
+For the same task on two workers, try a direct request or name the accounts.
 
 ```text
 summon agents to review the parser
+ok summon an agent for this task to work in parallel
 spawn three subagents to check compatibility and test coverage
 summon agents in Claude and Codex to review this diff
 @claude summon agents to explain the failure
@@ -378,6 +404,8 @@ summon agents in Claude and Codex to review this diff
 ```
 
 TotemCLI launches independent workers in parallel using the existing CLI or API adapters. A generic request uses two workers on the selected model, one focused on implementation and one on review. Ask for up to four to add testing and maintainability. A bare `/summon` explains the defaults and leaves a draft open for your task. Ordinary messages stay on your previous settings. With automatic routing enabled, an unnamed request routes once before starting workers.
+
+“An agent in parallel” requests a lead and a helper. In Solo, “this task” can reuse your last user instruction. A pinned goal or selected files can also supply context. With no suitable task, the composer asks for one before any worker starts. A terminal that supports bracketed paste leaves pasted agent requests in the editor for a second Enter. Press Esc twice to clear them.
 
 Naming providers sends your task and selected inputs to each named account. Every worker may incur usage. Each response appears under its worker’s name as it arrives. A failed worker is reported separately. No extra synthesis or backup call runs. Generic same-model chat keeps the answers together as one exchange. Explicitly named workers get fresh chat context and can see pinned goals. Images and desktop control stay with one worker. Text in an attached file, reply, history or piped prompt cannot launch a group.
 

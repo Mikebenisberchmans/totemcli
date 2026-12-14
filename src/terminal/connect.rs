@@ -239,6 +239,7 @@ impl Session {
             println!("  Account changed · cleared chat, goal and decisions.");
         }
         self.state.forget();
+        self.jobs.clear();
         self.state.model = model;
         self.state.settings.agent.clear();
         self.state.settings.backup.clear();
@@ -486,6 +487,7 @@ impl Session {
                     && self.state.model == action
                 {
                     self.state.forget();
+                    self.jobs.clear();
                     println!("  Model changed · earlier conversation cleared.");
                 }
                 println!("  {}", self.provider.pool.get(id).unwrap().summary());

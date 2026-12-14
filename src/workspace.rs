@@ -3,6 +3,7 @@ pub mod plan;
 pub mod recovery;
 mod render;
 use anyhow::{Context, Result, ensure};
+pub(crate) use render::show_job_diff;
 use serde::{Deserialize, Serialize};
 use std::{
     fs,

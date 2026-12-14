@@ -10,6 +10,21 @@ const RED: &str = "\x1b[31m";
 const DIM: &str = "\x1b[2m";
 const RESET: &str = "\x1b[0m";
 
+pub(crate) fn show_job_diff(preview: &str) {
+    for line in preview.lines() {
+        let color = match line.as_bytes().first() {
+            Some(b'+') => GREEN,
+            Some(b'-') => RED,
+            _ => DIM,
+        };
+        if styled() {
+            println!("  {color}{line}{RESET}");
+        } else {
+            println!("{line}");
+        }
+    }
+}
+
 impl crate::verify::Check {
     pub fn show_output(&self, path: &str, interactive: bool) {
         if !interactive || self.guard_failed || self.output.trim().is_empty() {
