@@ -285,7 +285,8 @@ print(json.dumps(dict(action="click",element_index=button["element_index"])))
                     assert not (p / "tap").exists()
                 task = "use my computer to search for demo and click Test submit in " + fixture_name
                 preview = prompt(task)
-                assert "text matched" in preview and "Allow this one action" in preview, preview[-500:]
+                assert "Fill search field" in preview and 'with "demo"' in preview, preview[-500:]
+                assert "Text verified" in preview and "Allow this one action" in preview
                 assert not (p / "tap").exists()
                 assert "Search was submitted" in prompt("y")
                 assert (p / "tap").read_text() == "test onlydemo"

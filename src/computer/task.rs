@@ -204,6 +204,37 @@ enum Step {
     Blocked { blocked: String },
 }
 
+fn describe(action: &Action, role: &str, label: &str, empty: Option<bool>) -> String {
+    let verb = match action.action.as_str() {
+        "click" => "Click",
+        "set" if empty == Some(true) => "Fill",
+        "set" => "Replace text in",
+        "type" => "Insert text into",
+        "menu" => "Open menu for",
+        "confirm" => "Confirm",
+        "increment" => "Increase",
+        "decrement" => "Decrease",
+        direction => &format!("Scroll {direction} in"),
+    };
+    let kind = match role {
+        "AXTextArea" => "text area",
+        "AXSearchField" => "search field",
+        "AXTextField" => "text field",
+        "AXComboBox" => "combo box",
+        "AXButton" => "button",
+        "AXTabButton" => "tab",
+        "AXPopUpButton" => "pop-up menu",
+        "AXDisclosureTriangle" => "disclosure triangle",
+        other => other.trim_start_matches("AX"),
+    };
+    let target = format!("{kind} #{}", action.element_index);
+    if label.is_empty() {
+        format!("{verb} {target}")
+    } else {
+        format!("{verb} {target} {:?}", one_line(label))
+    }
+}
+
 fn automatic(app: &str, role: &str, empty: Option<bool>, action: &Action, goal: &str) -> bool {
     let lower = goal.to_lowercase();
     if [
@@ -282,7 +313,7 @@ pub async fn run(
         one_line(&app.name),
         one_line(crate::native::Adapter::display(model))
     );
-    println!("  Sharing this window’s controls only. No screenshots or chat history.");
+    println!("  Sharing controls from this window only. No screenshots or chat history.\n");
     let mut view = platform::read(&app)?;
     let mut steps = Vec::new();
     let mut previous = None;
@@ -314,7 +345,7 @@ pub async fn run(
                 if steps.is_empty() {
                     println!("  Inspected {} · no actions taken", one_line(&app.name));
                 }
-                println!("  {}", clean(&answer));
+                println!("\n  {}", clean(&answer));
                 return Ok(());
             }
             Step::Blocked { blocked } => bail!("Stopped · {}", one_line(&blocked)),
@@ -329,18 +360,13 @@ pub async fn run(
             previous.as_ref() != Some(&action) || (unchanged == 0 && action.action != "set"),
             "No visible change. Stopped before repeating the same action."
         );
-        let desc = format!(
-            "{} #{} · {} {:?}",
-            action.action,
-            c.element_index,
-            one_line(&c.role).trim_start_matches("AX"),
-            one_line(&c.label)
-        );
-        print!("  {}/{}  {}", steps.len() + 1, STEPS, desc);
-        if matches!(action.action.as_str(), "set" | "type") {
-            print!("  {:?}", action.text);
-        }
-        println!();
+        let desc = describe(&action, &one_line(&c.role), &c.label, c.empty);
+        let detail = match action.action.as_str() {
+            "set" => format!(" with {:?}", action.text),
+            "type" => format!(" · {:?}", action.text),
+            _ => String::new(),
+        };
+        println!("  {}/{}  {desc}{detail}", steps.len() + 1, STEPS);
         if !automatic(&app.name, &c.role, c.empty, &action, &goal) {
             let decision = ask(
                 &format!("Allow this one action in {}? [y/N]", one_line(&app.name)),
@@ -362,17 +388,21 @@ pub async fn run(
             next = platform::read(&app)
                 .context("Action sent. The app changed before it could be checked.")?;
         }
-        let observed = if matches!(action.action.as_str(), "set" | "type")
+        let (observed, progress) = if matches!(action.action.as_str(), "set" | "type")
             && next.controls.iter().any(|item| {
                 item.element == c.element && item.element.value_is(&action.text) == Some(true)
             }) {
-            "text matched"
+            ("text matched", "✓ Text verified")
         } else if view.controls != next.controls {
-            "window controls changed"
+            ("window controls changed", "Window updated")
         } else {
-            "no visible change"
+            ("no visible change", "No visible change")
         };
-        println!("       {observed}");
+        if totemcli::styled() {
+            println!("       \x1b[2m{progress}\x1b[0m");
+        } else {
+            println!("       {progress}");
+        }
         unchanged = if observed == "no visible change" {
             unchanged + 1
         } else {
@@ -450,6 +480,14 @@ mod tests {
             element_index: 1,
             text: "demo".into(),
         };
+        assert_eq!(
+            describe(&a, "AXSearchField", "", Some(true)),
+            "Fill search field #1"
+        );
+        assert_eq!(
+            describe(&a, "AXTextArea", "Draft", Some(false)),
+            r#"Replace text in text area #1 "Draft""#
+        );
         assert!(automatic(
             "TextEdit",
             "AXTextArea",
