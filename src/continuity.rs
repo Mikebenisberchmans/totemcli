@@ -1,0 +1,456 @@
+//! Local context budgets and a single, explicitly authorized model handoff.
+use crate::{
+    Session, State, native,
+    provider::{Agent, clean},
+};
+use anyhow::{Context, Result, bail, ensure};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use std::fmt;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Window {
+    Lean,
+    #[default]
+    Balanced,
+    Deep,
+}
+
+impl Window {
+    pub fn parse(value: &str) -> Result<Self> {
+        match value {
+            "lean" => Ok(Self::Lean),
+            "balanced" => Ok(Self::Balanced),
+            "deep" => Ok(Self::Deep),
+            _ => bail!("Choose lean, balanced or deep."),
+        }
+    }
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Lean => "lean",
+            Self::Balanced => "balanced",
+            Self::Deep => "deep",
+        }
+    }
+    pub fn budget(self) -> (usize, usize) {
+        match self {
+            Self::Lean => (1, 8_000),
+            Self::Balanced => (6, 64_000),
+            Self::Deep => (24, 160_000),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Settings {
+    pub agent: String,
+    pub backup: String,
+    pub window: Window,
+}
+
+#[derive(Serialize, Deserialize)]
+pub struct Decision {
+    pub turn: u64,
+    pub text: String,
+}
+
+// Only short, directive user messages are eligible. Never mine a transcript,
+// model output, code blocks or attached files for persistent instructions.
+fn directive(task: &str) -> bool {
+    if task.len() > 512 || task.contains(['\n', '?', '`']) {
+        return false;
+    }
+    let line = format!(" {} ", task.to_ascii_lowercase());
+    [
+        " always ",
+        " never ",
+        " must ",
+        " do not ",
+        " don't ",
+        " keep ",
+        " preserve ",
+        " for all subsequent ",
+        " from now on ",
+        " going forward ",
+        " decision:",
+        " convention:",
+        " requirement:",
+        " we use ",
+        " prefer ",
+    ]
+    .iter()
+    .any(|phrase| line.contains(phrase))
+        || line.starts_with(" use ")
+}
+
+impl State {
+    pub fn remember(&mut self, task: &str) {
+        self.turn += 1;
+        self.latest = task.chars().take(4096).collect();
+        if self.goal.is_empty() {
+            self.goal.clone_from(&self.latest);
+        } else if directive(task)
+            && !self.goal.contains(task)
+            && !self.decisions.iter().any(|d| d.text == task)
+        {
+            if self.decisions.len() == 16 {
+                eprintln!("  Decision list full · /memory to review and replace a rule");
+                return;
+            }
+            self.decisions.push(Decision {
+                turn: self.turn,
+                text: task.into(),
+            });
+            eprintln!(
+                "  Remembered · turn {} · /memory to review · /forget {} to remove",
+                self.turn, self.turn
+            );
+        }
+    }
+
+    pub fn revise(&mut self, action: &str, arg: &str) -> Result<()> {
+        let (id, text) = if action == "/decision" {
+            ("", arg)
+        } else {
+            crate::split(arg)
+        };
+        if action == "/forget" {
+            ensure!(text.is_empty(), "Use /forget TURN.");
+        } else {
+            ensure!(
+                !text.is_empty() && text.len() <= 512,
+                "Supply a decision of 1 to 512 bytes."
+            );
+        }
+        if action == "/decision" {
+            ensure!(
+                self.decisions.len() < 16,
+                "Review /memory and replace a decision first."
+            );
+            self.turn += 1;
+            self.decisions.push(Decision {
+                turn: self.turn,
+                text: text.to_owned(),
+            });
+        } else {
+            let turn = id
+                .parse::<u64>()
+                .context("Use a turn number from /memory.")?;
+            let index = self
+                .decisions
+                .iter()
+                .position(|d| d.turn == turn)
+                .context("No decision at that turn. Check /memory.")?;
+            let old = self.decisions.remove(index);
+            // Do not reintroduce a superseded rule through the rolling window.
+            self.history.clear();
+            if self.latest.contains(&old.text) {
+                self.latest.clear();
+            }
+            if self.goal.contains(&old.text) {
+                self.goal = self.goal.replace(&old.text, text);
+                self.pinned &= !self.goal.is_empty();
+            }
+            if action == "/replace" {
+                self.decisions.insert(
+                    index,
+                    Decision {
+                        turn,
+                        text: text.to_owned(),
+                    },
+                );
+            }
+        }
+        Ok(())
+    }
+    pub fn history_bytes(&self) -> usize {
+        self.history
+            .iter()
+            .filter_map(|v| v["content"].as_str())
+            .map(str::len)
+            .sum()
+    }
+    pub fn trim_history(&mut self, window: Window) {
+        let (pairs, bytes) = window.budget();
+        let mut total = 0;
+        let mut first = self.history.len();
+        for exchange in self.history.rchunks_exact(2).take(pairs) {
+            total += exchange
+                .iter()
+                .filter_map(|v| v["content"].as_str())
+                .map(str::len)
+                .sum::<usize>();
+            if total > bytes {
+                break;
+            }
+            first -= 2;
+        }
+        self.history.drain(..first);
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Limit {
+    Usage,
+    Context,
+}
+
+impl fmt::Display for Limit {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Usage => "Worker is rate limited or out of quota. Wait or select /backup MODEL.",
+            Self::Context => "Context limit reached. Try /compact or attach fewer files.",
+        })
+    }
+}
+impl std::error::Error for Limit {}
+
+impl Limit {
+    // Only classify a provider error, never a model's normal response.
+    pub fn classify(message: &str) -> Option<Self> {
+        let text = message.to_ascii_lowercase();
+        if [
+            "context_length_exceeded",
+            "context_window_exceeded",
+            "context window exceeded",
+            "maximum context length",
+            "exceeds the context window",
+            "prompt is too long",
+            "context limit reached",
+        ]
+        .iter()
+        .any(|v| text.contains(v))
+        {
+            Some(Self::Context)
+        } else if [
+            "usage_limit_reached",
+            "rate_limit_exceeded",
+            "insufficient_quota",
+            "rate limit reached",
+            "rate limit exceeded",
+            "usage limit reached",
+            "hit your usage limit",
+            "you've hit your limit",
+            "quota exceeded",
+            "out of extra usage",
+        ]
+        .iter()
+        .any(|v| text.contains(v))
+        {
+            Some(Self::Usage)
+        } else {
+            None
+        }
+    }
+}
+
+// A turn can move once. Subsequent repair attempts use the same worker.
+#[derive(Default)]
+pub struct Turn {
+    enabled: bool,
+    next: Option<String>,
+    fixed: bool,
+}
+
+impl Turn {
+    pub fn new(ordinary: bool, target: &str, agent: Option<&Agent>) -> Self {
+        let fixed = agent.is_some_and(|a| !a.model.is_empty());
+        Self {
+            enabled: ordinary && !(target == "@auto" && fixed),
+            fixed,
+            next: None,
+        }
+    }
+    pub fn model<'a>(&'a self, primary: &'a str) -> &'a str {
+        self.next.as_deref().unwrap_or(primary)
+    }
+    pub async fn send(
+        &mut self,
+        session: &Session,
+        primary: &str,
+        agent: Option<&Agent>,
+        mut messages: Vec<Value>,
+        stream: bool,
+        validate: impl Fn() -> Result<()>,
+    ) -> Result<String> {
+        // Keep private profile instructions on the selected worker. A backup
+        // starts as Solo, including on the second repair attempt.
+        let mut plain = None;
+        if let Some(a) = agent
+            && (!self.fixed || self.model(primary) == primary)
+        {
+            let system = &mut messages[0]["content"];
+            let original = system.take();
+            *system = Value::String(format!(
+                "{}\nSpecialty: {}. {}",
+                original.as_str().unwrap(),
+                a.capabilities.join(", "),
+                a.instructions
+            ));
+            plain = Some(original);
+        }
+        let first = session
+            .provider
+            .chat(self.model(primary), &messages, stream, &session.images)
+            .await;
+        let error = match first {
+            Ok(answer) => return Ok(answer),
+            Err(error) => error,
+        };
+        let Some(&limit) = error.downcast_ref::<Limit>() else {
+            return Err(error);
+        };
+        if !self.enabled || self.next.is_some() || !session.images.is_empty() {
+            return Err(error);
+        }
+        let backup = &session.state.settings.backup;
+        let destination = if !backup.is_empty() && backup != primary {
+            backup.as_str()
+        } else if limit == Limit::Context && messages.len() > 2 {
+            primary
+        } else {
+            return Err(error);
+        };
+        validate()?;
+        // Preserve the current task, selected files, pending diff and checks.
+        // Never forward the conversation transcript or invoke a summarizer.
+        let mut data: Value = serde_json::from_str(
+            messages.last().unwrap()["content"]
+                .as_str()
+                .context("Missing worker request")?,
+        )?;
+        session.state.context(&mut data, true, true);
+        if self.fixed
+            && destination != primary
+            && let Some(original) = plain
+        {
+            messages[0]["content"] = original;
+        }
+        let compact = [
+            messages[0].clone(),
+            json!({"role":"user","content":data.to_string()}),
+        ];
+        let reason = match limit {
+            Limit::Usage => "usage limit",
+            Limit::Context => "context limit",
+        };
+        eprintln!(
+            "  {reason} · {} → {} · goal, decisions and current task · chat omitted",
+            native::describe(primary),
+            native::describe(destination)
+        );
+        let answer = session
+            .provider
+            .chat(destination, &compact, stream, &[])
+            .await?;
+        self.next = Some(destination.to_owned());
+        Ok(answer)
+    }
+
+    pub fn finish(self, state: &mut State) {
+        if let Some(next) = self.next {
+            state.history.clear();
+            if next != state.model {
+                state.model = next;
+                state.settings.backup.clear();
+                if self.fixed {
+                    state.settings.agent.clear();
+                }
+                eprintln!(
+                    "  Using {} for this session · saved default unchanged",
+                    native::describe(&state.model)
+                );
+            }
+        }
+    }
+}
+
+impl Session {
+    pub fn choose_agent(&mut self, value: &str) -> Result<()> {
+        let agent = value.trim_start_matches('@');
+        ensure!(
+            !agent.is_empty(),
+            "Use /agent solo, auto or a name from /agents."
+        );
+        let mut direct = false;
+        if !matches!(agent, "auto" | "solo") {
+            let profile = self.profile(agent)?;
+            direct = crate::provider::direct_agents()
+                .iter()
+                .any(|a| a.id == profile.id);
+            let model = profile.model(&self.state.model).to_owned();
+            ensure!(!model.is_empty(), "Choose a model first with /model NAME.");
+            if model != self.state.model {
+                if !self.state.model.is_empty() {
+                    self.state.forget();
+                }
+                self.state.model = model;
+                self.state.settings.backup.clear();
+            }
+        }
+        self.state.settings.agent = if agent == "solo" || direct {
+            String::new()
+        } else {
+            format!("@{agent}")
+        };
+        Ok(())
+    }
+
+    pub fn backup_model(&self, value: &str) -> Result<String> {
+        let model = if let Some(id) = value.strip_prefix('@') {
+            self.profile(id)?.model(&self.state.model)
+        } else {
+            value
+        };
+        ensure!(
+            !model.is_empty()
+                && model.len() <= 512
+                && !model.chars().any(char::is_whitespace)
+                && model.chars().all(crate::provider::visible),
+            "Use a model ID, @profile or off."
+        );
+        ensure!(
+            model != self.state.model,
+            "Choose a different backup model."
+        );
+        Ok(model.to_owned())
+    }
+
+    pub fn context_status(&self) {
+        let state = &self.state;
+        let window = state.settings.window;
+        let (pairs, bytes) = window.budget();
+        println!(
+            "  {} · {}/{} turns · {} / {} bytes of chat",
+            window.name(),
+            state.history.len() / 2,
+            pairs,
+            state.history_bytes(),
+            bytes
+        );
+        println!("  lean  1 turn    balanced  6 turns    deep  24 turns");
+        println!(
+            "  {} active decisions · /memory to inspect",
+            state.decisions.len()
+        );
+        println!(
+            "  Goal {} · {} editable · {} checks and helpers · {} private guards",
+            if state.goal.is_empty() {
+                "unset"
+            } else {
+                "retained"
+            },
+            state.file.iter().count() + state.added.len(),
+            state.inputs.len(),
+            state.guards.len()
+        );
+        if !state.settings.backup.is_empty() {
+            println!(
+                "  On a limit → {} · task, goal, decisions and inputs · no transcript",
+                clean(&state.settings.backup)
+            );
+        }
+    }
+}

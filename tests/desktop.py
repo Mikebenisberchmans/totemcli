@@ -1,0 +1,174 @@
+"""Opt-in macOS smoke test. Only our disposable app is targeted for UI actions."""
+
+import json, time, tempfile, subprocess, base64
+from terminal import Terminal, CLI
+from pathlib import Path
+
+cli = CLI
+capabilities = json.loads(subprocess.check_output([cli, "--computer", "doctor"]))
+if not capabilities["accessibility"]:
+    raise SystemExit(
+        "Run this opt-in test in a macOS terminal with Accessibility enabled."
+    )
+with tempfile.TemporaryDirectory() as d:
+    p = Path(d)
+    app = p / "TotemFixture"
+    (p / "main.swift").write_text(
+        """
+import Cocoa
+let application = NSApplication.shared
+application.setActivationPolicy(.accessory)
+let window = NSWindow(contentRect:NSRect(x:30,y:30,width:304,height:180),styleMask:[.titled,.closable],backing:.buffered,defer:false)
+window.title="Totem fixture"
+let text = NSTextField(frame:NSRect(x:12,y:90,width:245,height:26))
+text.placeholderString = "Sample"
+let secure = NSSecureTextField(frame:NSRect(x:12,y:55,width:245,height:26))
+secure.stringValue="not-for-snapshot"
+class Handle: NSObject {
+    @objc func tap(_ sender:Any?) { try? text.stringValue.write(toFile:"tap",atomically:true,encoding:.utf8) }
+}
+let handler=Handle()
+let button=NSButton(title:"Test submit",target:handler,action:#selector(Handle.tap(_:)))
+button.frame=NSRect(x:12,y:12,width:133,height:32)
+window.contentView!.addSubview(text)
+window.contentView!.addSubview(secure)
+window.contentView!.addSubview(button)
+window.orderBack(nil)
+Timer.scheduledTimer(withTimeInterval:45,repeats:false){_ in NSApp.terminate(nil)}
+application.run()
+"""
+    )
+    subprocess.run(["xcrun", "swiftc", "main.swift", "-o", str(app)], cwd=p, check=True)
+    fixture = subprocess.Popen(
+        [app], cwd=p, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL
+    )
+    client = None
+    try:
+        time.sleep(1.3)
+        assert fixture.poll() is None
+        appid = str(fixture.pid)
+        check = subprocess.run(
+            [cli, "--computer", "state", appid],
+            capture_output=True,
+            text=True,
+            timeout=6,
+        )
+        print("scoped state", check.returncode, check.stderr[:200])
+        if check.returncode:
+            raise RuntimeError("unavailable")
+        assert "not-for-snapshot" not in check.stdout
+        print(
+            [
+                (v["element_index"], v["role"], v["actions"])
+                for v in json.loads(check.stdout)["controls"]
+            ][:14]
+        )
+        client = subprocess.Popen(
+            [
+                cli,
+                "--computer",
+                "mcp",
+                "--app",
+                appid,
+                "--allow-actions",
+                "--allow-images",
+            ],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            text=True,
+            cwd=p,
+        )
+
+        def rpc(method, **params):
+            client.stdin.write(
+                json.dumps(dict(jsonrpc="2.0", method=method, id=1, params=params))
+                + "\n"
+            )
+            client.stdin.flush()
+            return json.loads(client.stdout.readline())["result"]
+
+        def tool(name, **args):
+            return rpc("tools/call", name=name, arguments=args)
+
+        def state():
+            result = tool("get_app_state")
+            assert not result.get("isError"), str(result)[:170]
+            return json.loads(result["content"][0]["text"])
+
+        rpc("initialize", protocolVersion="2025-11-25")
+        assert tool("get_app_state", app="out of scope")["isError"]
+        view = state()
+        field = next(
+            c["element_index"]
+            for c in view["view"]["controls"]
+            if "set" in c["actions"]
+        )
+        button = next(
+            c["element_index"]
+            for c in view["view"]["controls"]
+            if c["label"] == "Test submit"
+        )
+        result = tool(
+            "set_value",
+            snapshot=view["snapshot"],
+            element_index=field,
+            text="test only",
+        )
+        assert not result.get("isError"), str(result)[:160]
+        assert tool("click", snapshot=view["snapshot"], element_index=button)["isError"]
+        view = state()
+        result = tool("click", snapshot=view["snapshot"], element_index=button)
+        assert not result.get("isError"), str(result)[:160]
+        time.sleep(0.15)
+        assert (p / "tap").read_text() == "test only"
+        print(
+            "MCP app binding, secure field exclusion, stale-control rejection, text value and button press verified"
+        )
+        if capabilities["screen_recording"]:
+            image = tool("screenshot")["content"][0]
+            assert image.get("mimeType") == "image/png", image.get("text")
+            assert base64.b64decode(image["data"]).startswith(b"\x89PNG")
+            print("Synthetic single window capture verified")
+        else:
+            print("Skipping screenshot without Screen Recording access.")
+        (p / "tap").unlink()
+        suite = Terminal()
+        suite.setUp()
+        try:
+            suite.env["HOME"] = str(suite.root.parent)
+            suite.server.candidates = {
+                "personal": (0, dict(action="click", element_index=button))
+            }
+            master, proc, prompt = suite.interactive(
+                "--session", "demo", "--file", "add.rs"
+            )
+            prompt()
+            assert "Test submit" in prompt("/computer use " + appid)
+            assert not suite.server.calls
+            assert "/computer run" in prompt("/computer ask Click Test submit")
+            assert not (p / "tap").exists()
+            prompt("/computer cancel")
+            assert "No pending" in prompt("/computer run")
+            assert "/computer run" in prompt("/computer ask Click Test submit")
+            assert "Action sent" in prompt("/computer run")
+            assert "No pending" in prompt("/computer run")
+            assert (p / "tap").read_text() == "test only"
+            assert "not-for-snapshot" not in str(suite.server.calls)
+            assert "add.rs" not in str(suite.server.calls)
+            assert len(suite.server.calls) == 2
+            suite.quit(master, proc)
+            assert (
+                "Test submit"
+                not in (suite.root.parent / ".totemcode/demo.json").read_text()
+            )
+            print(
+                "Desktop suggestions required explicit approval, executed once, and stayed out of chat."
+            )
+        finally:
+            suite.doCleanups()
+    finally:
+        if client:
+            client.stdin.close()
+            client.wait(timeout=3)
+        fixture.terminate()
+        fixture.wait(timeout=3)

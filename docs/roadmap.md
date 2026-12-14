@@ -1,4 +1,4 @@
-# TotemCode CLI roadmap
+# TotemCLI roadmap
 
 A routine task should use a single model. Extra calls should answer a specific question or improve a patch in a way that a check can demonstrate. See the [README](../README.md) for commands available now.
 
@@ -70,7 +70,7 @@ On 13 December 2026, 30 warm debug launches on a development Mac after five warm
 
 The [live comparison](../tests/compare.py) used six synthetic single-file Python repairs, one run each. Both paths used the installed Codex CLI's default model with low reasoning effort. Both passed all six tasks, including held-out assertions. Router 8B was disabled.
 
-| Task | TotemCode solo | Direct Codex CLI |
+| Task | TotemCLI solo | Direct Codex CLI |
 | --- | ---: | ---: |
 | Median without mutation | 4.96 s | 15.11 s |
 | Merge half-open ranges | 5.28 s | 16.72 s |
@@ -80,7 +80,7 @@ The [live comparison](../tests/compare.py) used six synthetic single-file Python
 | First unique character | 5.38 s | 12.43 s |
 | **Median time** | **5.27 s** | **14.21 s** |
 
-TotemCode received the selected file and check directly, ran isolated verification and returned a patch that the benchmark applied. Direct Codex used workspace tools to inspect, edit and test each fixture. The order alternated by task. Timing excluded the final held-out grading step. The small sample and different workflows limit what these times can tell us about other projects. No cost data was collected.
+TotemCLI received the selected file and check directly, ran isolated verification and returned a patch that the benchmark applied. Direct Codex used workspace tools to inspect, edit and test each fixture. The order alternated by task. Timing excluded the final held-out grading step. The small sample and different workflows limit what these times can tell us about other projects. No cost data was collected.
 
 To run the current two-way comparison on macOS, use a signed-in Codex CLI and run the following from the repository root. **This runs 12 live tasks and may incur charges.**
 

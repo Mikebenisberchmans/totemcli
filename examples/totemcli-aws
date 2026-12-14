@@ -1,0 +1,4 @@
+#!/bin/bash
+set -eu
+export PATH="$HOME/.local/bin:$PATH"
+exec totemcli --aws "$@"

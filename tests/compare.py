@@ -14,7 +14,7 @@ import time
 
 
 ROOT = Path(__file__).resolve().parents[1]
-CLI = ROOT / "target/release/totemcode"
+CLI = ROOT / "target/release/totemcli"
 CASES = [
     (
         "median",
@@ -64,18 +64,17 @@ CASES = [
 def environment(routed):
     # Never inherit personal profiles, worker endpoints or router keys in control runs.
     env = {
-        k: v for k, v in os.environ.items() if not k.startswith(("TOTEMCODE_", "AWS_"))
+        k: v
+        for k, v in os.environ.items()
+        if not k.startswith(("TOTEMCLI_", "TOTEMCODE_", "AWS_"))
     }
     if routed:
-        for name in (
-            "TOTEMCODE_ROUTER_URL",
-            "TOTEMCODE_ROUTER_KEY",
-            "TOTEMCODE_ROUTER_MODEL",
-        ):
-            if name in os.environ:
-                env[name] = os.environ[name]
-        if not env.get("TOTEMCODE_ROUTER_URL", "").strip():
-            raise ValueError("Set TOTEMCODE_ROUTER_URL for a routed run.")
+        prefix = "TOTEMCLI_" if "TOTEMCLI_ROUTER_URL" in os.environ else "TOTEMCODE_"
+        for key in ("ROUTER_URL", "ROUTER_KEY", "ROUTER_MODEL"):
+            if prefix + key in os.environ:
+                env["TOTEMCLI_" + key] = os.environ[prefix + key]
+        if not env.get("TOTEMCLI_ROUTER_URL", "").strip():
+            raise ValueError("Set TOTEMCLI_ROUTER_URL for a routed run.")
     return env
 
 
@@ -94,7 +93,7 @@ def call(args, root, env, text="", limit=90):
             out, err = proc.communicate(text, timeout=limit)
         except (subprocess.TimeoutExpired, KeyboardInterrupt):
             try:
-                # Let TotemCode cancel its native workers in their own groups.
+                # Let TotemCLI cancel its native workers in their own groups.
                 os.killpg(proc.pid, signal.SIGINT)
                 proc.communicate(timeout=2)
             except subprocess.TimeoutExpired:
@@ -115,7 +114,7 @@ def route_only(cli):
         root = Path(folder)
         profiles = root / "profiles.json"
         env = environment(True)
-        env["TOTEMCODE_AGENTS"] = str(profiles)
+        env["TOTEMCLI_AGENTS"] = str(profiles)
         for line in (ROOT / "eval/router-cases.jsonl").read_text().splitlines():
             item = json.loads(line)
             if item["kind"] != "specialist":
@@ -299,7 +298,7 @@ def main():
         help="Allow live model calls and possible charges",
     )
     parser.add_argument(
-        "--cli", type=Path, default=CLI, help="Path to a built TotemCode binary"
+        "--cli", type=Path, default=CLI, help="Path to a built TotemCLI binary"
     )
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument(
@@ -325,7 +324,7 @@ def main():
     opts = parser.parse_args()
     cli = opts.cli.resolve()
     if not cli.is_file():
-        parser.error("Build TotemCode first with cargo build --release --locked.")
+        parser.error("Build TotemCLI first with cargo build --release --locked.")
     if opts.rounds < 1:
         parser.error("Use at least one round.")
     try:
@@ -341,9 +340,9 @@ def main():
         parser.error("End-to-end grading requires the macOS verifier.")
     # Exercise the router before incurring any control runs, then rotate order.
     arms = (
-        ["totemcode", "specialist", "team", "race"]
+        ["totemcli", "specialist", "team", "race"]
         if opts.delegation
-        else (["routed"] if opts.router else []) + ["totemcode", "codex"]
+        else (["routed"] if opts.router else []) + ["totemcli", "codex"]
     )
     results = {arm: [] for arm in arms}
     cases = [case for case in CASES if not opts.case or case[0] == opts.case]

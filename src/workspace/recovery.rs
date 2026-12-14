@@ -302,7 +302,7 @@ pub fn run(root: &Path, action: &str) -> Result<()> {
         }
         "diff" => {
             for f in &txn.files {
-                print!("{}", f.preview());
+                f.show();
             }
         }
         _ => {
@@ -319,7 +319,7 @@ pub fn run(root: &Path, action: &str) -> Result<()> {
             }
             println!("  Actions · diff to review · finish to complete · undo to restore");
             println!("  keep removes the recovery copy and keeps current files.");
-            println!("  Use /recover ACTION here or totemcode --recover ACTION in your shell.");
+            println!("  Use /recover ACTION here or totemcli --recover ACTION in your shell.");
         }
     }
     Ok(())

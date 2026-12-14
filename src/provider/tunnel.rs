@@ -86,6 +86,8 @@ impl Link {
             .arg(env::current_exe()?)
             .arg("--internal-router")
             .current_dir(dir.path())
+            .env_remove("TOTEMCLI_API_KEY")
+            .env_remove("TOTEMCLI_ROUTER_KEY")
             .env_remove("TOTEMCODE_API_KEY")
             .env_remove("TOTEMCODE_ROUTER_KEY")
             .env_remove("OPENAI_API_KEY")
@@ -148,7 +150,7 @@ pub async fn serve() -> Result<()> {
         ensure!(line.len() <= 200_000, "Router request too large");
         let payload: Value = serde_json::from_str(&line)?;
         let response = provider
-            .request(url, "TOTEMCODE_ROUTER_KEY", Some(payload))
+            .request(url, "TOTEMCLI_ROUTER_KEY", Some(payload))
             .await?;
         let decision = read_json(response).await?;
         ensure!(decision.get("agentId").is_some(), "Invalid router decision");

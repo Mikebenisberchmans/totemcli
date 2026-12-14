@@ -1,6 +1,7 @@
 //! File scope comes from the operator or explicit local discovery. A worker never supplies a path.
 pub mod plan;
 pub mod recovery;
+mod render;
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use std::{

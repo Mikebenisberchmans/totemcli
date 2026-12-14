@@ -101,7 +101,6 @@ fn isolated(work: &Path, program: &Path, runtime: &Path, compiler: Option<&Path>
 }
 
 enum Proof<'a> {
-    Process,
     Python(&'a str, bool),
     Rust,
     Compiler,
@@ -250,32 +249,12 @@ async fn verify(sources: &[Source], inputs: &[Source], pytest: bool) -> Result<C
         cfg!(target_os = "macos"),
         "Isolated test execution currently requires macOS"
     );
-    tokio::time::timeout(Duration::from_secs(30), run(sources, inputs, false, pytest))
+    tokio::time::timeout(Duration::from_secs(30), run(sources, inputs, pytest))
         .await
         .context("Test exceeded 30 seconds")?
 }
 
-pub async fn observations(sources: &[Source], inputs: &[Source]) -> Option<u32> {
-    if !cfg!(target_os = "macos") || !inputs.first()?.path.ends_with(".py") {
-        return None;
-    }
-    let result = tokio::time::timeout(Duration::from_secs(2), run(sources, inputs, true, false))
-        .await
-        .ok()?
-        .ok()?;
-    if !result.passed {
-        return None;
-    }
-    result
-        .output
-        .lines()
-        .last()?
-        .strip_prefix("observations=")?
-        .parse()
-        .ok()
-}
-
-async fn run(sources: &[Source], inputs: &[Source], probes: bool, pytest: bool) -> Result<Check> {
+async fn run(sources: &[Source], inputs: &[Source], pytest: bool) -> Result<Check> {
     let test = inputs.first().context("Specify a test entry point")?;
     let dir = tempfile::tempdir()?;
     let work = dir.path().canonicalize()?;
@@ -301,16 +280,6 @@ async fn run(sources: &[Source], inputs: &[Source], probes: bool, pytest: bool) 
         let framework = runtime.join("Resources/Python.app/Contents/MacOS/Python");
         let program = if framework.is_file() { &framework } else { &py };
         let mut cmd = isolated(&work, program, runtime, None);
-        if probes {
-            cmd.args(["-I", "-S", "-B", "-c", include_str!("probes.py")])
-                .arg(entry);
-            for f in sources {
-                if let Some(name) = f.path.strip_suffix(".py") {
-                    cmd.arg(name.replace('/', "."));
-                }
-            }
-            return capture(&mut cmd, 1, Proof::Process).await;
-        }
         let marker = format!("completed-{}", work.file_name().unwrap().to_string_lossy());
         let script = if pytest {
             fs::write(work.join(".build/empty.ini"), "[pytest]\n")?;
@@ -322,7 +291,9 @@ async fn run(sources: &[Source], inputs: &[Source], probes: bool, pytest: bool) 
         cmd.args(["-I", "-S", "-B", "-c", script])
             .arg(entry)
             .arg(&marker);
-        return capture(&mut cmd, 1, Proof::Python(&marker, pytest)).await;
+        let mut checked = capture(&mut cmd, 1, Proof::Python(&marker, pytest)).await?;
+        checked.output = checked.output.replace(&format!("{}/", work.display()), "");
+        return Ok(checked);
     }
     if test.path.ends_with(".rs") || test.path == "Cargo.toml" {
         static TOOLS: tokio::sync::OnceCell<(PathBuf, PathBuf, PathBuf)> =

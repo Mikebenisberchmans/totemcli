@@ -13,11 +13,13 @@ pub struct Plan {
     pub task: String,
     pub target: Source,
     pub checks: Vec<Source>,
+    untracked: BTreeSet<String>,
 }
 
 impl Plan {
     pub fn json(&self) -> Value {
         json!({
+            "untracked":self.untracked,
             "editable":self.target.path, "test":self.checks[0].path,
             "supporting":self.checks[1..].iter().map(|s| &s.path).collect::<Vec<_>>(),
             "bytes": self.target.text.len() + self.checks.iter().map(|s| s.text.len()).sum::<usize>()
@@ -31,6 +33,7 @@ impl Plan {
             self.target.path
         );
         eprintln!("  Test · {}", self.checks[0].path);
+        warn_untracked(&self.untracked);
         for f in &self.checks[1..] {
             eprintln!("  Read only · {}", f.path);
         }
@@ -93,9 +96,96 @@ fn safe_read(root: &Path, name: &str) -> Option<Source> {
     (!private.iter().any(|m| text.contains(m))).then_some(src)
 }
 
+fn python_imports(text: &str, parent: &Path, mut add: impl FnMut(&Path, &str)) {
+    // Keep discovery local and static. Parse import lists, aliases, package
+    // initializers and relative imports without importing repository code.
+    let mut pending = String::new();
+    let mut quote = None;
+    for raw in text.lines() {
+        let line = raw.split('#').next().unwrap().trim();
+        if let Some(end) = quote {
+            if line.contains(end) {
+                quote = None;
+            }
+            continue;
+        }
+        if let Some(start) = ["\"\"\"", "\'\'\'"]
+            .into_iter()
+            .find(|q| line.matches(q).count() % 2 == 1)
+        {
+            quote = Some(start);
+            continue;
+        }
+        if pending.is_empty() && !matches!(line.split_whitespace().next(), Some("import" | "from"))
+        {
+            continue;
+        }
+        pending.push_str(line.trim_end_matches('\\'));
+        pending.push(' ');
+        if line.ends_with('\\') || pending.contains('(') && !pending.contains(')') {
+            continue;
+        }
+        let statement = std::mem::take(&mut pending);
+        let mut parts = statement.split_whitespace();
+        let from = parts.next() == Some("from");
+        let module = if from {
+            let Some(module) = parts.next() else { continue };
+            if parts.next() != Some("import") {
+                continue;
+            }
+            module
+        } else {
+            ""
+        };
+        let relative = module.bytes().take_while(|b| *b == b'.').count();
+        let Some(base) = (if relative == 0 {
+            Some(Path::new(""))
+        } else {
+            parent.ancestors().nth(relative - 1)
+        }) else {
+            continue;
+        };
+        let mut resolve = |name: &str| {
+            if name.is_empty()
+                || !name
+                    .chars()
+                    .all(|c| c.is_alphanumeric() || matches!(c, '_' | '.'))
+            {
+                return;
+            }
+            let name = name.replace('.', "/");
+            for (i, _) in name.match_indices('/') {
+                add(base, &format!("{}/__init__.py", &name[..i]));
+            }
+            add(base, &format!("{name}.py"));
+            add(base, &format!("{name}/__init__.py"));
+        };
+        let module = &module[relative..];
+        resolve(module);
+        let names = parts.collect::<Vec<_>>().join(" ");
+        for item in names.trim_matches(['(', ')']).split(',') {
+            if let Some(child) = item.split_whitespace().next() {
+                if module.is_empty() {
+                    resolve(child);
+                } else {
+                    resolve(&format!("{module}.{child}"));
+                }
+            }
+        }
+    }
+}
+
+fn warn_untracked(paths: &BTreeSet<String>) {
+    for path in paths {
+        eprintln!(
+            "  Excluded untracked dependency · {path} · review before adding with /with or --with"
+        );
+    }
+}
+
 // Resolve only direct local modules. Package managers and dynamic imports
 // are left to explicit selection. A missing module stops verification.
-fn imports(file: &Source, known: impl Fn(&str) -> bool) -> BTreeSet<String> {
+fn imports(file: &Source, mut known: impl FnMut(&str) -> bool) -> BTreeSet<String> {
     let here = Path::new(&file.path);
     let parent = here.parent().unwrap();
     let mut edges = BTreeSet::new();
@@ -114,34 +204,10 @@ fn imports(file: &Source, known: impl Fn(&str) -> bool) -> BTreeSet<String> {
         }
         return edges;
     }
-    for line in file.text.lines().map(str::trim) {
-        if file.path.ends_with(".py") {
-            let mut parts = line.split_whitespace();
-            let Some(kind @ ("from" | "import")) = parts.next() else {
-                continue;
-            };
-            let Some(module) = parts.next() else { continue };
-            let relative = module.starts_with('.');
-            let name = module
-                .trim_end_matches(',')
-                .trim_start_matches('.')
-                .replace('.', "/");
-            let base = if relative { parent } else { Path::new("") };
-            for (i, _) in name.match_indices('/') {
-                add(base, &format!("{}/__init__.py", &name[..i]));
-            }
-            if !name.is_empty() {
-                add(base, &format!("{name}.py"));
-                add(base, &format!("{name}/__init__.py"));
-            }
-            if kind == "from"
-                && parts.next() == Some("import")
-                && let Some(child) = parts.next()
-            {
-                let dir = base.join(&name);
-                add(&dir, &format!("{}.py", child.trim_end_matches(',')));
-            }
-        } else {
+    if file.path.ends_with(".py") {
+        python_imports(&file.text, parent, add);
+    } else {
+        for line in file.text.lines().map(str::trim) {
             let line = line.strip_prefix("#[cfg(test)]").unwrap_or(line).trim();
             let line = line
                 .strip_prefix("pub ")
@@ -295,6 +361,18 @@ pub async fn discover(root: &Path, task: &str, guards: &[String]) -> Result<Plan
         ids.iter().map(|s| cache[s].text.len()).sum::<usize>() <= 96 * 1024,
         "Scope exceeds 96 KiB. Select files explicitly."
     );
+    let mut untracked = BTreeSet::new();
+    for id in &ids {
+        imports(&cache[id], |path| {
+            if !known.contains(path)
+                && !guards.iter().any(|g| Path::new(g) == Path::new(path))
+                && root.join(path).is_file()
+            {
+                untracked.insert(path.to_owned());
+            }
+            false
+        });
+    }
     let checks = ids
         .into_iter()
         .filter(|id| id != &target)
@@ -303,6 +381,7 @@ pub async fn discover(root: &Path, task: &str, guards: &[String]) -> Result<Plan
     Ok(Plan {
         task: task.to_owned(),
         target: cache.remove(&target).unwrap(),
+        untracked,
         checks,
     })
 }
@@ -352,6 +431,7 @@ pub async fn trace(root: &Path, files: &[Source], guards: &[String]) -> Result<V
     };
     let mut seen: BTreeSet<_> = files.iter().map(|s| s.path.clone()).collect();
     let mut pending = files.to_vec();
+    let mut untracked = BTreeSet::new();
     let mut size: usize = files.iter().map(|f| f.text.len()).sum();
     ensure!(
         size <= 96 * 1024,
@@ -360,11 +440,19 @@ pub async fn trace(root: &Path, files: &[Source], guards: &[String]) -> Result<V
     let mut index = 0;
     while index < pending.len() {
         let edges = imports(&pending[index], |p| {
-            if let Some(known) = &tracked {
-                known.contains(p)
-            } else {
-                !guards.iter().any(|g| Path::new(g) == Path::new(p)) && root.join(p).is_file()
+            if guards.iter().any(|g| Path::new(g) == Path::new(p)) {
+                return false;
             }
+            if let Some(known) = &tracked {
+                if known.contains(p) {
+                    return true;
+                }
+                if root.join(p).is_file() {
+                    untracked.insert(p.to_owned());
+                }
+                return false;
+            }
+            root.join(p).is_file()
         });
         for path in edges {
             if !seen.insert(path.clone()) {
@@ -381,5 +469,6 @@ pub async fn trace(root: &Path, files: &[Source], guards: &[String]) -> Result<V
         }
         index += 1;
     }
+    warn_untracked(&untracked);
     Ok(pending.split_off(files.len()))
 }

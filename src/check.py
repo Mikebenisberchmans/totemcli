@@ -1,9 +1,10 @@
-"""Trusted runner embedded in TotemCode. Executes only in the verifier sandbox."""
+"""Trusted runner embedded in TotemCLI. Executes only in the verifier sandbox."""
 
 import ast
 import os
 import sys
 import types
+import unittest
 
 
 def setup_error(message):
@@ -60,20 +61,26 @@ try:
 except SyntaxError as error:
     setup_error(f"Fix the test syntax on line {error.lineno} before retrying.")
 
-suite = "unittest" in code.co_names
 results = []
-if suite:
-    import unittest
+started = set()
+original_main = unittest.main
+original_start = unittest.TestResult.startTest
 
-    original_main = unittest.main
 
-    def run_main(*args, **kwargs):
-        kwargs["exit"] = False
-        program = original_main(*args, **kwargs)
-        results.append(program.result)
-        return program
+def start_test(result, test):
+    started.add((type(test), test._testMethodName))
+    original_start(result, test)
 
-    unittest.main = run_main
+
+def run_main(*args, **kwargs):
+    kwargs["exit"] = False
+    program = original_main(*args, **kwargs)
+    results.append(program.result)
+    return program
+
+
+unittest.main = run_main
+unittest.TestResult.startTest = start_test
 
 module = types.ModuleType("__main__")
 module.__file__ = entry
@@ -99,11 +106,29 @@ try:
         fn()
         if name not in called:
             setup_error(f"Could not verify execution of {name}.")
-    if suite and not results:
-        tests = unittest.defaultTestLoader.loadTestsFromModule(module)
+    # A helper can supply the base class without the entry importing unittest.
+    # Match the actual collected methods even when main() filtered the suite.
+    loader = unittest.TestLoader()
+    expected = set()
+    for cls in vars(module).values():
+        if not isinstance(cls, type):
+            continue
+        if issubclass(cls, unittest.TestCase):
+            expected.update((cls, name) for name in loader.getTestCaseNames(cls))
+        elif cls.__module__ == "__main__" and loader.getTestCaseNames(cls):
+            setup_error("Use --pytest for test classes outside unittest.TestCase.")
+    if not results and (expected or hasattr(module, "load_tests")):
+        tests = loader.loadTestsFromModule(module)
         results.append(unittest.TextTestRunner().run(tests))
 except ModuleNotFoundError as error:
     missing(error)
+except Exception as error:
+    # Hide only the wrapper frame, retaining the actual project traceback.
+    trace = error.__traceback__
+    if trace and trace.tb_next and trace.tb_frame.f_code.co_filename == "<string>":
+        error = error.with_traceback(trace.tb_next)
+    sys.__excepthook__(type(error), error, error.__traceback__)
+    raise SystemExit(1)
 
 for result in results:
     for _, trace in result.errors:
@@ -111,9 +136,13 @@ for result in results:
             missing(trace.split("ModuleNotFoundError:")[-1].splitlines()[0][:180])
 if any(not result.wasSuccessful() for result in results):
     raise SystemExit(1)
+if expected - started:
+    setup_error("Some unittest methods did not run. Check test filters or load_tests.")
 active = sum(max(0, r.testsRun - len(r.skipped)) for r in results)
 if results and not active:
     setup_error("No active unittest cases. Include at least one test that runs.")
+if any(r.skipped or r.expectedFailures for r in results):
+    setup_error("Incomplete unittest suite. Resolve skipped or expected failures.")
 if not active and not assertions:
     setup_error(
         "No assertions executed. Use assert, a zero-argument test_* function or unittest.TestCase."

@@ -164,19 +164,40 @@ impl Adapter {
             })
     }
 
-    pub async fn run(self, model: &str, messages: &[Value], limit: usize) -> Result<String> {
+    pub async fn run(
+        self,
+        model: &str,
+        messages: &[Value],
+        images: &[crate::images::Image],
+        limit: usize,
+    ) -> Result<String> {
         let label = self.label();
         let exe = self.executable().with_context(|| {
             format!("Install {label} and sign in before selecting {}", self.id())
         })?;
         let mut cmd = Command::new(exe);
+        let mut directory = tempfile::Builder::new();
+        #[cfg(unix)]
+        directory.permissions(std::os::unix::fs::PermissionsExt::from_mode(0o700));
+        let dir = directory.tempdir()?;
+        let structured = matches!(self, Self::Claude) && !images.is_empty();
         match self {
-            Self::Codex => configure_codex(&mut cmd),
+            Self::Codex => {
+                configure_codex(&mut cmd);
+                for (i, image) in images.iter().enumerate() {
+                    let file = dir.path().join(format!("image-{i}.{}", image.format));
+                    std::fs::write(&file, &image.bytes)?;
+                    cmd.arg("--image").arg(file);
+                }
+            }
             Self::Claude => {
+                if structured {
+                    cmd.args(["--input-format", "stream-json", "--verbose"]);
+                }
                 cmd.args([
                     "--print",
                     "--output-format",
-                    "text",
+                    if structured { "stream-json" } else { "text" },
                     "--restricted",
                     "--safe-mode",
                     "--tools",
@@ -211,13 +232,13 @@ impl Adapter {
                 Self::Claude => name.starts_with("OPENAI_") || name.starts_with("CODEX_"),
             };
             if unrelated
+                || name.starts_with("TOTEMCLI_")
                 || name.starts_with("TOTEMCODE_")
                 || matches!(name.as_ref(), "PWD" | "OLDPWD")
             {
                 cmd.env_remove(key);
             }
         }
-        let dir = tempfile::tempdir()?;
         #[cfg(unix)]
         cmd.process_group(0);
         let mut worker = Worker(
@@ -230,10 +251,20 @@ impl Adapter {
                 .with_context(|| format!("Could not start {label}"))?,
         );
         let child = &mut worker.0;
-        let input = format!(
+        let mut input = format!(
             "Respond to the final user turn of the following conversation. Follow the system turn. No tools. Return only the requested response.\n{}",
             serde_json::to_string(messages)?
         );
+        if structured {
+            use base64::{Engine, engine::general_purpose::STANDARD};
+            use serde_json::json;
+            let mut content = vec![json!({"type":"text","text":input})];
+            content.extend(images.iter().map(|image| json!({
+                "type":"image","source":{"type":"base64","media_type":format!("image/{}",image.format),"data":STANDARD.encode(&image.bytes)}
+            })));
+            input = json!({"type":"user","message":{"role":"user","content":content}}).to_string();
+            input.push('\n');
+        }
         let mut stdin = child.stdin.take().unwrap();
         let mut stdout = child.stdout.take().unwrap().take((limit + 1) as u64);
         let mut text = String::new();
@@ -248,10 +279,40 @@ impl Adapter {
             async { Ok(diagnostic_tail(child.stderr.take().unwrap()).await?) }
         )?;
         let status = child.wait().await?;
+        if !status.success()
+            && text.trim().is_empty()
+            && let Some(limit) = String::from_utf8_lossy(&stderr)
+                .lines()
+                .rev()
+                .take(6)
+                .filter(|line| {
+                    line.trim_start().starts_with("ERROR:")
+                        || line.trim_start().starts_with("Error:")
+                        || line.trim_start().starts_with("You've hit")
+                })
+                .find_map(crate::continuity::Limit::classify)
+        {
+            return Err(anyhow::Error::new(limit)
+                .context(format!("{label} · {} · {limit}", describe(model))));
+        }
         if !status.success() || text.trim().is_empty() || written.is_err() {
             let help = diagnostic(&stderr).or_else(|| diagnostic(text.as_bytes())).unwrap_or(
                 "No usable reply. Check the installed CLI version, login and model availability.");
             anyhow::bail!("{label} · {} · {status} · {help}", describe(model));
+        }
+        if structured {
+            let reply = text
+                .lines()
+                .rev()
+                .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+                .find(|event| event["type"] == "result" && event["is_error"] == false)
+                .context("Claude Code did not return an image result. Check model support.")?;
+            return Ok(reply["result"]
+                .as_str()
+                .filter(|s| !s.trim().is_empty())
+                .context("Empty image reply from Claude Code")?
+                .trim()
+                .to_owned());
         }
         Ok(text.trim().to_owned())
     }

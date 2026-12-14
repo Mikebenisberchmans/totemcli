@@ -1,4 +1,4 @@
-.PHONY: check lint test check-release
+.PHONY: check lint test check-release install
 
 # The normal contributor path uses local fixtures and never starts a real worker.
 check: lint test
@@ -7,7 +7,7 @@ lint:
 	cargo fmt --all --check
 	cargo clippy --locked --all-targets -- -D warnings
 	python3 -m compileall -q src tests
-	bash -n examples/totemcode-aws
+	bash -n examples/totemcli-aws
 
 test:
 	cargo test --locked --all-targets
@@ -17,6 +17,9 @@ test:
 check-release:
 	cargo test --locked --release --all-targets
 	cargo build --locked --release
-	./target/release/totemcode --version
-	./target/release/totemcode --help > /dev/null
+	./target/release/totemcli --version
+	./target/release/totemcli --help > /dev/null
 	TC_BUILD=release TC_SLOW_TESTS=1 python3 tests/terminal.py -v
+
+install:
+	cargo install --locked --path .

@@ -1,4 +1,4 @@
-# Contribute to TotemCode
+# Contribute to TotemCLI
 
 A bug report with a small, reproducible project is a great first contribution. Documentation, accessibility improvements, tests and code are all welcome.
 
@@ -19,13 +19,14 @@ The first build downloads locked dependencies. Tests use temporary files, loopba
 | Run Rust tests | `cargo test --locked --all-targets` |
 | Check formatting, Clippy and script syntax | `make lint` |
 | Exercise optimized builds, interruptions and recovery | `make check-release` |
-| Measure the local CLI without inference | `python3 tests/latency.py -n 30 target/release/totemcode` |
+| Measure the local CLI without inference | `python3 tests/latency.py -n 30 target/release/totemcli` |
 
 Linux covers portable behavior. Isolated verification requires macOS with the Xcode command line tools and `sandbox-exec`. For the optional pytest case, use a Python installation with pytest on PATH. CI installs the version in [.github/requirements.txt](.github/requirements.txt). Report skipped checks, including the timing-sensitive process kill test. See the [testing guide](docs/testing.md) before running paid comparisons.
 
 ## Where to work
 
-- [Terminal](src/terminal.rs) and [welcome screen](src/lib.rs) handle the interactive experience. Preserve plain script output and monochrome rendering.
+- [Terminal](src/terminal.rs), [image attachments](src/images.rs) and the [welcome screen](src/lib.rs) handle interactive input. Keep the welcome monochrome and [colored change previews](src/workspace/render.rs) separate from plain script output.
+- [Desktop controls](src/computer.rs) have their own app scope and review step. Test with a disposable app as described in the [testing guide](docs/testing.md).
 - [Provider](src/provider.rs) and [native adapters](src/native.rs) handle dispatch. Keep extra workers and sharing across accounts under user control.
 - [Repair](src/solve.rs), [verification](src/verify.rs) and [workspace](src/workspace.rs) enforce the review boundary. Models propose changes. Only the operator can authorize writes.
 - [Terminal tests](tests/terminal.py) exercise the CLI through a real pseudo-terminal. Use small synthetic fixtures and add a regression for the behavior you change.

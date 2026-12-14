@@ -17,6 +17,8 @@ use std::{
 #[derive(Default, Serialize, Deserialize)]
 pub struct State {
     pub model: String,
+    #[serde(default)]
+    pub settings: crate::continuity::Settings,
     pub file: Option<String>,
     #[serde(default)]
     pub added: Vec<String>,
@@ -28,6 +30,10 @@ pub struct State {
     pub goal: String,
     #[serde(default)]
     pub latest: String,
+    #[serde(default)]
+    pub turn: u64,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub decisions: Vec<crate::continuity::Decision>,
     #[serde(default)]
     pub pinned: bool,
     #[serde(default)]
@@ -46,18 +52,17 @@ impl State {
     pub fn forget(&mut self) {
         self.goal.clear();
         self.latest.clear();
+        self.turn = 0;
+        self.decisions.clear();
         self.pinned = false;
         self.history.clear();
-    }
-    pub fn remember(&mut self, task: &str) {
-        self.latest = task.chars().take(4096).collect();
-        if self.goal.is_empty() {
-            self.goal.clone_from(&self.latest);
-        }
     }
     pub fn context(&self, data: &mut Value, same_worker: bool, repair: bool) {
         if !self.goal.is_empty() && (same_worker || self.pinned) {
             data["session_goal"] = Value::String(self.goal.clone());
+        }
+        if same_worker && !self.decisions.is_empty() {
+            data["active_decisions"] = serde_json::json!(self.decisions);
         }
         if repair && same_worker && !self.latest.is_empty() && self.latest != self.goal {
             data["recent_instruction"] = Value::String(self.latest.clone());
@@ -79,6 +84,9 @@ impl State {
 
     // Older clients must never restore just the first file of a pending group.
     fn bound_to(&self, binding: &str) -> String {
+        if self.settings != Default::default() || !self.decisions.is_empty() {
+            return format!("v4-{binding}");
+        }
         if self.pytest
             || self.added.len() > 3
             || !self.guards.is_empty()
@@ -297,6 +305,12 @@ pub(crate) fn write_private(path: &Path, value: &impl Serialize) -> Result<()> {
 struct Preference {
     model: String,
     endpoint: String,
+    #[serde(default)]
+    settings: crate::continuity::Settings,
+    #[serde(default)]
+    scope: String,
+    #[serde(default)]
+    fallback_solo: bool,
 }
 
 fn preference_endpoint(base: &str, model: &str) -> String {
@@ -305,7 +319,22 @@ fn preference_endpoint(base: &str, model: &str) -> String {
     format!("{prefix}{:x}", Sha256::digest(base))
 }
 
-pub fn default_model(base: &str) -> Result<Option<String>> {
+pub fn preference_scope(provider: &Provider, agents: &[Agent]) -> Result<String> {
+    let data = serde_json::to_vec(&(
+        &provider.router,
+        agents,
+        agents
+            .iter()
+            .map(|a| (&a.model, &a.instructions))
+            .collect::<Vec<_>>(),
+    ))?;
+    Ok(format!("{:x}", Sha256::digest(data)))
+}
+
+pub fn default_model(
+    base: &str,
+    scope: &str,
+) -> Result<Option<(String, crate::continuity::Settings, bool)>> {
     let dir = private_dir()?;
     if !dir.exists() {
         return Ok(None);
@@ -321,15 +350,23 @@ pub fn default_model(base: &str) -> Result<Option<String>> {
         !pref.model.is_empty() && !pref.model.chars().any(char::is_control),
         "Invalid saved model"
     );
-    Ok((pref.endpoint == preference_endpoint(base, &pref.model)).then_some(pref.model))
+    if pref.endpoint != preference_endpoint(base, &pref.model) {
+        return Ok(None);
+    }
+    ensure!(
+        pref.scope.is_empty() || pref.scope == scope,
+        "Router or profiles changed. Select your defaults again."
+    );
+    Ok(Some((pref.model, pref.settings, pref.fallback_solo)))
 }
 
-pub fn set_default(base: &str, model: Option<&str>) -> Result<()> {
+pub fn set_default(base: &str, scope: &str, state: Option<&State>) -> Result<()> {
     let dir = private_dir()?;
     ensure_private(&dir, true)?;
     let path = dir.join("default-model");
     ensure!(!path.is_symlink(), "Settings links are not allowed");
-    if let Some(model) = model {
+    if let Some(state) = state {
+        let model = &state.model;
         ensure!(
             !model.is_empty() && model.len() <= 512 && !model.chars().any(char::is_control),
             "Choose a model first with /model"
@@ -339,6 +376,13 @@ pub fn set_default(base: &str, model: Option<&str>) -> Result<()> {
             &Preference {
                 endpoint: preference_endpoint(base, model),
                 model: model.to_owned(),
+                settings: state.settings.clone(),
+                fallback_solo: state.fallback_solo,
+                scope: if state.settings == Default::default() && !state.fallback_solo {
+                    String::new()
+                } else {
+                    scope.to_owned()
+                },
             },
         )?;
     } else if path.exists() {

@@ -1,5 +1,6 @@
 """Use only Python's standard library and loopback HTTP. Set TC_BUILD=release to test optimized code."""
 
+import base64
 import hashlib
 import json
 import os
@@ -24,7 +25,7 @@ CLI = (
     Path(__file__).resolve().parents[1]
     / "target"
     / ("release" if os.environ.get("TC_BUILD") == "release" else "debug")
-    / "totemcode"
+    / "totemcli"
 )
 
 
@@ -45,6 +46,12 @@ class Endpoint(BaseHTTPRequestHandler):
     def do_POST(self):
         body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
         self.server.calls.append((self.path, body))
+        if body.get("model") in getattr(self.server, "limits", {}):
+            status, code = self.server.limits[body["model"]]
+            self.send_response(status)
+            self.end_headers()
+            self.wfile.write(json.dumps({"error": {"code": code}}).encode())
+            return
         if hasattr(self.server, "change_file"):
             self.server.change_file.write_text("# changed by the user\n")
         if hasattr(self.server, "reject"):
@@ -191,6 +198,7 @@ class Terminal(unittest.TestCase):
             PATH=os.environ["PATH"],
             COLUMNS="80",
             TERM="xterm-256color",
+            NO_COLOR="1",
             TOTEMCODE_BASE_URL=url + "/v1",
             TOTEMCODE_ROUTER_URL=url,
             TOTEMCODE_MODEL="personal",
@@ -215,6 +223,41 @@ class Terminal(unittest.TestCase):
         self.assertEqual(
             [call[1]["model"] for call in self.server.calls], ["personal", "coder"]
         )
+
+    def test_renamed_settings_and_agent_limit_keep_private_profile_local(self):
+        self.env["TOTEMCLI_BASE_URL"] = self.env["TOTEMCODE_BASE_URL"]
+        self.env["TOTEMCODE_BASE_URL"] = "invalid"
+        self.env["TOTEMCLI_MODEL"] = "chosen"
+        self.run_cli("hello")
+        self.assertEqual(self.server.calls[-1][1]["model"], "chosen")
+        self.server.limits = {"coder": (429, "rate_limit_exceeded")}
+        self.run_cli(
+            "--agent", "rust", "--goal", "stable ABI", "--backup", "spare", "answer"
+        )
+        primary, backup = self.server.calls[-2:]
+        self.assertEqual(primary[1]["model"], "coder")
+        self.assertIn("Keep this local", str(primary))
+        self.assertEqual(backup[1]["model"], "spare")
+        self.assertIn("stable ABI", str(backup))
+        self.assertNotIn("Keep this local", str(backup))
+
+    def test_native_limit_switches_only_on_a_terminal_error(self):
+        self.env.pop("TOTEMCODE_AGENTS")
+        adapter = self.root.parent / "codex"
+        self.env["PATH"] = str(self.root.parent)
+        adapter.write_text(
+            "#!/bin/sh\n/bin/cat >/dev/null\necho 'ERROR: usage_limit_reached' >&2\nexit 1\n"
+        )
+        adapter.chmod(0o700)
+        self.assertIn(
+            "ok", self.run_cli("--agent", "codex", "--backup", "spare", "answer")
+        )
+        self.assertEqual(self.server.calls[0][1]["model"], "spare")
+        adapter.write_text(
+            "#!/bin/sh\n/bin/cat >/dev/null\necho partial\necho 'ERROR: usage_limit_reached' >&2\nexit 1\n"
+        )
+        self.run_cli("--model", "codex", "--backup", "spare", "answer", success=False)
+        self.assertEqual(len(self.server.calls), 1)
 
     def test_aws_connects_only_on_route_reuses_and_closes(self):
         self.env["HOME"] = str(self.root.parent)
@@ -294,6 +337,174 @@ class Terminal(unittest.TestCase):
         self.assertEqual(
             [path for path, _ in self.server.calls].count("/v1/chat/completions"), 1
         )
+
+    def test_memory_handoff_and_replacement_after_resume(self):
+        self.env["HOME"] = str(self.root.parent)
+        master, proc, prompt = self.interactive(
+            "--session", "rules", "--context", "lean"
+        )
+        prompt()
+        prompt("Build the formatter")
+        prompt("Keep empty IDs as dashes")
+        for n in range(10):
+            prompt(f"Progress note {n}")
+        self.assertIn("Turn 2", prompt("/memory"))
+        self.quit(master, proc)
+        master, proc, prompt = self.interactive("--resume", "rules")
+        prompt()
+        prompt("@rust check")
+        self.assertNotIn("dashes", str(self.server.calls[-1]))
+        prompt("/compact")
+        prompt("/switch another")
+        prompt("continue")
+        self.assertIn("dashes", str(self.server.calls[-1]))
+        prompt("/replace 2 Use zero for empty IDs")
+        prompt("continue")
+        self.assertNotIn("dashes", str(self.server.calls[-1]))
+        self.assertIn("Use zero", str(self.server.calls[-1]))
+        prompt("/forget 2")
+        prompt("continue")
+        self.assertNotIn("Use zero", str(self.server.calls[-1]))
+        prompt("/decision No whitespace")
+        prompt("/model other")
+        prompt("continue")
+        self.assertNotIn("No whitespace", str(self.server.calls[-1]))
+        self.quit(master, proc)
+
+    def test_saved_agent_context_and_explicit_router_fallback(self):
+        self.env["HOME"] = str(self.root.parent)
+        self.env.pop("TOTEMCODE_MODEL")
+        self.env.pop("TOTEMCODE_AGENTS")
+        master, proc, prompt = self.interactive("--model", "personal")
+        prompt()
+        prompt("/context deep")
+        prompt("/backup spare")
+        prompt("/fallback solo")
+        self.assertIn("@auto", prompt("/default auto"))
+        self.quit(master, proc)
+        self.server.choice = dict(agentId=None, abstained=True)
+        master, proc, prompt = self.interactive()
+        start = prompt()
+        for word in ("@auto", "deep", "spare", "fallback enabled"):
+            self.assertIn(word, start)
+        self.assertFalse(self.server.calls)
+        prompt("ordinary")
+        self.assertEqual(
+            [p for p, _ in self.server.calls], ["/v1/route", "/v1/chat/completions"]
+        )
+        self.assertEqual(self.server.calls[-1][1]["model"], "personal")
+        prompt("/default solo")
+        self.quit(master, proc)
+        master, proc, prompt = self.interactive()
+        self.assertNotIn("@auto ·", prompt())
+        prompt("solo")
+        self.assertEqual(len(self.server.calls), 3)
+        self.quit(master, proc)
+
+    def test_limit_handoff_is_bounded_and_skips_transcript(self):
+        self.env["HOME"] = str(self.root.parent)
+        master, proc, prompt = self.interactive(
+            "--session", "limits", "--backup", "spare"
+        )
+        prompt()
+        prompt("first goal")
+        prompt("do_not_send_transcript")
+        prompt("Always preserve stable keys")
+        prompt("latest instruction")
+        self.server.limits = {"personal": (429, "rate_limit_exceeded")}
+        self.assertIn("usage limit", prompt("continue"))
+        _, payload = self.server.calls[-1]
+        self.assertEqual(len(self.server.calls), 6)
+        self.assertEqual(payload["model"], "spare")
+        self.assertEqual(len(payload["messages"]), 2)
+        self.assertNotIn("do_not_send_transcript", str(payload))
+        for part in ["first goal", "stable keys", "latest instruction", "continue"]:
+            self.assertIn(part, str(payload))
+        self.quit(master, proc)
+        master, proc, prompt = self.interactive("--resume", "limits")
+        self.assertIn("spare", prompt())
+        self.assertIn("Backup off", prompt("/backup"))
+        prompt("next")
+        self.assertEqual(self.server.calls[-1][1]["model"], "spare")
+        self.quit(master, proc)
+
+    def test_no_handoff_on_auth_pin_partial_or_ambiguous_failure(self):
+        for model, status in [("personal", 401), ("personal", 503), ("coder", 429)]:
+            self.server.limits = {model: (status, "rate_limit_exceeded")}
+            self.run_cli(
+                "--backup",
+                "spare",
+                "@rust fix" if model == "coder" else "fix",
+                success=False,
+            )
+        self.run_cli(
+            "--model", "incomplete", "--backup", "spare", "answer", success=False
+        )
+        self.assertEqual(len(self.server.calls), 4)
+        self.assertNotIn("spare", str(self.server.calls))
+        self.server.limits = {
+            "personal": (400, "context_length_exceeded"),
+            "spare": (429, "usage_limit_reached"),
+        }
+        self.run_cli("--backup", "spare", "answer", success=False)
+        self.assertEqual(len(self.server.calls), 6)
+        self.assertEqual(self.server.calls[-1][1]["model"], "spare")
+
+    def test_import_lists_packages_and_untracked_dependencies(self):
+        subprocess.run(["git", "init", "-q"], cwd=self.root, check=True)
+        pkg = self.root / "pkg"
+        pkg.mkdir()
+        for name in ("__init__", "alpha", "beta", "gamma", "legacy"):
+            (pkg / (name + ".py")).write_text("v=1\n")
+        (self.root / "main.py").write_text(
+            '"""Description\nimport pkg.legacy\n"""\nimport pkg.alpha as a, pkg.beta\nfrom pkg import (\n gamma as g,\n)\n'
+        )
+        (pkg / "gamma.py").write_text("from .hidden import v\n")
+        subprocess.run(["git", "add", "pkg", "main.py"], cwd=self.root, check=True)
+        (pkg / "hidden.py").write_text("v='untracked sample'\n")
+        self.run_cli("--file", "main.py", "--trace", "explain")
+        data = json.loads(self.server.calls[-1][1]["messages"][-1]["content"])
+        self.assertEqual(
+            [f["path"] for f in data["related_files"]],
+            ["pkg/__init__.py", "pkg/alpha.py", "pkg/beta.py", "pkg/gamma.py"],
+        )
+        self.assertNotIn("untracked sample", str(data))
+
+    @unittest.skipUnless(sys.platform == "darwin", "macOS verifier")
+    def test_large_project_keeps_forwarding_modules_read_only(self):
+        for n in range(9):
+            text = (
+                f"from layer{n+1} import add\n"
+                if n < 8
+                else "def add(left,right):return left - right\n"
+            )
+            (self.root / f"layer{n}.py").write_text(text)
+        (self.root / "checks.py").write_text(
+            "from layer0 import add\nassert add(2,3)==5\n"
+        )
+        (self.root / "local.py").write_text(
+            "from layer0 import add\nassert add(2345,2)==2347\n"
+        )
+        self.server.limits = {"personal": (429, "rate_limit_exceeded")}
+        self.server.edits = [
+            [dict(file=8, before="left - right", after="left + right")]
+        ]
+        diff = self.run_cli(
+            "--project",
+            "--test",
+            "checks.py",
+            "--guard",
+            "local.py",
+            "--backup",
+            "spare",
+            "fix",
+        )
+        self.assertIn("+++ b/layer8.py", diff)
+        data = json.loads(self.server.calls[-1][1]["messages"][-1]["content"])
+        self.assertEqual(len(data["files"]), 8)
+        self.assertEqual(data["checks"][1]["path"], "layer0.py")
+        self.assertEqual(len(self.server.calls), 2)
+        self.assertNotIn("2345", str(self.server.calls))
 
     def test_rolling_history_and_durable_instructions(self):
         self.env["HOME"] = str(self.root.parent)
@@ -537,6 +748,41 @@ class Terminal(unittest.TestCase):
         self.assertFalse(self.server.calls)
 
     @unittest.skipUnless(sys.platform == "darwin", "macOS verifier")
+    def test_inherited_unittest_mixed_with_passing_assertion(self):
+        source = self.root / "labels.py"
+        entry = self.root / "checks.py"
+        (self.root / "support.py").write_text(
+            "import unittest\nclass Base(unittest.TestCase):pass\n"
+        )
+        smoke = "from labels import label\nassert isinstance(label(1),str)\n"
+        mixed = (
+            smoke
+            + "from support import Base\nclass Labels(Base):\n def test_width(self):self.assertEqual(label(7),'0007')\n"
+        )
+        (self.root / "blind.py").write_text(mixed + "# hidden-marker\n")
+        flags = ["--file", "labels.py", "--test", "checks.py", "--with", "support.py"]
+        for guard in [[], ["--guard", "blind.py"]]:
+            entry.write_text(smoke if guard else mixed)
+            source.write_text("def label(n):return str(n)\n")
+            self.run_cli(*flags, *guard, "--check", success=False)
+            source.write_text("def label(n):return str(n).zfill(4)\n")
+            self.run_cli(*flags, *guard, "--check")
+            source.write_text("def label(n):return n\n")
+            self.server.candidates = {
+                "personal": (0, dict(before="return n", after="return str(n)"))
+            }
+            self.assertEqual(
+                self.run_cli(*flags, *guard, "--solve", "pad labels", success=False), ""
+            )
+        self.assertNotIn("hidden-marker", str(self.server.calls))
+        self.assertNotIn("blind.py", str(self.server.calls))
+        entry.write_text(
+            mixed + "def load_tests(loader,tests,pattern):return loader.suiteClass()\n"
+        )
+        source.write_text("def label(n):return str(n)\n")
+        self.run_cli(*flags, "--check", success=False)
+
+    @unittest.skipUnless(sys.platform == "darwin", "macOS verifier")
     def test_candidate_evidence_guards_and_ambiguous_choices(self):
         self.server.candidates = {
             "early": (0, dict(before="x - y", after="y - x")),
@@ -556,9 +802,11 @@ class Terminal(unittest.TestCase):
         entry.write_text("from calc import gap\nassert gap(6,9)==3\n")
         flags = ["--file", calc.name, "--test", entry.name]
         for mode in ("--team", "--race"):
-            diff = self.run_cli(*flags, mode, "later,early", "--solve", "fix the gap")
-            self.assertIn("abs(x - y)", diff)
-        # No supported numeric probe can separate these two on a dynamic input.
+            diff = self.run_cli(
+                *flags, mode, "later,early", "--solve", "fix the gap", success=False
+            )
+            self.assertEqual("", diff)
+        # Neither a literal nor a dynamic input establishes untested behavior.
         entry.write_text("from calc import gap\na = 6\nassert gap(a,9)==3\n")
         self.assertEqual(
             self.run_cli(
@@ -656,7 +904,7 @@ class Terminal(unittest.TestCase):
         self.assertEqual(len(self.server.calls), 3)
 
     @unittest.skipUnless(sys.platform == "darwin", "macOS verifier")
-    def test_race_returns_verified_change_despite_stall_or_error(self):
+    def test_incomplete_race_never_automatically_selects_a_winner(self):
         code = self.root / "maths.py"
         original = "def add(left,right): return left - right\n"
         code.write_text(original)
@@ -690,8 +938,8 @@ class Terminal(unittest.TestCase):
                 "one,two",
                 "--solve",
             ]
-            out = self.run_cli(*flags, "fix addition")
-            self.assertIn("left + right", out)
+            out = self.run_cli(*flags, "fix addition", success=False)
+            self.assertEqual("", out)
             self.assertEqual(code.read_text(), original)
             self.assertEqual(len(self.server.calls), 2)
             self.assertTrue(self.server.waiting.is_set())
@@ -1370,7 +1618,7 @@ else:
         self.server.choice = dict(agentId="python", abstained=False)
         rows = self.benchmark("--router", "--case", "median", "--model", "same-id")
         self.assertEqual(
-            [row["harness"] for row in rows[:3]], ["routed", "totemcode", "codex"]
+            [row["harness"] for row in rows[:3]], ["routed", "totemcli", "codex"]
         )
         self.assertTrue(all(row["passed"] for row in rows), rows)
         self.assertEqual(len(self.server.calls), 1)
@@ -1382,7 +1630,7 @@ else:
         )
         self.assertEqual(
             [row["harness"] for row in delegated[:4]],
-            ["totemcode", "specialist", "team", "race"],
+            ["totemcli", "specialist", "team", "race"],
         )
         self.assertTrue(all(row["passed"] for row in delegated), delegated)
         self.assertEqual([row["attempts"] for row in delegated[4:]], [1, 1, 2, 2])
@@ -1428,12 +1676,17 @@ else:
 
         self.addCleanup(stop)
 
-        def prompt(command=""):
+        def prompt(command="", *, image=False):
             if command:
                 os.write(master, (command + "\r").encode())
             output = b""
             deadline = time.monotonic() + 4
-            while not output.endswith("❯ ".encode() + b"\r\x1b[4C\x1b[?2026l"):
+            suffix = (
+                "KiB] ".encode() + b"\r\x1b[28C"
+                if image
+                else "❯ ".encode() + b"\r\x1b[4C"
+            ) + b"\x1b[?2026l"
+            while not output.endswith(suffix):
                 self.assertTrue(
                     select.select(
                         [master], [], [], max(0, deadline - time.monotonic())
@@ -1441,13 +1694,14 @@ else:
                     output,
                 )
                 output += os.read(master, 8192)
-            self.assertNotRegex(output, rb"\x1b\[[0-9;]*m")
+            if "NO_COLOR" in self.env:
+                self.assertNotRegex(output, rb"\x1b\[[0-9;]*m")
             return output.decode()
 
         return master, proc, prompt
 
-    def quit(self, master, proc):
-        os.write(master, b"/quit\r")
+    def quit(self, master, proc, command=b"/quit\r"):
+        os.write(master, command)
         deadline = time.monotonic() + 3
         while proc.poll() is None and time.monotonic() < deadline:
             if select.select([master], [], [], 0.01)[0]:
@@ -1457,6 +1711,222 @@ else:
                 except OSError:
                     break
         self.assertEqual(proc.wait(timeout=1), 0)
+
+    def test_images_are_single_turn_and_excluded_from_router_backup_and_session(self):
+        self.env["HOME"] = str(self.root.parent)
+        sample = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="
+        (self.root / "sample image.png").write_bytes(base64.b64decode(sample))
+        master, proc, prompt = self.interactive(
+            "--session", "images", "--backup", "spare"
+        )
+        prompt()
+        self.assertIn("PNG or JPEG", prompt("/image add.rs"))
+        self.assertIn(
+            "[Image 1 · PNG · 1 KiB]", prompt("/image sample image.png", image=True)
+        )
+        self.assertFalse(self.server.calls)
+        prompt("@auto inspect")
+        router, worker = self.server.calls
+        self.assertNotIn(sample, str(router))
+        parts = worker[1]["messages"][-1]["content"]
+        self.assertEqual(
+            parts[1]["image_url"]["url"], "data:image/png;base64," + sample
+        )
+        self.assertEqual(json.loads(parts[0]["text"])["task"], "inspect")
+        prompt("/image sample image.png", image=True)
+        prompt("plain chat")
+        self.assertIn(sample, str(self.server.calls[-1]))
+        self.assertNotIn(
+            sample, (self.root.parent / ".totemcode/images.json").read_text()
+        )
+        prompt("/image sample image.png", image=True)
+        os.write(master, b"\x1b\x1b")
+        prompt()
+        prompt("next")
+        self.assertNotIn(sample, str(self.server.calls[-1]))
+        self.server.limits = {"personal": (429, "rate_limit_exceeded")}
+        prompt("/image sample image.png", image=True)
+        prompt("do not transfer")
+        self.assertEqual(len(self.server.calls), 5)
+        self.quit(master, proc)
+
+    def test_native_image_formats_and_private_temporary_files(self):
+        sample = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="
+        (self.root / "image.png").write_bytes(base64.b64decode(sample))
+        self.env["PATH"] = str(self.root.parent)
+        self.env.pop("TOTEMCODE_AGENTS")
+        for program, model in [("codex", "codex"), ("claude", "cli:claude")]:
+            adapter = self.root.parent / program
+            adapter.write_text(
+                f"#!{sys.executable}\n"
+                + r"""
+from pathlib import Path
+import sys,json
+if "--image" in sys.argv:
+    image=Path(sys.argv[sys.argv.index("--image")+1])
+    assert image.read_bytes().startswith(b"\x89PNG")
+    assert image.parent.stat().st_mode & 0o077 == 0
+    Path(sys.argv[0]).with_suffix(".path").write_text(str(image))
+    assert "inspect" in sys.stdin.read()
+    print("seen sample")
+else:
+    assert "--input-format" in sys.argv
+    blocks=json.loads(sys.stdin.readline())["message"]["content"]
+    assert blocks[1]["source"]["data"].startswith("iVBORw")
+    print(json.dumps(dict(type="result",is_error=False,result="seen sample")))
+"""
+            )
+            adapter.chmod(0o700)
+            master, proc, prompt = self.interactive("--model", model)
+            prompt()
+            prompt("/image image.png", image=True)
+            self.assertIn("seen sample", prompt("inspect"))
+            self.quit(master, proc)
+        self.assertFalse(Path((self.root.parent / "codex.path").read_text()).exists())
+        self.assertFalse(self.server.calls)
+
+    def test_desktop_rpc_is_read_only_and_scoped_by_default(self):
+        self.run_cli("--computer", "mcp", success=False)
+        calls = [
+            ("initialize", dict(protocolVersion="2025-11-25")),
+            ("tools/list", {}),
+            (
+                "tools/call",
+                dict(name="click", arguments={"element_index": 1, "snapshot": 1}),
+            ),
+            ("tools/call", dict(name="screenshot", arguments={})),
+            ("tools/call", dict(name="get_app_state", arguments={"app": "other-app"})),
+            ("tools/call", dict(name="shell", arguments={})),
+        ]
+        lines = "".join(
+            json.dumps(dict(jsonrpc="2.0", id=n, method=name, params=p)) + "\n"
+            for n, (name, p) in enumerate(calls)
+        )
+        result = subprocess.run(
+            [CLI, "--computer", "mcp", "--app", "synthetic-app"],
+            input=lines,
+            cwd=self.root,
+            env=self.env,
+            timeout=4,
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+        replies = [json.loads(line) for line in result.stdout.splitlines()]
+        self.assertEqual([r["id"] for r in replies], list(range(len(calls))))
+        self.assertEqual(
+            {t["name"] for t in replies[1]["result"]["tools"]},
+            {"list_apps", "get_app_state"},
+        )
+        self.assertTrue(all(r["result"]["isError"] for r in replies[2:]))
+        master, proc, prompt = self.interactive()
+        prompt()
+        self.assertIn("/computer use", prompt("/computer"))
+        self.assertIn("No pending", prompt("/computer run"))
+        self.assertIn("use APP", prompt("/computer ask inspect"))
+        self.quit(master, proc)
+        self.assertFalse(self.server.calls)
+
+    @unittest.skipUnless(sys.platform.startswith("linux"), "Wayland fixture")
+    def test_image_paste_shortcut_in_a_draft(self):
+        self.env.update(WAYLAND_DISPLAY="fixture", PATH=str(self.root.parent))
+        stub = self.root.parent / "wl-paste"
+        stub.write_text(
+            "#!/bin/sh\n/usr/bin/base64 -d <<'DATA'\niVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=\nDATA\n"
+        )
+        stub.chmod(0o700)
+        master, proc, prompt = self.interactive()
+        prompt()
+        self.assertIn("[Image 1", prompt("describe \x16please"))
+        parts = self.server.calls[-1][1]["messages"][-1]["content"]
+        self.assertEqual(parts[1]["type"], "image_url")
+        self.quit(master, proc)
+
+    @unittest.skipUnless(sys.platform == "darwin", "macOS verifier")
+    def test_code_output_shows_visible_checks_only(self):
+        del self.env["NO_COLOR"]
+        (self.root / "maths.py").write_text("def add(left,right):return left - right\n")
+        (self.root / "visible.py").write_text(
+            "from maths import add\nprint('total',add(2,3))\nassert add(2,3)==5\n"
+        )
+        (self.root / "guard.py").write_text(
+            "from maths import add\nprint('never display me')\nassert add(7,3)==10\n"
+        )
+        master, proc, prompt = self.interactive(
+            "--file", "maths.py", "--test", "visible.py", "--guard", "guard.py"
+        )
+        prompt()
+        output = prompt("/solve fix addition")
+        self.assertIn("\x1b[31mFAIL  visible.py", output)
+        self.assertIn("\x1b[32mPASS  visible.py", output)
+        self.assertIn("│ total 5", output)
+        self.assertIn('File "visible.py"', output)
+        self.assertNotIn('File "<string>"', output)
+        self.assertNotIn("/.tmp", output)
+        self.assertNotIn("never display me", output)
+        self.assertNotIn("never display me", str(self.server.calls))
+        self.quit(master, proc)
+
+    def test_colored_code_review_and_plain_patches(self):
+        del self.env["NO_COLOR"]
+        master, proc, prompt = self.interactive("--file", "add.rs")
+        self.assertNotRegex(prompt(), r"\x1b\[[0-9;]*m")
+        review = prompt("/edit repair")
+        self.assertIn("\x1b[32madd.rs\x1b[0m", review)
+        self.assertIn("\x1b[32m+1\x1b[0m", review)
+        self.assertIn("\x1b[31m-1\x1b[0m", review)
+        self.assertRegex(review, r"\x1b\[31m\s*1  - .*left - right.*\x1b\[0m")
+        self.assertRegex(review, r"\x1b\[32m\s*1  \+ .*left \+ right.*\x1b\[0m")
+        self.assertIn("\x1b[32madd.rs", prompt("/diff"))
+        self.assertEqual(self.file.read_text(), self.original)
+        self.assertIn("Applied  \x1b[32madd.rs", prompt("/apply"))
+        self.server.candidates = {
+            "personal": (
+                0,
+                dict(before=self.original.splitlines(keepends=True)[1], after=""),
+            )
+        }
+        self.assertIn("\x1b[31madd.rs", prompt("/edit remove last line"))
+        self.quit(master, proc)
+        raw = self.run_cli("--file", "add.rs", "--edit", "remove last line")
+        self.assertIn("+++ b/add.rs", raw)
+        self.assertNotIn("\x1b", raw)
+        subprocess.run(
+            ["git", "apply", "--check", "-"],
+            cwd=self.root,
+            input=raw,
+            text=True,
+            check=True,
+        )
+
+    def test_ctrl_c_quits_with_empty_or_nonempty_draft(self):
+        for line in [b"", b"partly typed"]:
+            master, proc, prompt = self.interactive()
+            self.assertIn("Ctrl+C", prompt())
+            if line:
+                os.write(master, line)
+                self.assertTrue(select.select([master], [], [], 1)[0])
+            self.quit(master, proc, b"\x03")
+        self.assertFalse(self.server.calls)
+
+    def test_double_escape_clears_multiline_draft_only(self):
+        master, proc, prompt = self.interactive()
+        prompt()
+        prompt("original conversation")
+        os.write(master, b"\x1b[200~discard me\nsecond line\x1b[201~")
+        for _ in range(2):
+            time.sleep(0.06)
+            os.write(master, b"\x1b")
+        prompt()  # wait for the cleared composer to redraw
+        prompt("new draft")
+        self.assertEqual(len(self.server.calls), 2)
+        self.assertIn("original conversation", str(self.server.calls[-1]))
+        self.assertNotIn("discard me", str(self.server.calls[-1]))
+        self.assertEqual(
+            json.loads(self.server.calls[-1][1]["messages"][-1]["content"])["task"],
+            "new draft",
+        )
+        self.quit(master, proc)
 
     def test_menu_history_and_private_default(self):
         self.env["HOME"] = str(self.root.parent)
@@ -1558,7 +2028,7 @@ else:
         )
         self.assertEqual(self.file.read_text(), self.original)
         master, proc, prompt = self.interactive()
-        self.assertIn("▀▀█▀▀", prompt())
+        self.assertIn("TotemCLI  v", prompt())
         self.assertFalse(self.server.calls[1:])
         prompt("/open add.rs")
         self.assertIn("left + right", prompt("/edit fix"))

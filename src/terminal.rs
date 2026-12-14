@@ -1,9 +1,10 @@
 //! Interactive-only state. Scripts never see menus, prompts or history.
-use crate::{HELP, Session, native::Adapter, provider::clean, split};
+use crate::{HELP, Session, images, native::Adapter, provider::clean, split};
 use anyhow::{Result, ensure};
 use rustyline::{
-    ColorMode, Config, Context, Editor, Helper, completion::Completer, error::ReadlineError,
-    highlight::Highlighter, hint::Hinter, history::MemHistory, validate::Validator,
+    ColorMode, Config, Context, Editor, EventHandler, Helper, KeyCode, KeyEvent, Modifiers,
+    completion::Completer, error::ReadlineError, highlight::Highlighter, hint::Hinter,
+    history::MemHistory, validate::Validator,
 };
 use std::{
     env,
@@ -31,9 +32,10 @@ impl Completer for Shortcuts {
     ) -> rustyline::Result<(usize, Vec<String>)> {
         let prefix = &line[..pos];
         let start = match prefix.split_once(' ') {
-            Some(("/open" | "/add" | "/test" | "/pytest" | "/with" | "/guard", rest))
-                if pos == line.len() =>
-            {
+            Some((
+                "/open" | "/add" | "/test" | "/pytest" | "/with" | "/guard" | "/image",
+                rest,
+            )) if pos == line.len() => {
                 return Ok((
                     pos - rest.len(),
                     crate::workspace::complete(&self.root, rest),
@@ -63,7 +65,7 @@ impl Completer for Shortcuts {
     }
 }
 
-fn editor(session: &Session) -> Result<Editor<Shortcuts, MemHistory>> {
+fn editor(session: &Session, draft: &images::Draft) -> Result<Editor<Shortcuts, MemHistory>> {
     let mut words: Vec<_> = HELP
         .lines()
         .filter_map(|line| {
@@ -79,6 +81,15 @@ fn editor(session: &Session) -> Result<Editor<Shortcuts, MemHistory>> {
         .max_history_size(100)?
         .build();
     let mut editor = Editor::with_config(config)?;
+    // In Unix Emacs mode rustyline decodes ESC ESC as a single Esc event.
+    editor.bind_sequence(
+        KeyEvent(KeyCode::Esc, Modifiers::NONE),
+        EventHandler::Conditional(Box::new(images::Key::Clear(draft.clone()))),
+    );
+    editor.bind_sequence(
+        KeyEvent::ctrl('V'),
+        EventHandler::Conditional(Box::new(images::Key::Paste(draft.clone()))),
+    );
     editor.set_helper(Some(Shortcuts {
         words,
         root: session.root.clone(),
@@ -87,6 +98,80 @@ fn editor(session: &Session) -> Result<Editor<Shortcuts, MemHistory>> {
 }
 
 impl Session {
+    pub fn agent_label(&self) -> &str {
+        if self.state.settings.agent.is_empty() {
+            "solo"
+        } else {
+            &self.state.settings.agent
+        }
+    }
+
+    fn welcome(&mut self, plain: bool) {
+        let columns = totemcli::columns();
+        let project = self
+            .root
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or(".");
+        let model = match self.state.model.as_str() {
+            "" => "choose a model",
+            "codex" => "Codex CLI",
+            "cli:claude" => "Claude Code",
+            model => model,
+        };
+        let mut agent = self.agent_label().to_owned();
+        if self.provider.uses_tunnel() {
+            agent.push_str(" · AWS on demand");
+        } else if self.provider.router.is_some() {
+            agent.push_str(" · external router");
+        }
+        let context = format!(
+            "{} · {} turns",
+            self.state.settings.window.name(),
+            self.state.history.len() / 2
+        );
+        if plain {
+            println!(
+                "  TotemCLI · {} · {} · {}",
+                clean(project),
+                clean(model),
+                clean(&agent)
+            );
+        } else {
+            print!(
+                "{}",
+                totemcli::header(
+                    columns,
+                    &clean(project),
+                    &clean(model),
+                    &clean(&agent),
+                    &context
+                )
+            );
+        }
+        if let Some(file) = &self.state.file {
+            println!("  file · {}", clean(file));
+        }
+        self.selection();
+        if self.state.model.is_empty() {
+            println!();
+            self.local_choices();
+            match self.choices.len() {
+                0 => println!("  /model  choose a model    /help  commands"),
+                1 => println!("  Type 1 to connect   /model for more   /help"),
+                _ => println!("  Pick a number   /model for more   /help"),
+            }
+        } else if columns >= 58 {
+            println!("\n  /open  file    /fix  repair    /help  commands");
+        } else {
+            println!("  /help  commands");
+        }
+        if columns >= 62 {
+            println!("  Ctrl+V  image    Esc Esc  clear    Ctrl+C  exit");
+        }
+        println!();
+    }
+
     pub fn status(&self) {
         let name = self
             .root
@@ -119,16 +204,27 @@ impl Session {
             "  {provider}  ·  {}",
             clean(self.state.file.as_deref().unwrap_or("no file attached"))
         );
+        println!(
+            "  Agent · {} · {} context",
+            self.agent_label(),
+            self.state.settings.window.name()
+        );
+        if self.provider.uses_tunnel() {
+            println!("  AWS router on demand · /route or @auto connects");
+        } else if self.provider.router.is_some() {
+            println!("  External router configured for @auto");
+        }
+        self.selection();
+    }
+    fn selection(&self) {
+        if !self.state.settings.backup.is_empty() {
+            println!("  On limit → {}", clean(&self.state.settings.backup));
+        }
         for path in &self.state.added {
             println!("  editable · {}", clean(path));
         }
         for path in &self.state.created {
             println!("  new file · {} · not yet written", clean(path));
-        }
-        if self.provider.uses_tunnel() {
-            println!("  AWS router on demand · /route or @auto connects · solo works offline");
-        } else if self.provider.router.is_some() {
-            println!("  External router configured for @auto · regular prompts stay solo");
         }
         if let Some((test, extra)) = self.state.inputs.split_first() {
             let runner = if self.state.pytest { "pytest" } else { "test" };
@@ -167,12 +263,7 @@ impl Session {
         for adapter in Adapter::ALL {
             if adapter.executable().is_some() {
                 self.choices.push(adapter.id().into());
-                println!(
-                    "  {}  {} · /model {}",
-                    self.choices.len(),
-                    adapter.label(),
-                    adapter.id()
-                );
+                println!("  {}  {}", self.choices.len(), adapter.label());
             }
         }
     }
@@ -234,6 +325,8 @@ impl Session {
             }
             self.state.forget();
             self.state.model = name.to_owned();
+            self.state.settings.agent.clear();
+            self.state.settings.backup.clear();
         }
         self.choices.clear();
         self.status();
@@ -243,41 +336,67 @@ impl Session {
 }
 
 pub async fn run(mut session: Session) -> Result<()> {
+    session.interactive = true;
     let plain = env::var("TERM").as_deref() == Ok("dumb");
-    if !plain {
-        print!("{}", totemcode::banner(totemcode::columns()));
-    }
-    session.status();
+    session.welcome(plain);
     if crate::workspace::recovery::pending(&session.root) {
         println!("  Interrupted multi-file write · /recover to inspect · no changes replayed");
     }
-    if session.state.model.is_empty() {
-        println!();
-        session.local_choices();
-        println!("  /model  Browse server models · /model NAME to choose directly");
-        match session.choices.len() {
-            0 => {}
-            1 => println!("  Type 1 to use your existing CLI account. Calls may incur charges."),
-            _ => println!(
-                "  Type a number to use your existing CLI account. Calls may incur charges."
-            ),
-        }
-    }
-    let mut editor = editor(&session)?;
-    if !plain {
-        println!("  Tab to complete · ↑ history · Ctrl+C to cancel · /help\n");
-    }
+    let draft = images::Draft::default();
+    let mut editor = editor(&session, &draft)?;
+    let mut initial = String::new();
+    let mut desktop = crate::computer::Desktop::default();
     loop {
-        let raw = match editor.readline("  ❯ ") {
+        let mut raw = match editor.readline_with_initial("  ❯ ", (&initial, "")) {
             Ok(line) => line,
-            Err(ReadlineError::Eof) => break,
-            Err(ReadlineError::Interrupted) => {
-                println!("  Input cleared · /quit to exit");
-                continue;
-            }
+            Err(ReadlineError::Eof | ReadlineError::Interrupted) => break,
             Err(err) => return Err(err.into()),
         };
+        initial.clear();
+        let attachments = match draft.take(&mut raw) {
+            Ok(images) => images,
+            Err(e) => {
+                eprintln!("  ! {e}");
+                continue;
+            }
+        };
         let line = raw.trim();
+        let (action, arg) = split(line);
+        if action == "/computer" && attachments.is_empty() {
+            tokio::select! {
+                _=tokio::signal::ctrl_c()=>eprintln!("  Desktop request interrupted."),
+                outcome=desktop.command(arg,&session.provider,&session.state.model,&draft)=>match outcome {
+                    Ok(label)=>initial=label,
+                    Err(e)=>eprintln!("  ! {}",clean(&format!("{e:#}"))),
+                }
+            }
+            continue;
+        }
+        if matches!(
+            action,
+            "/clear" | "/close" | "/model" | "/switch" | "/agent"
+        ) {
+            desktop = crate::computer::Desktop::default();
+        }
+        if matches!(action, "/image" | "/paste") && attachments.is_empty() {
+            let path = arg.trim_matches(['\'', '"']).replace("\\ ", " ");
+            match draft.attach((action == "/image").then(|| std::path::Path::new(&path))) {
+                Ok(label) => initial = label,
+                Err(e) => eprintln!("  ! {e}"),
+            }
+            continue;
+        }
+        if !attachments.is_empty()
+            && (line.is_empty()
+                || action.starts_with('/')
+                    && !matches!(action, "/edit" | "/solve" | "/fix" | "/trace")
+                || !session.state.team.is_empty() && matches!(action, "/solve" | "/fix"))
+        {
+            eprintln!(
+                "  Image discarded · add a message for a single worker before pressing Enter."
+            );
+            continue;
+        }
         if line.is_empty() {
             continue;
         }
@@ -285,7 +404,9 @@ pub async fn run(mut session: Session) -> Result<()> {
             break;
         }
         let numeric;
-        let menu_choice = !session.choices.is_empty() && line.bytes().all(|b| b.is_ascii_digit());
+        let menu_choice = attachments.is_empty()
+            && !session.choices.is_empty()
+            && line.bytes().all(|b| b.is_ascii_digit());
         let line = if menu_choice {
             numeric = format!("/model {line}");
             &numeric
@@ -296,10 +417,13 @@ pub async fn run(mut session: Session) -> Result<()> {
             line
         };
         let (action, arg) = split(line);
-        if matches!(action, "/clear" | "/close") || action == "/goal" && arg == "clear" {
+        if matches!(action, "/clear" | "/close" | "/forget" | "/replace")
+            || action == "/goal" && arg == "clear"
+        {
             editor.clear_history()?;
         } else if !matches!(action, "/apply" | "/discard" | "/default" | "/recover")
             && raw.len() <= 32_000
+            && attachments.is_empty()
             && !menu_choice
         {
             editor.add_history_entry(raw.as_str())?;
@@ -313,6 +437,12 @@ pub async fn run(mut session: Session) -> Result<()> {
             action,
             "/open"
                 | "/add"
+                | "/switch"
+                | "/default"
+                | "/agent"
+                | "/backup"
+                | "/context"
+                | "/compact"
                 | "/project"
                 | "/create"
                 | "/pytest"
@@ -321,6 +451,9 @@ pub async fn run(mut session: Session) -> Result<()> {
                 | "/guard"
                 | "/pick"
                 | "/goal"
+                | "/decision"
+                | "/replace"
+                | "/forget"
                 | "/fallback"
                 | "/team"
                 | "/race"
@@ -349,6 +482,7 @@ pub async fn run(mut session: Session) -> Result<()> {
             eprintln!("  · working   Ctrl+C to stop");
         }
         let started = Instant::now();
+        session.images = attachments;
         let outcome = tokio::select! {
             _=tokio::signal::ctrl_c()=> {
                 eprintln!("\n  Interrupted locally. Remote execution may continue.");
@@ -356,6 +490,7 @@ pub async fn run(mut session: Session) -> Result<()> {
             },
             result=session.command(line)=>Some(result),
         };
+        session.images.clear();
         if turn
             || (action == "/check" && arg == "pending")
             || (settings && matches!(outcome, Some(Ok(()))))

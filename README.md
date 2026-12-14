@@ -1,21 +1,20 @@
-# TotemCode CLI
+# TotemCLI
 
-[![CI](https://github.com/brandontautuan/totemcode-cli/actions/workflows/ci.yml/badge.svg)](https://github.com/brandontautuan/totemcode-cli/actions/workflows/ci.yml) · [Contribute](CONTRIBUTING.md) · [Report a security issue](SECURITY.md)
+[![CI](https://github.com/brandontautuan/totemcli/actions/workflows/ci.yml/badge.svg)](https://github.com/brandontautuan/totemcli/actions/workflows/ci.yml) · [Contribute](CONTRIBUTING.md) · [Report a security issue](SECURITY.md)
 
 ```text
-             ▟▌
-     ˚      ▗█▘
-            █▛    ·    ▀▀█▀▀ ▟▀▀▀▙ ▀▀█▀▀ █▀▀▀▀ █▙ ▟█  ▟▀▀▀▀ ▟▀▀▀▙ █▀▀▀▙ █▀▀▀▀
-      ✦    ▟█▘           █   █   █   █   █▀▀   █ ▀ █  █     █   █ █   █ █▀▀
-          ▟██            █   ▜▄▄▄▛   █   █▄▄▄▄ █   █  ▜▄▄▄▄ ▜▄▄▄▛ █▄▄▄▛ █▄▄▄▄
-  ▗▄▄▄▄▄▟████▖   ·
-    ▝▀████████▖        /model   Choose a model    /open   Attach a file
-       ▜████████▄▄▖    @name    Ask an agent      /edit   Propose a change
-   ·    ███▀▘
-        ▜█▘    ✧
+  ╭────────────────────────────────────────────────────────────────────────╮
+  │       ▟▌    TotemCLI  v0.2.0                                           │
+  │   ✦  ▟█     project  ~/workspace                                       │
+  │  ▄▟████▙    model    Codex CLI                                  /model │
+  │     ▜██▀▀▘  agent    solo                                       /agent │
+  │      ▛      context  balanced · 0 turns                       /context │
+  ╰────────────────────────────────────────────────────────────────────────╯
+
+  ❯ What are we building?
 ```
 
-TotemCode is a Rust coding assistant for one developer. Bring your own model, reproduce a failing test and review the proposed fix in your terminal. You control when to call another agent and when to write a change.
+TotemCLI is a Rust coding assistant for one developer. Bring your own model, reproduce a failing test and review the proposed fix in your terminal. You control when to call another agent and when to write a change.
 
 [Quick start](#quick-start) · [Personal profiles](#personal-profiles) · [Roadmap and measurements](docs/roadmap.md) · [Contributors](CONTRIBUTORS.md) · [MIT license](LICENSE)
 
@@ -24,26 +23,69 @@ TotemCode is a Rust coding assistant for one developer. Bring your own model, re
 Use a recent stable Rust toolchain. Build from the repository root and preview the monochrome welcome screen without contacting a model.
 
 ```sh
-git clone https://github.com/brandontautuan/totemcode-cli.git
-cd totemcode-cli
+git clone https://github.com/brandontautuan/totemcli.git
+cd totemcli
 cargo build --release --locked
 cargo run --quiet --locked --example welcome
-TC="$PWD/target/release/totemcode"
+TC="$PWD/target/release/totemcli"
 "$TC" --help
 ```
 
 Start `"$TC"`. Select an installed Codex CLI or Claude Code by typing its displayed number. Type `/model` to browse server models. You can also type `/model NAME` directly. Startup only checks which CLIs are on your PATH. A normal prompt uses one model. Routing and parallel workers are opt-in.
 
-To install the command for use in other projects, run `cargo install --path . --locked`. Start `totemcode` from the directory you want to work in.
+Run `make install` to put `totemcli` in Cargo’s bin directory. Start `totemcli` from the project you want to work in. If you want the shorter `totem` command and it’s free, add `alias totem=totemcli` to your shell profile.
+
+The new command reads existing `~/.totemcode` preferences and sessions. `TOTEMCLI_*` settings take priority over legacy `TOTEMCODE_*` names. Keep an endpoint and its key under the same prefix. A new endpoint never inherits a key from the old prefix.
 
 ### Choose a model
 
 - Select `codex` or `codex:MODEL_ID` for an ephemeral read-only Codex request in an empty temporary directory. Responses are buffered. The CLI uses low reasoning effort and a five-minute deadline. Requests use your account and may incur charges.
-- Select `cli:claude` or `cli:claude:sonnet` to use your installed Claude Code account. TotemCode requests restricted safe mode, no tools, no MCP servers and no session persistence. This requires a Claude Code version with these options. Managed organization policies still apply. Requests are buffered with a five-minute deadline and may incur charges. A model named `claude` still uses the HTTP endpoint.
-- For an OpenAI-compatible server, set `TOTEMCODE_BASE_URL` to the API root including `/v1` and `TOTEMCODE_MODEL` to its model ID. The default endpoint is local Ollama at `http://127.0.0.1:11434/v1`. Use `/model` to list HTTP models and `/model NAME` to switch. Supply `TOTEMCODE_API_KEY` through a secret manager if needed and explicitly set the base URL. Use HTTPS outside loopback. HTTP chat supports streaming, with a five-minute read timeout and a 30-minute request limit.
-- Type `/default` to remember the current model on this computer. TotemCode stores the model ID and a hash of the server URL in `~/.totemcode/default-model`. The preference only applies to new interactive sessions on the same endpoint. Explicit model flags, environment settings and resumed sessions take precedence. Use `/default clear` to forget it.
-- Tab completes commands, agent names and local paths for `/open`, `/add`, `/test`, `/pytest`, `/guard` and `/with`. Up and down recall prompts from this process only. A leading space omits an entry from keyboard history. Named checkpoints can still retain the conversation.
-- Use `/help` for commands, `/status` to check your settings, Ctrl+C to interrupt a turn and `/quit` to exit. On Unix, interrupting a native worker stops its local process group. Remote requests can keep running and incur charges. An interrupted stream stays out of chat history. No model is downloaded or started.
+- Select `cli:claude` or `cli:claude:sonnet` to use your installed Claude Code account. TotemCLI requests restricted safe mode, no tools, no MCP servers and no session persistence. This requires a Claude Code version with these options. Managed organization policies still apply. Requests are buffered with a five-minute deadline and may incur charges. A model named `claude` still uses the HTTP endpoint.
+- For an OpenAI-compatible server, set `TOTEMCLI_BASE_URL` to the API root including `/v1` and `TOTEMCLI_MODEL` to its model ID. The default endpoint is local Ollama at `http://127.0.0.1:11434/v1`. Use `/model` to list HTTP models and `/model NAME` to switch. Supply `TOTEMCLI_API_KEY` through a secret manager if needed and explicitly set the base URL. Use HTTPS outside loopback. HTTP chat supports streaming, with a five-minute read timeout and a 30-minute request limit.
+- Use `/default` to save the active setup, or `/default codex` to select and save an installed CLI directly. `/default clear` removes it. The preference is local and applies to new interactive sessions on the same endpoint. A saved agent, backup or routing policy also requires the same router and profiles. Explicit model flags, environment model settings and resumes take precedence.
+
+### Switch workers and manage context
+
+| Command | Effect |
+| --- | --- |
+| `/agent solo` | Send ordinary requests straight to the active model. This is the starting mode. |
+| `/agent review` | Use a named specialist by default. `/agents` shows available names. |
+| `/agent auto` | Route ordinary requests. `/fallback solo` permits a direct worker on an explicit abstention. |
+| `/backup cli:claude` | Authorize one automatic handoff on a recognized usage or context limit. `/backup off` disables it. |
+| `/context` | Show chat usage and retained decisions. Choose `lean` (1 exchange, 8 KB), `balanced` (6, 64 KB) or `deep` (24, 160 KB). These are chat budgets in bytes. |
+| `/compact` | Trim to the lean budget once. Keep the goal, decisions, recent instruction and selected files. |
+| `/switch MODEL` | Carry that compact context to a new model. `/model MODEL` changes models with a fresh conversation. |
+| `/default` | Save this combination, including an explicit Solo fallback. Use `--agent`, `--context` and `--backup` for a single run. |
+
+A backup can receive your task, current diff, selected files, visible checks, repair feedback, goal, decisions and latest instruction. It can incur charges on the other account. The raw chat transcript, private profile instructions, guards and images stay out of the handoff. On success the new model stays active in this session and consumes the backup. Saved defaults stay unchanged. A fixed default profile hands off to Solo.
+
+An explicit `@name` request, two-worker comparison, image turn or router-selected fixed model stays on its chosen worker. Authentication errors, interrupted replies, timeouts and router errors never trigger a switch. With no backup, a context overflow on a chat with history can trigger one shorter retry on the same model.
+
+### Keyboard and images
+
+- **Ctrl+C** exits from the prompt, including a partially typed line. During work it interrupts the turn. On Unix the local worker process group is stopped. Remote work may continue and incur charges.
+- **Esc twice** clears the entire draft and its attachments. **Tab** completes commands, names and file paths. **↑** and **↓** recall local input. A leading space omits an entry from keyboard history. Named sessions can still retain the conversation.
+- **Ctrl+V** pastes an image inline. Use `/paste` to start a draft with a screenshot, or `/image PATH` to attach a PNG or JPEG. Add a message and press Enter. A label such as `[Image 1 · PNG · 84 KiB]` stands in for each image. The limit is four images and 8 MiB combined. On Linux, clipboard paste uses `wl-paste` or `xclip`.
+- Images go to a single selected worker for this task, including any repair retry. Choose a vision-capable model. The Codex adapter uses temporary files, Claude Code receives a structured input message and HTTP workers receive image URLs containing the image data. Attachments are omitted from history, checkpoints, router requests and automatic handoffs. The model’s text response can still describe the image.
+
+### Desktop on macOS
+
+Run `totemcli --computer doctor` to check Accessibility and Screen Recording without opening a permission dialog. Allow Accessibility for the terminal to inspect and operate controls. Screen Recording is only needed for a screenshot. Start with a test window.
+
+```text
+/computer apps
+/computer use TextEdit
+/computer state
+/computer ask Which control opens the format menu?
+/computer cancel
+/computer off
+```
+
+`/computer use APP` accepts an exact visible app name or PID and displays numbered controls. `/computer ask TASK` sends the app’s bounded accessibility view and your question to the active model in a separate request. It can return an answer or one proposed step. Review the target and text before `/computer run`. Cancel with `/computer cancel`. Each action requires a fresh view afterward. Direct commands like `/computer click N`, `/computer set N TEXT` and `/computer type N TEXT` execute immediately on a supported control. Use `/computer state` to refresh.
+
+`/computer shot` captures only the chosen app’s front window and places the PNG in your draft. Inspect the window before sharing. Labels and pixels may contain private data. Desktop commands and control snapshots stay out of the chat journal. Secure fields are excluded from the accessibility view. The native adapter uses app controls without global pointer or keyboard events.
+
+To expose one app to another local agent, start the stdio MCP server with `totemcli --computer mcp --app TextEdit`. The default tool list provides app identification and control inspection only. `--allow-images` authorizes window captures. **`--allow-actions` authorizes the connected client to operate that app without per-action confirmation.** Use this only with a trusted client. Each operation requires the current snapshot number and control index. Refresh with `get_app_state` after an action or a window change. No server starts during normal CLI use.
 
 ## Start with the task
 
@@ -65,7 +107,7 @@ Use a fresh selection for each example. `/close` clears session context and disc
   "Add a low-stock alert and document the new API"
 ```
 
-`/plan` uses tracked Python and Rust files, considers up to 128 test roots and reads up to 8 MiB. `/trace` and `/project` follow simple static Python imports and Rust module declarations up to 16 files or 96 KiB. Inside Git, automatic discovery uses tracked paths. Outside Git, tracing follows eligible files under the current directory. Dynamic imports, custom module layouts and package dependencies can require manual selection. `/trace` shares the linked files for that question only. `/project` selects implementation files for editing. Checks and files already selected with `/with` stay read-only.
+`/plan` uses tracked Python and Rust files, considers up to 128 test roots and reads up to 8 MiB. `/trace` and `/project` follow simple static Python imports and Rust module declarations up to 16 files or 96 KiB. Inside Git, automatic discovery uses tracked paths. Outside Git, tracing follows eligible files under the current directory. Dynamic imports, custom module layouts and package dependencies can require manual selection. `/trace` shares the linked files for that question only. `/project` selects implementation files for editing. Checks and files already selected with `/with` stay read-only. For large Python import chains, forwarding modules can stay read-only to fit the eight-file edit limit. Plans flag matching untracked dependencies for explicit selection.
 
 ## Repair a bug
 
@@ -81,7 +123,9 @@ Try this in the same shell after exiting the CLI. The example creates an isolate
 )
 ```
 
-The original file stays unchanged. Progress goes to stderr and the proposed unified diff goes to stdout. Use `--check --file maths.py --test checks.py` for a local test without calling a model. Add up to six supporting files with repeated `--with PATH` flags.
+In a terminal, the review shows filenames, change counts, line numbers and nearby context. Additions are green and removals are red, with explicit plus and minus signs. Interactive repairs show the last eight lines of visible test output. Private guard output stays separate. Set `NO_COLOR=1` for a plain unified diff.
+
+The original file stays unchanged. With redirected output, progress goes to stderr and the proposed unified diff goes to stdout. Use `--check --file maths.py --test checks.py` for a local test without calling a model. Add up to six supporting files with repeated `--with PATH` flags.
 
 For interactive review in your own project, start `"$TC" --model codex` in its root. Use your project's relative paths.
 
@@ -96,23 +140,23 @@ For interactive review in your own project, start `"$TC" --model codex` in its r
 
 If the check imports a local helper, use `/with helpers.py` after `/test`. You can add up to six supporting files. List them with `/status` and remove them with `/with clear`. Selecting a new test clears the previous helpers and guards. Review the list before running `/solve`, which shares these files with the worker.
 
-1. TotemCode runs the original check. If it passes, the run stops before contacting a model. Missing modules, inactive checks and Python test syntax errors also stop the run. A failing assertion or syntax error in the implementation can start a repair.
+1. TotemCLI runs the original check. If it passes, the run stops before contacting a model. Missing modules, inactive checks and Python test syntax errors also stop the run. A failing assertion or syntax error in the implementation can start a repair.
 2. The selected model receives the task, selected source, check, supporting files and failure output. It gets at most two attempts, including feedback on the first rejected edit or failing test.
-3. Each attempt uses a fresh temporary copy. TotemCode checks whether the source or test inputs changed after routing and before retrying. Only a passing proposal appears for review. Inspect the change for correctness beyond the supplied tests.
-4. Use `/apply` to write or `/discard` to drop it. TotemCode rechecks the source, test and supporting files for changes before writing. Resolve a pending change before switching files. Switching to a different file clears the current checks.
+3. Each attempt uses a fresh temporary copy. TotemCLI checks whether the source or test inputs changed after routing and before retrying. Only a passing proposal appears for review. Inspect the change for correctness beyond the supplied tests.
+4. Use `/apply` to write or `/discard` to drop it. TotemCLI rechecks the source, test and supporting files for changes before writing. Resolve a pending change before switching files. Switching to a different file clears the current checks.
 
 **Check scope.** The verifier uses macOS `sandbox-exec` with a clean environment, restricted file access, network disabled, a 30-second deadline and a 64 KiB limit per output stream. Use trusted projects and toolchains. The verifier runs proposed code, so review changes carefully.
 
 | Entry point | What runs |
 | --- | --- |
-| `/test checks.py` | Executed assertions, synchronous zero-argument `test_*` functions and standard-library `unittest.TestCase` suites. No site packages. |
+| `/test checks.py` | Executed assertions, synchronous zero-argument `test_*` functions and standard-library `unittest.TestCase` suites including inherited cases from helpers. Filters, skips and expected failures that leave incomplete evidence block acceptance. No site packages. |
 | `/pytest tests/test_api.py` | One pytest file with the selected Python installation’s packages. Automatic plugins, conftest, project configuration and caches are disabled. Requires pytest installed for that interpreter. |
 | `/test src/lib.rs` | A Rust test root built with `rustc --test`. Include its modules through `/project`, `/add` or `/with`. |
 | `/test Cargo.toml` | A self-contained package compiled with `cargo test --offline --no-run --tests` and a private empty Cargo home. Run the resulting test binaries in a separate read-only sandbox. Select integration tests and an optional lockfile with `/with`. No registry downloads, build scripts or doctests. |
 
 `--pytest PATH` replaces `--test PATH` in scripts. For Cargo, try `--project --test Cargo.toml --with tests/api.rs --check`. Only the selected files enter the sandbox. Check the reported counts. A green result covers these checks, and can still miss other bugs.
 
-Add up to three independent `/guard PATH` or `--guard PATH` checks. Use standalone scripts or Rust test roots as guards. Each runs separately with the selected sources and helpers. TotemCode keeps the guard contents and results out of worker prompts. A guard failure blocks acceptance. If only the guard fails at baseline, provide a visible regression for the worker.
+Add up to three independent `/guard PATH` or `--guard PATH` checks. Use standalone scripts or Rust test roots as guards. Each runs separately with the selected sources and helpers. TotemCLI keeps the guard contents and results out of worker prompts. A guard failure blocks acceptance. If only the guard fails at baseline, provide a visible regression for the worker.
 
 ## Change multiple files together
 
@@ -158,15 +202,17 @@ Explain how the compact logo is selected.
 "$TC" --resume parser
 ```
 
-Use the first command once. After exiting, the second prints a pending patch, if any. The third restores the session in the same working directory with the same provider endpoints and agent profiles. A lock prevents concurrent use. After a crash, TotemCode restores the last checkpoint without replaying a request or reapplying a change. There is no background worker or mid-response continuation.
+Use the first command once. After exiting, the second prints a pending patch, if any. The third restores the session in the same working directory with the same provider endpoints and agent profiles. A lock prevents concurrent use. After a crash, TotemCLI restores the last checkpoint without replaying a request or reapplying a change. There is no background worker or mid-response continuation.
 
-Use `/memory` to inspect the retained goal and recent instruction. The first successful Solo chat request becomes the session goal. The latest successful Solo request follows into repairs on the same model, even after older chat turns roll off. Each retained instruction is limited to 4,096 characters. `/goal TEXT` or `--goal TEXT` pins a requirement for all selected workers, including a different specialist model. `/goal clear` forgets the goal, recent instruction and chat. Changing the model or closing context also forgets them.
+`/memory` shows your session goal, recent instruction and active decisions. The first successful ordinary chat request becomes the goal. The latest instruction follows into repairs even when chat rolls off. Both are limited to 4,096 characters. `/goal TEXT` pins a requirement for all selected workers, including other models.
 
-Session storage is opt-in. The private `~/.totemcode/NAME.json` checkpoint contains local plaintext, including chat, goals, selected paths, model, fallback preference, team and any pending proposal with its original source and verification inputs. Keep it private. `/close` clears the conversation, attachment, tests and proposal. `/clear` also resets the team to solo.
+TotemCLI also recognizes short user directives such as “Always preserve leading zeros” and shows a turn number when it remembers one. This is a local wording heuristic and can miss or misclassify rules. Inspect with `/memory`. Use `/decision TEXT` to add a rule, `/replace 7 TEXT` to revise decision 7 or `/forget 7` to remove it. Edits to remembered rules clear old chat to avoid reintroducing stale text. The list holds 16 rules of up to 512 bytes each. Decisions stay with the active model except during explicit compact handoffs. `/goal clear`, `/close`, `/clear` and changing to a different model with `/model` forget conversation memory.
+
+Session storage is opt-in. The private `~/.totemcode/NAME.json` checkpoint contains local plaintext, including chat, goals, decisions, selected paths, model, fallback preference, team and any pending proposal with its original source and verification inputs. Keep it private. `/close` clears the conversation, attachment, tests and proposal. `/clear` also resets the team to solo.
 
 ### Interrupted multi-file writes
 
-If a write stops partway through, start in the same directory and run `totemcode --recover` to see each file's state. Review the original proposal with `totemcode --recover diff`. These commands work offline without a model or named session. Inside the CLI, use `/recover` and `/recover diff`.
+If a write stops partway through, start in the same directory and run `totemcli --recover` to see each file's state. Review the original proposal with `totemcli --recover diff`. These commands work offline without a model or named session. Inside the CLI, use `/recover` and `/recover diff`.
 
 | Action | Result |
 | --- | --- |
@@ -195,10 +241,10 @@ The built-in profiles `@rust`, `@python` and `@review` follow the selected model
 Use `/route Fix a Rust compiler error` or `"$TC" --model codex --route "Fix a Rust compiler error"` to ask the router without launching a worker. The command-line form prints JSON with `agentId`, `abstained` and `route_ms`. This still makes one routing call. To try the example profile file, run the following from the repo root.
 
 ```sh
-TOTEMCODE_AGENTS="$PWD/examples/agents.json" "$TC" --model codex
+TOTEMCLI_AGENTS="$PWD/examples/agents.json" "$TC" --model codex
 ```
 
-For your own profiles, set `TOTEMCODE_AGENTS` to the path of an owner-controlled JSON file outside your repo. Replace the model IDs with available ones. Each profile can use the configured HTTP server, `codex` or `cli:claude`.
+For your own profiles, set `TOTEMCLI_AGENTS` to the path of an owner-controlled JSON file outside your repo. Replace the model IDs with available ones. Each profile can use the configured HTTP server, `codex` or `cli:claude`.
 
 ```json
 [
@@ -220,27 +266,27 @@ For your own profiles, set `TOTEMCODE_AGENTS` to the path of an owner-controlled
 ```
 
 - `/agents` lists profiles. `@reviewer check this change` sends a turn directly to that profile. Use `/solve @rust repair the parser` to pin a specialist.
-- `/route TASK` shows a selection without launching the specialist. `@auto TASK` and `/solve @auto TASK` use the selected specialist. Leave `TOTEMCODE_ROUTER_URL` unset to let your selected personal model choose. Ordinary prompts and solo solves skip routing.
+- `/route TASK` shows a selection without launching the specialist. `@auto TASK` and `/solve @auto TASK` use the selected specialist. Leave `TOTEMCLI_ROUTER_URL` unset to let your selected personal model choose. The default Solo setting skips routing.
 - `/team rust,reviewer` or `--team rust,reviewer` starts two independent repairs with one possible retry each. This can cost up to four worker calls. A pinned agent and a team cannot be combined.
 - `/race python,review` or `--race python,review` waits up to 600 ms after the first pass for another result. A slower request may continue remotely and incur charges. Use `/team solo` to reset either mode.
-- If two different patches pass, a bounded heuristic can compare nearby inputs for simple numeric Python assertions. A proposal must preserve a strict superset of observed behavior to win this comparison. The heuristic can be wrong. Prefer independent guards. A tie produces no script patch and offers `/pick NAME` in the interactive session. Review before applying.
-- Optional [Totem Router 8B](https://github.com/brandontautuan/totem-router) configuration accepts a server origin, e.g. `http://127.0.0.1:8162`, or a full `/v1/route` or `/v1/chat/completions` endpoint as `TOTEMCODE_ROUTER_URL`. Chat defaults to model ID `totem-router-8b` and accepts `TOTEMCODE_ROUTER_MODEL`. Supply an optional bearer through `TOTEMCODE_ROUTER_KEY`. By default, abstention stops dispatch. Use `--fallback-solo` or `/fallback solo` to make one direct worker selection on explicit abstention. This can incur additional charges. `/fallback off` restores the default. Routing errors and unknown IDs always stop dispatch. `/route` only previews the decision. The model and serving infrastructure are separate from this repository.
+- Matching passing diffs or a single pass against a rejected patch can advance to review. Different passing patches, missing challengers and worker errors produce no automatic winner. Scripts exit unsuccessfully with no patch on stdout. In a terminal, review the alternatives with `/pick NAME` or add an independent `/guard PATH` and rerun. Agreement with the original implementation carries no weight.
+- Optional [Totem Router 8B](https://github.com/brandontautuan/totem-router) configuration accepts a server origin, e.g. `http://127.0.0.1:8162`, or a full `/v1/route` or `/v1/chat/completions` endpoint as `TOTEMCLI_ROUTER_URL`. Chat defaults to model ID `totem-router-8b` and accepts `TOTEMCLI_ROUTER_MODEL`. Supply an optional bearer through `TOTEMCLI_ROUTER_KEY`. By default, abstention stops dispatch. Use `--fallback-solo` or `/fallback solo` to make one direct worker selection on explicit abstention. This can incur additional charges. `/fallback off` restores the default. Routing errors and unknown IDs always stop dispatch. `/route` only previews the decision. The model and serving infrastructure are separate from this repository.
 
 ### Private AWS connector
 
-If you already have an owner-controlled `~/.local/share/totemcode/connect.sh`, start with `--aws` or the [example launcher](examples/totemcode-aws). The first `/route` or `@auto` request opens the connection. Subsequent routes reuse it until exit or disconnection. Startup, local commands and Solo work require no AWS connection.
+If you already have an owner-controlled `~/.local/share/totemcode/connect.sh`, start with `--aws` or the [example launcher](examples/totemcli-aws). The first `/route` or `@auto` request opens the connection. Subsequent routes reuse it until exit or disconnection. Startup, local commands and Solo work require no AWS connection.
 
 The executable connector should open its own loopback tunnel, set the router URL and credentials for its child, invoke `"$@"` with stdin and stdout reserved for that child, and clean up on exit. Use the native loopback route endpoint. Keep the connector and account configuration outside the repository. No infrastructure is provisioned by the launcher.
 
 ## Data and limits
 
-Opening a file selects it for future requests. Your provider receives the task, selected source files and any proposed diff on chat turns. Chat retains up to six previous exchanges within 64,000 bytes. Named agents get fresh context. Routing sends the task and candidate descriptions, including shared context. Files, conversation history and private profile instructions are excluded from the routing payload. Keep sensitive data out of prompts, files, test output and descriptions. Path exclusions cannot detect every secret.
+Opening a file selects it for future requests. Your provider receives the task, selected source files and any proposed diff on chat turns. Balanced chat retains up to six previous exchanges within 64,000 bytes. An explicit named chat request starts with fresh history. A default agent on the same model uses session context. Routing sends the task and candidate descriptions, including shared context. Files, conversation history and private profile instructions are excluded from the routing payload. Keep sensitive data out of prompts, files, test output and descriptions. Path exclusions cannot detect every secret.
 
 Each proposal can replace one unambiguous span per selected file. Choose up to eight UTF-8 files, each up to 128 KiB. A new file requires the entire new contents. Applying stages every replacement first and preserves permission bits. Symbolic links and hard-linked write targets are excluded. Keep backups for special metadata.
 
-**Multi-file writes have a crash window.** Each file replacement is atomic. If a later replacement fails, TotemCode tries to roll back earlier files whose contents still match its own edits. Concurrent edits during the final rename can still race.
+**Multi-file writes have a crash window.** Each file replacement is atomic. If a later replacement fails, TotemCLI tries to roll back earlier files whose contents still match its own edits. Concurrent edits during the final rename can still race.
 
-When two or more files change, TotemCode saves a temporary plaintext record in `~/.totemcode/apply-*.txn`, including original and proposed contents, paths and hashes of unchanged inputs. This also applies to unnamed runs. The private directory must be outside your project. The record is removed on success, complete rollback or explicit recovery. An empty lock file can remain. After a hard stop, follow [the recovery steps](#interrupted-multi-file-writes).
+When two or more files change, TotemCLI saves a temporary plaintext record in `~/.totemcode/apply-*.txn`, including original and proposed contents, paths and hashes of unchanged inputs. This also applies to unnamed runs. The private directory must be outside your project. The record is removed on success, complete rollback or explicit recovery. An empty lock file can remain. After a hard stop, follow [the recovery steps](#interrupted-multi-file-writes).
 
 ## Development
 

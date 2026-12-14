@@ -9,6 +9,7 @@ __pycache__/
 
 # Local sessions, profiles and provider settings
 .totemcode/
+.totemcli/
 agents.json
 !examples/agents.json
 .env
