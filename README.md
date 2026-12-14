@@ -90,7 +90,7 @@ An explicit `@name` request, two-worker comparison, image turn, desktop request 
 
 Type `?` for keyboard shortcuts or `@` to browse agents. Keep typing to filter names and press **Tab** to complete one. Press **Enter** on `?` or `@` alone for the full list. These menus stay local.
 
-When there’s room, the welcome screen centers the Totem mark above the prompt. It opens with a spin, then shuffles through six animations while the draft is empty. Each ends in the original pose. Typing stops the motion immediately. The first submission makes room for the session transcript. Use `TOTEMCLI_MOTION=off totemcli` for a still logo or `NO_COLOR=1 totemcli` for plain text.
+When there’s room, the welcome screen centers the Totem mark above the prompt. It opens with a spin, then shuffles through six animations while the draft is empty. Each ends in the original pose. Typing stops the motion immediately. Send your first message or `/edit` and the dots scatter as the request starts. The effect ends as soon as the reply arrives. Short windows and long drafts can leave too little room for the animation. Use `TOTEMCLI_MOTION=off totemcli` for a still logo or `NO_COLOR=1 totemcli` for plain text.
 
 ### Desktop on macOS
 

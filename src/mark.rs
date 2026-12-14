@@ -20,6 +20,7 @@ const PROFILE: [(f32, f32); 15] = [
     (14., 0.3),
 ];
 const DOTS: [[u8; 2]; 4] = [[1, 8], [2, 16], [4, 32], [64, 128]];
+const WORD_OFFSET: usize = 13;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Animation {
@@ -129,7 +130,7 @@ impl Mark {
     pub fn wordmark(self) -> String {
         let mut out = String::new();
         for (i, line) in super::WORD.iter().enumerate() {
-            let col = self.left + self.width / 2 - 13;
+            let col = self.left + self.width / 2 - WORD_OFFSET;
             write!(out, "\x1b[{};{col}H{line}", self.top + self.height + 1 + i).unwrap();
         }
         out
@@ -140,6 +141,10 @@ impl Mark {
     }
 
     pub fn render(self, animation: Animation, progress: f32) -> String {
+        self.encode(&self.raster(animation, progress))
+    }
+
+    fn raster(self, animation: Animation, progress: f32) -> Vec<(f32, u8)> {
         let w = self.width * 2;
         let h = self.height * 4;
         let scale = h as f32 / 32.;
@@ -231,6 +236,11 @@ impl Mark {
             }
         }
 
+        pixels
+    }
+
+    fn encode(self, pixels: &[(f32, u8)]) -> String {
+        let w = self.width * 2;
         let mut out = String::with_capacity(self.width * self.height * 3);
         let mut shade = 0;
         for row in 0..self.height {
@@ -262,11 +272,146 @@ impl Mark {
         out.push_str("\x1b[0m");
         out
     }
+
+    // Keep every shard below the committed prompt and inside the viewport.
+    pub fn burst(self, (cols, rows): (usize, usize), first_free: usize) -> Option<Burst> {
+        // Short windows can put a few rows of the handle behind the prompt.
+        // Clip those dots so the rest stays in place on Enter.
+        if first_free > self.top + self.height / 2
+            || self.bottom() >= rows
+            || self.left + self.width > cols
+        {
+            return None;
+        }
+        let margin = self.height / 2;
+        let top = self.top.saturating_sub(margin).max(first_free);
+        let pad = (2 * margin).min(self.left - 1);
+        let area = Mark {
+            top,
+            left: self.left - pad,
+            width: self.width + 2 * pad,
+            height: (self.bottom() + margin + 1).min(rows) - top,
+        };
+        let mut particles = Vec::new();
+        let mut dot = |x: usize, y: usize, tone: u8| {
+            let seed = (x + y * 257) as u32;
+            let seed = seed.wrapping_mul(0x9e37_79b9);
+            let seed = seed ^ seed.rotate_left(13);
+            let pick = seed as f32 / u32::MAX as f32;
+            let x = x as f32 + 0.5 - self.width as f32;
+            let y = y as f32 + 0.5 - self.height as f32 * 2.;
+            let angle = y.atan2(x) + (pick - 0.5) * 0.75;
+            let (dy, dx) = angle.sin_cos();
+            let speed = self.height as f32 * (0.8 + 3.6 * pick);
+            particles.push(Particle {
+                x,
+                y,
+                vx: dx * speed,
+                vy: dy * speed,
+                fade: 1. + 2.4 * (seed & 255) as f32 / 255.,
+                tone,
+            });
+        };
+        for (i, (_, tone)) in self.raster(Animation::Spin, 0.).into_iter().enumerate() {
+            if tone > 0 {
+                dot(i % (self.width * 2), i / (self.width * 2), tone);
+            }
+        }
+        for (r, line) in super::WORD.iter().enumerate() {
+            for (c, ch) in line.chars().enumerate().filter(|(_, ch)| *ch != ' ') {
+                for (dy, pair) in DOTS.iter().enumerate() {
+                    for (dx, mask) in pair.iter().enumerate() {
+                        if ch as u8 & mask != 0 {
+                            dot(
+                                self.width - WORD_OFFSET * 2 + c * 2 + dx,
+                                (self.height + 1 + r) * 4 + dy,
+                                17,
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        Some(Burst {
+            area,
+            cy: (self.top as f32 - top as f32) * 4. + self.height as f32 * 2.,
+            particles,
+        })
+    }
+}
+
+pub struct Burst {
+    area: Mark,
+    cy: f32,
+    particles: Vec<Particle>,
+}
+
+struct Particle {
+    x: f32,
+    y: f32,
+    vx: f32,
+    vy: f32,
+    fade: f32,
+    tone: u8,
+}
+
+impl Burst {
+    pub fn frame(&self, t: f32) -> String {
+        let w = self.area.width * 2;
+        let h = self.area.height * 4;
+        let mut pixels = vec![(0., 0u8); w * h];
+        // A quick intake and flash, then an expanding cloud that slows down.
+        let flight = ((t - 0.14) / 0.86).clamp(0., 1.);
+        let spread = flight * (2. - flight);
+        let scale = 1. - 0.11 * (t / 0.14).min(1.);
+        for dot in &self.particles {
+            let life = 1. - flight * dot.fade;
+            if life <= 0. {
+                continue;
+            }
+            let light = ((dot.tone as f32 + 9. * (1. - flight)) * life).min(17.);
+            let x = self.area.width as f32 + dot.x * scale;
+            let y = self.cy + dot.y * scale + 0.12 * h as f32 * flight * flight;
+            // Long-lived sparks leave short, dimmer streaks.
+            let trail = if dot.fade < 1.14 { 4 } else { 0 };
+            for i in 0..=trail {
+                let distance = (spread - 0.018 * i as f32).max(0.);
+                let x = (x + dot.vx * distance).floor() as i32;
+                let y = (y + dot.vy * distance).floor() as i32;
+                if (0..w as i32).contains(&x) && (0..h as i32).contains(&y) {
+                    let pixel = &mut pixels[y as usize * w + x as usize].1;
+                    *pixel = (*pixel).max((light * (1. - 0.18 * i as f32)) as u8);
+                }
+            }
+        }
+        self.area.encode(&pixels)
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn burst_stays_below_the_prompt_and_fades_to_blank() {
+        for (cols, rows) in [(62, 24), (82, 24), (112, 38), (487, 98)] {
+            let mark = Mark::centered(cols, rows, 0).unwrap();
+            let burst = mark.burst((cols, rows), 8).unwrap();
+            assert!(burst.area.top >= 8);
+            assert!(burst.area.top + burst.area.height <= rows);
+            assert!(burst.area.left + burst.area.width <= cols + 1);
+            assert!(burst.frame(0.).contains(crate::WORD[0]));
+            let has_dots = |t| {
+                burst
+                    .frame(t)
+                    .chars()
+                    .any(|c| ('\u{2801}'..='\u{28ff}').contains(&c))
+            };
+            assert!(has_dots(0.5));
+            assert!(!has_dots(1.));
+            assert!(mark.burst((cols, rows), rows - 1).is_none());
+        }
+    }
 
     #[test]
     fn each_animation_leaves_and_returns_to_the_exact_same_mark() {

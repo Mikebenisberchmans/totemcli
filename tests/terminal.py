@@ -2190,6 +2190,52 @@ else:
             check=True,
         )
 
+    def test_send_burst_clears_before_the_first_streamed_token(self):
+        self.env.pop("NO_COLOR")
+        self.server.first_token = threading.Event()
+        self.addCleanup(self.server.first_token.set)
+        master, proc, prompt = self.interactive(columns=100)
+        prompt()
+        os.write(master, b"hold stream\r")
+        output = b""
+
+        def until(marker):
+            nonlocal output
+            deadline = time.monotonic() + 3
+            while marker not in output.partition(b"working")[2]:
+                remaining = max(0, deadline - time.monotonic())
+                self.assertTrue(select.select([master], [], [], remaining)[0], output[-120:])
+                output += os.read(master, 8192)
+
+        until(b"\x1b8")
+        self.assertTrue(self.server.waiting.wait(2))
+        self.server.first_token.set()
+        until(b"partial-text")
+        self.assertIn(b"\x1b8\x1b[Jpartial-text", output)
+        self.assertFalse(select.select([master], [], [], 0.15)[0])
+        proc.send_signal(signal.SIGINT)
+        self.assertIn("Interrupted locally", prompt())
+        self.assertEqual(len(self.server.calls), 1)
+        self.assertNotIn("\x1b7", prompt("next task"))
+        self.quit(master, proc)
+
+    def test_send_burst_runs_once_while_the_worker_is_busy(self):
+        self.env.pop("NO_COLOR")
+        self.server.candidates = {"personal": (0.7, "worker reply")}
+        master, proc, prompt = self.interactive(columns=100)
+        prompt()
+        result = prompt("a normal prompt").partition("working")[2]
+        frames, clear, answer = result.partition("\x1b[J")
+        self.assertTrue(clear)
+        self.assertGreater(frames.count("\x1b7"), 2)
+        self.assertEqual(frames.count("\x1b7"), frames.count("\x1b8"))
+        self.assertIn("worker reply", answer)
+        self.assertNotIn("\x1b7", answer)
+        self.assertEqual(len(self.server.calls), 1)
+        body = self.server.calls[0][1]["messages"][-1]["content"]
+        self.assertEqual(json.loads(body)["task"], "a normal prompt")
+        self.quit(master, proc)
+
     def test_welcome_spin_on_resize_preserves_draft_and_stops_after_submit(self):
         self.env.pop("NO_COLOR")
         self.env.pop("TOTEMCODE_ROUTER_URL")
@@ -2259,6 +2305,10 @@ else:
         self.assertNotIn("\x1b7", status)
         self.assertIn("Agent · solo", status.rpartition("\x1b[J")[2])
         self.quit(master, proc, b"\x03")
+        master, proc, prompt = self.interactive(columns=100)
+        prompt()
+        self.assertNotIn("\x1b7", prompt("send without motion"))
+        self.quit(master, proc)
 
     def test_welcome_guides_are_local_and_match_the_agent_list(self):
         self.env.pop("NO_COLOR")

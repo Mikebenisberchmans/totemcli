@@ -342,6 +342,7 @@ impl Turn {
             Limit::Usage => "usage limit",
             Limit::Context => "context limit",
         };
+        crate::terminal::before_reply();
         eprintln!(
             "  {reason} · {} → {} · goal, decisions and current task · chat omitted",
             native::describe(primary),

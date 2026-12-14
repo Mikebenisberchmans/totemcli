@@ -2,6 +2,7 @@
 //! The editor owns the draft throughout, including across terminal resizes.
 use rustyline::{Cmd, ConditionalEventHandler, Event, EventContext, KeyCode, RepeatCount};
 use std::{
+    cell::Cell,
     fmt::Write as _,
     hash::{BuildHasher, RandomState},
     io::{self, Write},
@@ -17,6 +18,101 @@ use unicode_width::UnicodeWidthStr;
 
 const FRAMES: usize = 36;
 const REST_TICKS: usize = 10;
+const BURST_FRAMES: u64 = 16;
+const BURST_MS: u64 = 480;
+
+pub(super) struct Departure {
+    mark: Mark,
+    size: (usize, usize),
+    first_free: usize,
+}
+
+// Only the first interactive request owns the space below the transcript.
+// A provider may stream a token long before its request future completes.
+tokio::task_local! {
+    static EXIT: Canvas;
+}
+
+#[derive(Default)]
+struct Canvas {
+    finished: Cell<bool>,
+    visible: Cell<bool>,
+}
+
+impl Canvas {
+    fn clear(&self) {
+        self.finished.set(true);
+        if self.visible.replace(false) {
+            let mut out = io::stdout().lock();
+            let _ = out.write_all(b"\x1b[J").and_then(|_| out.flush());
+        }
+    }
+}
+
+impl Drop for Canvas {
+    fn drop(&mut self) {
+        self.clear();
+    }
+}
+
+pub(crate) fn before_reply() {
+    let _ = EXIT.try_with(Canvas::clear);
+}
+
+impl Departure {
+    async fn play(self) {
+        // Let the I/O driver dispatch the request before rasterizing a large
+        // mark. An immediate response can skip the particle work entirely.
+        tokio::time::sleep(Duration::from_millis(2)).await;
+        if EXIT.with(|c| c.finished.get()) {
+            return;
+        }
+        let Some(burst) = self.mark.burst(self.size, self.first_free) else {
+            return;
+        };
+        let start = tokio::time::Instant::now();
+        for frame in 0..BURST_FRAMES {
+            if frame > 0 {
+                tokio::time::sleep_until(
+                    start + Duration::from_millis(frame * BURST_MS / BURST_FRAMES),
+                )
+                .await;
+            }
+            if EXIT.with(|c| c.finished.get()) {
+                return;
+            }
+            let t = start.elapsed().as_secs_f32() * 1000. / BURST_MS as f32;
+            if t >= 1. || dimensions() != self.size {
+                break;
+            }
+            let art = burst.frame(t);
+            EXIT.with(|c| c.visible.set(true));
+            let mut out = io::stdout().lock();
+            if write!(out, "\x1b7{art}\x1b8")
+                .and_then(|_| out.flush())
+                .is_err()
+            {
+                break;
+            }
+        }
+        before_reply();
+    }
+}
+
+pub(super) async fn during_send<T>(exit: Option<Departure>, work: impl Future<Output = T>) -> T {
+    let Some(exit) = exit else { return work.await };
+    // Start the request on the first poll. Reuse that same future after the
+    // burst so a slow model never gets a duplicate request.
+    EXIT.scope(Canvas::default(), async {
+        tokio::pin!(work);
+        tokio::select! {
+            biased;
+            result = &mut work => result,
+            () = exit.play() => work.await,
+        }
+    })
+    .await
+}
 
 // Start with a complete turn, then shuffle without replacement. Avoid
 // repeating the last animation when a fresh round starts.
@@ -45,6 +141,7 @@ struct State {
     motion: bool,
     size: (usize, usize),
     mark: Option<Mark>,
+    first_free: usize,
     pending: String,
     dock: usize,
     overlay: usize,
@@ -174,6 +271,7 @@ impl Logo {
             motion: std::env::var("TOTEMCLI_MOTION").as_deref() != Ok("off"),
             size: (0, 0),
             mark: None,
+            first_free: 0,
             pending: String::new(),
             dock: 0,
             overlay: 0,
@@ -201,6 +299,18 @@ impl Logo {
                 state.dock = 0;
             }
         }
+    }
+
+    pub fn departure(&self, agent: bool) -> Option<Departure> {
+        let mut state = self.0.lock().unwrap();
+        if state.active || !state.motion {
+            return None;
+        }
+        Some(Departure {
+            mark: state.mark.take()?,
+            size: state.size,
+            first_free: state.first_free + if agent { 3 } else { 0 },
+        })
     }
 
     pub fn refresh(
@@ -268,6 +378,8 @@ impl Logo {
             write!(state.pending, "\x1b[{old};1H\x1b[J").unwrap();
         }
         state.dock = dock;
+        // The compact transcript starts with the header, rule and working notice.
+        state.first_free = 7 + details + lines;
         state.overlay = if overlay > 0 { top } else { 0 };
         if let Some(lines) = guide.strip_prefix('\n') {
             write!(state.pending, "\x1b[{top};1H{lines}").unwrap();
@@ -291,6 +403,7 @@ impl ConditionalEventHandler for Logo {
             self.0.lock().unwrap().size = (0, 0);
         } else {
             self.finish();
+            self.0.lock().unwrap().mark = None;
         }
         None
     }

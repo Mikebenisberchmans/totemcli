@@ -3,6 +3,7 @@ mod composer;
 mod motion;
 use crate::{HELP, Session, images, native::Adapter, provider::clean, split};
 use anyhow::{Result, ensure};
+pub(crate) use motion::before_reply;
 use rustyline::{
     ColorMode, Config, Context, Editor, EventHandler, Helper, KeyCode, KeyEvent, Modifiers,
     completion::Completer, error::ReadlineError, history::MemHistory, validate::Validator,
@@ -500,6 +501,9 @@ pub async fn run(mut session: Session, warning: Option<String>) -> Result<()> {
         if !helper.logo.docked() && !raw.trim().is_empty() {
             helper.logo.finish();
         }
+        let departure = helper.logo.departure(
+            !session.state.settings.agent.is_empty() || raw.trim_start().starts_with('@'),
+        );
         helper.just_selected = false;
         if let Some(picker) = &helper.picker {
             if raw.is_empty() {
@@ -694,12 +698,13 @@ pub async fn run(mut session: Session, warning: Option<String>) -> Result<()> {
         let started = Instant::now();
         session.images = attachments;
         let desktop_model = desktop.attached().then(|| session.state.model.clone());
+        let departure = departure.filter(|_| !action.starts_with('/') || action == "/edit");
         let outcome = tokio::select! {
             _=tokio::signal::ctrl_c()=> {
                 eprintln!("\n  Interrupted locally. Remote execution may continue.");
                 None
             },
-            result=session.command(line)=>Some(result),
+            result=motion::during_send(departure, session.command(line))=>Some(result),
         };
         session.images.clear();
         if desktop_model.is_some_and(|model| model != session.state.model) {

@@ -24,6 +24,7 @@ pub enum Output {
 
 impl Output {
     fn print(self, text: &str) {
+        crate::terminal::before_reply();
         if self != Self::Silent && !(self == Self::WithTools && Call::parse(text).is_some()) {
             println!("{}", clean(text));
         }
@@ -537,6 +538,9 @@ async fn stream_text(mut response: Response, output: Output) -> Result<String> {
             && text.len() != printed
             && (printed != 0 || !output.pending(&text))
         {
+            if printed == 0 {
+                crate::terminal::before_reply();
+            }
             let mut out = std::io::stdout().lock();
             out.write_all(clean(&text[printed..]).as_bytes())?;
             out.flush()?;
