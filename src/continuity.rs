@@ -1,7 +1,7 @@
 //! Local context budgets and at most one handoff per turn.
 use crate::{
     Session, State, native,
-    provider::{Agent, clean},
+    provider::{Agent, Output, clean},
 };
 use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
@@ -276,7 +276,7 @@ impl Turn {
         primary: &str,
         agent: Option<&Agent>,
         mut messages: Vec<Value>,
-        stream: bool,
+        output: Output,
         validate: impl Fn() -> Result<()>,
     ) -> Result<String> {
         // Keep private profile instructions on the selected worker. A backup
@@ -297,7 +297,7 @@ impl Turn {
         }
         let first = session
             .provider
-            .chat(self.model(primary), &messages, stream, &session.images)
+            .chat(self.model(primary), &messages, output, &session.images)
             .await;
         let error = match first {
             Ok(answer) => return Ok(answer),
@@ -349,7 +349,7 @@ impl Turn {
         );
         let answer = session
             .provider
-            .chat(destination, &compact, stream, &[])
+            .chat(destination, &compact, output, &[])
             .await?;
         self.next = Some(destination.to_owned());
         Ok(answer)

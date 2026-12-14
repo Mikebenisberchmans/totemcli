@@ -1927,6 +1927,36 @@ else:
         self.assertEqual([p for p, body in self.server.calls], ["/v1/route","/v1/chat/completions"])
         self.quit(master, proc)
 
+    def test_streamed_tool_reply_requires_a_complete_interactive_request(self):
+        envelope = '{"tool":"computer","app":"Finder"}'
+        def events(data):
+            return "".join(
+                "data: " + json.dumps({"choices":[{"delta":{"content":part}}]}) + "\n\n"
+                for part in [data[:2],data[2:11],data[11:]]
+            ) + "data: [DONE]\n\n"
+
+        self.server.streams = {"personal": events(envelope)}
+        self.assertEqual(self.run_cli("script").strip(), envelope)
+        self.assertNotIn("computer tool", str(self.server.calls[-1]))
+        self.env["HOME"] = str(self.root.parent)
+        master, proc, prompt = self.interactive("--session","streamtool")
+        prompt()
+        response=prompt("Can you retrieve the budget spreadsheet?")
+        if sys.platform=="darwin":
+            self.assertIn("computer tool",str(self.server.calls[-1]))
+            self.assertNotIn(envelope, response)
+            if "window server is unavailable" not in response:
+                self.assertIn("Let personal use Finder", response)
+                self.assertIn("No window was shared",prompt("n"))
+            self.assertNotIn("budget spreadsheet",(self.root.parent / ".totemcode/streamtool.json").read_text())
+        else:
+            self.assertIn(envelope, response)
+        self.assertEqual(len(self.server.calls),2)
+        self.server.streams["personal"] = events(envelope + " is an example.")
+        self.assertIn(envelope+" is an example.",prompt("show an example"))
+        self.assertEqual(len(self.server.calls),3)
+        self.quit(master,proc)
+
     def test_images_are_single_turn_and_excluded_from_router_backup_and_session(self):
         self.env["HOME"] = str(self.root.parent)
         sample = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="

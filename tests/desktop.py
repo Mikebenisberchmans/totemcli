@@ -202,6 +202,13 @@ assert required in sys.argv
 turns = json.loads(sys.stdin.read().split("\n", 1)[1])
 assert len(turns) == 2
 request = json.loads(turns[-1]["content"])
+if "view" not in request:
+    assert "computer tool" in turns[0]["content"]
+    if request["task"].startswith("How do I "):
+        print("Just an explanation.")
+    else:
+        print(json.dumps(dict(tool="computer", app="TotemFixture")))
+    sys.exit(0)
 assert "not-for-snapshot" not in str(turns) and "add.rs" not in str(turns)
 controls = request["view"]["controls"]
 button = next(c for c in controls if "Test submit" in str(c))
@@ -297,6 +304,27 @@ print(json.dumps(dict(action="click",element_index=button["element_index"])))
                 assert len(suite.server.calls) == 5
                 suite.quit(master, proc)
                 print(name, "verified plain-language inspection, refusal, automatic search, approved click and fresh result")
+                (p / "tap").unlink()
+                master, proc, prompt = suite.interactive("--model", model, "--session", name+"-implicit")
+                prompt()
+                request = "search for demo and click Test submit in " + fixture_name
+                preview = prompt(request)
+                assert "Text verified" in preview and "Allow this one action" in preview
+                assert '"tool"' not in preview and not (p / "tap").exists()
+                assert "Search was submitted" in prompt("yes")
+                assert (p / "tap").read_text() == "test onlydemo"
+                assert "read this window" in prompt("inspect my current task")
+                assert "No window was shared" in prompt("n")
+                assert "read this window" in prompt("inspect my current task")
+                assert "I see Test submit" in prompt("y")
+                prompt("/open add.rs")
+                assert "read this window" in prompt("inspect controls in " + fixture_name)
+                assert "No window was shared" in prompt("n")
+                journal = (suite.root.parent / ".totemcode" / (name+"-implicit.json")).read_text()
+                assert "Test submit" not in journal and "current task" not in journal
+                assert "Just an explanation" in prompt("How do I inspect controls in " + fixture_name + "?")
+                suite.quit(master, proc)
+                print(name, "selected the computer tool from chat, asked about inferred scope and answered a how-to without acting")
         finally:
             suite.doCleanups()
     finally:

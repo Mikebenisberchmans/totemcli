@@ -96,7 +96,7 @@ impl Job<'_> {
                         json!({"role":"system","content":system}),
                         json!({"role":"user","content":data.to_string()}),
                     ],
-                    false,
+                    crate::provider::Output::Silent,
                     || self.validate(),
                 )
                 .await?;

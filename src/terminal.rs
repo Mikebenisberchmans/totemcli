@@ -405,6 +405,27 @@ fn desktop_prompt(question: &str, initial: &str) -> Result<String> {
     }
 }
 
+async fn run_desktop(
+    session: &Session,
+    task: &str,
+    model: &str,
+    suggestion: Option<&crate::computer::task::Invocation>,
+) {
+    let work = crate::computer::task::run(
+        task,
+        &session.state.latest,
+        &session.provider,
+        model,
+        suggestion,
+        desktop_prompt,
+    );
+    tokio::select! {
+        biased;
+        _=tokio::signal::ctrl_c()=>eprintln!("  Desktop task stopped. Check the app for completed steps."),
+        result=work=>if let Err(e)=result {eprintln!("  ! {}",clean(&format!("{e:#}")));}
+    }
+}
+
 pub async fn run(mut session: Session) -> Result<()> {
     session.interactive = true;
     let decorated = totemcli::styled() && totemcli::columns() >= 32;
@@ -484,13 +505,7 @@ pub async fn run(mut session: Session) -> Result<()> {
             }
             desktop = crate::computer::Desktop::default();
             session.choices.clear();
-            tokio::select! {
-                biased;
-                _=tokio::signal::ctrl_c()=>eprintln!("  Desktop task stopped. Check the app for completed steps."),
-                result=crate::computer::task::run(task, &session.state.latest, &session.provider, &session.state.model, desktop_prompt)=> {
-                    if let Err(e)=result {eprintln!("  ! {}",clean(&format!("{e:#}")));}
-                }
-            }
+            run_desktop(&session, task, &session.state.model, None).await;
             continue;
         }
         if action == "/computer" && attachments.is_empty() {
@@ -548,18 +563,17 @@ pub async fn run(mut session: Session) -> Result<()> {
             line
         };
         let (action, arg) = split(line);
-        if matches!(action, "/clear" | "/close" | "/forget" | "/replace")
-            || action == "/goal" && arg == "clear"
-        {
+        let clear_history = matches!(action, "/clear" | "/close" | "/forget" | "/replace")
+            || action == "/goal" && arg == "clear";
+        if clear_history {
             editor.clear_history()?;
-        } else if !matches!(action, "/apply" | "/discard" | "/default" | "/recover")
+        }
+        let remember = !clear_history
+            && !matches!(action, "/apply" | "/discard" | "/default" | "/recover")
             && raw.len() <= 32_000
             && attachments.is_empty()
             && !menu_choice
-            && !from_menu
-        {
-            editor.add_history_entry(raw.as_str())?;
-        }
+            && !from_menu;
         // Journal before a worker request or write. Local settings only need
         // one durable save, and read-only commands never touch the journal.
         let turn = !action.starts_with('/')
@@ -630,13 +644,21 @@ pub async fn run(mut session: Session) -> Result<()> {
         }
         if turn
             || (action == "/check" && arg == "pending")
-            || (settings && matches!(outcome, Some(Ok(()))))
+            || (settings && matches!(outcome, Some(Ok(_))))
         {
             session.checkpoint("idle")?;
         }
+        if let Some(Ok(Some(call))) = &outcome {
+            desktop = crate::computer::Desktop::default();
+            run_desktop(&session, &call.task, &call.model, Some(call)).await;
+            continue;
+        }
+        if remember {
+            editor.add_history_entry(raw.as_str())?;
+        }
         match outcome {
             Some(Err(err)) => eprintln!("  ! {}", clean(&format!("{err:#}"))),
-            Some(Ok(())) if matches!(action, "/edit" | "/solve" | "/fix") => {
+            Some(Ok(None)) if matches!(action, "/edit" | "/solve" | "/fix") => {
                 if action == "/edit" && !session.state.inputs.is_empty() {
                     println!("  /check pending to test the proposed diff in isolation");
                 }

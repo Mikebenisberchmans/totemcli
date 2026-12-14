@@ -12,7 +12,8 @@ mod verify;
 mod workspace;
 
 use anyhow::{Context, Result, bail, ensure};
-use provider::{Agent, Provider, clean};
+use computer::task::{Call, Invocation};
+use provider::{Agent, Output, Provider, clean};
 use serde_json::json;
 use std::{
     env,
@@ -52,7 +53,7 @@ TotemCLI    totemcli [--model NAME] [--file PATH] [--edit | --solve] [PROMPT]
   /model [NAME]    Choose a local CLI or server model by name or list number
   /image PATH      Attach a PNG or JPEG to the next message
   /paste           Paste an image from the clipboard · Ctrl+V in a draft
-  /computer        Say “use my computer to …” for a task or inspect one app
+  /computer        Ask for an app task in plain language or inspect one app
   /agent [NAME]    Select solo, auto or a profile for ordinary requests
   /default [NAME]  Save the active setup or select and save an agent · clear resets
   /backup [MODE]   Check backup · auto, off, MODEL or @profile · /default saves
@@ -402,7 +403,7 @@ impl Session {
         self.solve(&plan.task, true).await
     }
 
-    async fn command(&mut self, line: &str) -> Result<()> {
+    async fn command(&mut self, line: &str) -> Result<Option<Invocation>> {
         let (action, arg) = split(line);
         if matches!(
             action,
@@ -680,8 +681,8 @@ impl Session {
                     );
                 }
             }
-            "/trace" => self.ask(arg, false, true, true).await?,
-            "/edit" => self.ask(arg, true, true, false).await?,
+            "/trace" => return self.ask(arg, false, true, true).await,
+            "/edit" => return self.ask(arg, true, true, false).await,
             "/team" | "/race" => {
                 self.team(arg, action == "/race")?;
                 self.status();
@@ -812,9 +813,9 @@ impl Session {
                 println!("  Cleared session context and any pending change.");
             }
             _ if action.starts_with('/') => bail!("Unknown command. Use /help."),
-            _ => self.ask(line, false, true, false).await?,
+            _ => return self.ask(line, false, true, false).await,
         }
-        Ok(())
+        Ok(None)
     }
 
     async fn ask(
@@ -823,7 +824,7 @@ impl Session {
         edit: bool,
         allow_mention: bool,
         trace: bool,
-    ) -> Result<()> {
+    ) -> Result<Option<Invocation>> {
         let (target, task) = if allow_mention && input.starts_with('@') {
             split(input)
         } else {
@@ -854,7 +855,7 @@ impl Session {
                 .collect::<Vec<_>>();
             if task.is_empty() {
                 println!("  Local scope · {}", paths.join(", "));
-                return Ok(());
+                return Ok(None);
             }
             eprintln!("  Read-only scope · {}", paths.join(", "));
             related
@@ -891,10 +892,17 @@ impl Session {
         } else {
             self.state.model.as_str()
         };
-        if edit {
+        let output = if edit {
             system.push('\n');
             system.push_str(&solve::edit_format(&files));
-        }
+            Output::Silent
+        } else if cfg!(target_os = "macos") && self.interactive && !trace && self.images.is_empty()
+        {
+            system.push_str(computer::task::OFFER);
+            Output::WithTools
+        } else {
+            Output::Text
+        };
         let mut messages = vec![json!({"role":"system","content":system})];
         if conversational {
             messages.extend_from_slice(&self.state.history);
@@ -919,13 +927,31 @@ impl Session {
         messages.push(json!({"role":"user","content":data.to_string()}));
         let mut turn = Turn::new(ordinary, target, agent);
         let answer = turn
-            .send(self, model, agent, messages, !edit, || {
+            .send(self, model, agent, messages, output, || {
                 if let Some(pending) = &self.state.proposal {
                     pending.validate_base(&self.root)?;
                 }
                 Source::validate_inputs(&self.root, files.iter().chain(&related))
             })
             .await?;
+        if output == Output::WithTools
+            && let Some(Call::Computer { app }) = Call::parse(&answer)
+        {
+            ensure!(
+                turn.model(model) == model,
+                "A backup cannot take over the desktop. Select the model directly and try again."
+            );
+            // The original prompt is the only task. No model-generated commands,
+            // app state or tool replies enter the conversation or its checkpoint.
+            return Ok(Some(Invocation {
+                app,
+                model: model.to_owned(),
+                task: task.to_owned(),
+                require_approval: !files.is_empty()
+                    || self.state.proposal.is_some()
+                    || model != self.state.model,
+            }));
+        }
         turn.finish(&mut self.state);
         if edit {
             let change = Proposal::new(&files, &answer)?;
@@ -942,7 +968,7 @@ impl Session {
                 .push(json!({"role":"assistant","content":answer}));
             self.state.trim_history(self.state.settings.window);
         }
-        Ok(())
+        Ok(None)
     }
 }
 
@@ -1324,14 +1350,14 @@ fn main() -> Result<()> {
         return session.diff();
     }
     if trace && prompt.is_empty() {
-        return run_async(session.ask("", false, false, true));
+        return run_async(session.ask("", false, false, true)).map(drop);
     }
     if check {
         ensure!(
             !edit && !solve && prompt.is_empty(),
             "Use --check with --file and --test only"
         );
-        return run_async(session.command("/check"));
+        return run_async(session.command("/check")).map(drop);
     }
     if interactive {
         return run_async(terminal::run(session));
@@ -1358,6 +1384,7 @@ fn main() -> Result<()> {
             !piped,
             trace,
         )))
+        .map(drop)
     };
     session.checkpoint("idle")?;
     outcome

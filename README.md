@@ -80,17 +80,19 @@ An explicit `@name` request, two-worker comparison, image turn, desktop request 
 
 ### Desktop on macOS
 
-Ask directly in the interactive prompt. Both Codex CLI and Claude Code work through TotemCLI, with no global configuration changes.
+Describe the result you want at the normal prompt. The active agent can choose the computer tool as part of its reply. There is no extra classification request. Both Codex CLI and Claude Code work through TotemCLI, with no global configuration changes.
 
 ```text
-Use my computer to open TextEdit and draft a one-line thank-you note.
-Use my computer to find budget in Finder.
-Use my computer to inspect the visible controls in Safari.
+Find the budget spreadsheet in Finder.
+Draft a one-line thank-you note in TextEdit.
+How do I search in Finder?
 ```
 
-TotemCLI looks for the app on your Mac. If the target is unclear, choose from a local list by name or number. It can launch TextEdit, Calculator, Notes, Calendar, Reminders, Safari, Google Chrome, Finder, Mail and Messages in the background. Other apps need a visible window. If you say “use my computer and do it for me”, you can edit your last chat request before pressing Enter. `/computer do TASK` also starts a task.
+The first two requests can use the desktop. The last asks for an explanation. The initial chat request uses your normal context, model and routing settings. The agent can suggest an app. TotemCLI checks that choice against your original request. If the app is inferred, files or a proposal are attached, or a different worker requests access, review the app before any controls are shared. You can also choose an app from a local list. Scripts, edits, repairs, traces and image turns do not dispatch computer tools from model replies.
 
-Each task stays in one window with the active model. The model receives the task, available controls and previous steps. Control labels can contain private data. Desktop tasks skip the router, backup, chat transcript, project files and session journal. Each step can incur model usage. An open-only request needs no model call.
+To go directly to the desktop, say “use my computer to …” or type `/computer do TASK`. This skips the initial chat request. If you say “use my computer and do it for me”, you can edit your last chat request before pressing Enter. A direct request to open an app needs no model call.
+
+TotemCLI can launch TextEdit, Calculator, Notes, Calendar, Reminders, Safari, Google Chrome, Finder, Mail and Messages in the background. Other apps need a visible window. Each desktop task stays in one window with one model. The model receives your task, available controls and previous steps. Control labels can contain private data. Once the desktop task starts, it skips the router, backup, chat transcript, project files and session journal. Each step can incur model usage.
 
 TotemCLI checks the window before and after each action. Scrolling, menus, some navigation, requested text in an empty TextEdit document and literal searches in blank search fields can proceed automatically. Other actions show a preview. Type **y** to allow that step, or press **Enter** to stop. **Ctrl+C** stops further work. Completed actions stay in effect. A task stops on a changed target, repeated ineffective actions or after eight actions. Screenshots are manual. Apps with inaccessible controls may need your help.
 

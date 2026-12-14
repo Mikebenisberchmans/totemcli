@@ -318,7 +318,7 @@ impl Adapter {
         );
         let child = &mut worker.0;
         let mut input = format!(
-            "Respond to the final user turn of the following conversation. Follow the system turn. No tools. Return only the requested response.\n{}",
+            "Respond to the final user turn of the following conversation. Follow the system turn. Do not execute any tools yourself. Return only the requested response.\n{}",
             serde_json::to_string(messages)?
         );
         if structured {
