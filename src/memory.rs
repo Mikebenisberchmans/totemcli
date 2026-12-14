@@ -18,25 +18,23 @@ pub(crate) struct Project {
     dir: PathBuf,
     path: PathBuf,
     previous: Notes,
+    paused: bool,
 }
 
 fn project_task(s: &str) -> bool {
-    s.len() <= 512
-        && !s.contains(['?', '`'])
-        && s.split_whitespace().count() >= 3
-        && s.split_whitespace().next().is_some_and(|v| {
-            matches!(
-                v.to_ascii_lowercase().as_str(),
-                "build"
-                    | "create"
-                    | "implement"
-                    | "fix"
-                    | "refactor"
-                    | "migrate"
-                    | "debug"
-                    | "develop"
-            )
-        })
+    if s.len() > 512 || s.contains(['?', '`']) {
+        return false;
+    }
+    let mut words = s.split_whitespace();
+    let mut verb = words.next().unwrap_or_default();
+    if verb.eq_ignore_ascii_case("please") {
+        verb = words.next().unwrap_or_default();
+    }
+    words.nth(1).is_some()
+        && matches!(
+            verb.to_ascii_lowercase().as_str(),
+            "build" | "create" | "implement" | "fix" | "refactor" | "migrate" | "debug" | "develop"
+        )
 }
 
 // Filter common secret patterns. Never scan a transcript or assistant reply for notes.
@@ -83,6 +81,10 @@ fn storable(s: &str) -> bool {
 }
 
 impl Project {
+    fn active(&self) -> bool {
+        !self.paused && !self.previous.off
+    }
+
     fn open(session: &Session) -> Result<Option<Self>> {
         let model = &session.state.model;
         if session.journal.is_some() || model.is_empty() || std::env::var_os("HOME").is_none() {
@@ -112,6 +114,7 @@ impl Project {
             dir,
             path,
             previous: Notes::default(),
+            paused: false,
         };
         if home.try_exists()? {
             journal::ensure_private(&home, false)?;
@@ -198,11 +201,30 @@ impl Session {
     }
 
     pub(crate) fn memory_on(&self) -> bool {
-        self.memory.as_ref().is_some_and(|p| !p.previous.off)
+        self.memory.as_ref().is_some_and(Project::active)
+    }
+
+    pub(crate) fn reset_conversation(&mut self) {
+        self.state.forget();
+        // Start a blank conversation without copying the old notes back in,
+        // or allowing the next chat turn to overwrite them with an empty set.
+        if let Some(p) = self.memory.as_mut()
+            && (!p.previous.goal.is_empty() || !p.previous.decisions.is_empty())
+        {
+            p.paused = true;
+            println!("  Project notes kept separately · /memory reload to restore");
+        }
     }
 
     pub(crate) fn remember_task(&mut self, task: &str) {
-        if self.memory_on() && self.state.goal.is_empty() && project_task(task) && storable(task) {
+        if self
+            .memory
+            .as_ref()
+            .is_some_and(|p| p.active() && p.previous.goal.is_empty())
+            && !self.state.pinned
+            && project_task(task)
+            && storable(task)
+        {
             self.state.goal = task.to_owned();
             self.save_memory();
         }
@@ -210,6 +232,7 @@ impl Session {
 
     pub(crate) fn memory_status(&self) -> &'static str {
         match &self.memory {
+            Some(p) if p.paused => "Project notes paused · /memory reload to restore",
             Some(p) if p.previous.off => "Project memory off · /memory on",
             Some(_) => "Project memory on · /memory clear or /memory off",
             None if self.journal.is_some() => "Named session · private checkpoint",
@@ -218,7 +241,7 @@ impl Session {
     }
 
     pub(crate) fn save_memory(&mut self) {
-        let Some(p) = self.memory.as_mut().filter(|p| !p.previous.off) else {
+        let Some(p) = self.memory.as_mut().filter(|p| p.active()) else {
             return;
         };
         let mut next = Notes::default();
@@ -247,7 +270,7 @@ impl Session {
     }
 
     pub(crate) fn memory_command(&mut self, action: &str) -> Result<()> {
-        if action == "reload" {
+        if action == "reload" || action == "on" && self.memory.as_ref().is_some_and(|p| p.paused) {
             let p = Project::open(self)?.context("No project memory for this session.")?;
             self.state.forget();
             p.restore(&mut self.state);
@@ -264,6 +287,7 @@ impl Session {
                         off,
                         ..Default::default()
                     })?;
+                    p.paused = false;
                     // A later opt-in cannot save notes entered while off.
                     self.state.forget();
                 }

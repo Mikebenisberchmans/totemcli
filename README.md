@@ -71,14 +71,14 @@ The new command reads existing `~/.totemcode` preferences and sessions. `TOTEMCL
 1. Enter `/connect` and choose OpenAI, Anthropic, Google Gemini, OpenRouter or a custom OpenAI-compatible server. You can also go straight to `/connect openai`, `/connect anthropic`, `/connect gemini`, `/connect openrouter` or `/connect custom`.
 2. Check the displayed destination. For a custom server, enter its API root, including any version prefix. Use HTTPS except on loopback.
 3. Paste the key **only at the hidden prompt** and press Enter. Use your terminal’s normal paste shortcut. Never put a key in a command, chat message or project file.
-4. Pick a model by number or enter its exact chat model ID. Type `/filter` with a search term in place of `filter` to narrow a long list. One available model is selected automatically. A server without a catalog can accept an ID directly.
+4. Pick a model by number or enter its exact chat model ID. Type `/filter` with a search term in place of `filter` to narrow a long list. Confirm the model even if the server lists just one. A server without a catalog can accept an ID directly.
 5. Type `y` to save the key in macOS Keychain or Linux Secret Service (with `/usr/bin/secret-tool`) and use that model by default. Press Enter to use it for this session. Without an OS store, the connection lasts for this session.
 
 Setup checks the provider’s catalog. OpenRouter also gets a key check. No inference runs until you send a task. Some servers expose public catalogs, and some listed models cannot answer chat requests. A successful list alone does not confirm inference access. API usage may incur charges.
 
 The private settings directory stores saved server URLs and preferences. Keys stay in memory or the OS store, separate from the router and local CLI processes. TotemCLI retrieves a saved key on first use. On startup, explicit shell settings take priority. Scripts continue to use their own configuration. Use `/connect` to switch to another saved server. Use `/disconnect` to drop the current connection and remove its saved key if it was persistent. Revocation is managed by the provider.
 
-Changing API accounts clears the conversation and remembered decisions. Selected files and pending edits stay attached. Use `/close` to detach them before the next request. Named checkpoints are bound to one endpoint. Start a fresh session to change that endpoint.
+Changing API connections clears the current conversation and loads any notes for the selected model and endpoint. Two accounts on the same endpoint can share those notes. Use `/memory off` to erase and disable them before switching accounts. Selected files and pending edits stay attached. Use `/close` to detach them before the next request. Named checkpoints are bound to one endpoint. Start a fresh session to change that endpoint.
 
 ### Route between providers
 
@@ -380,7 +380,7 @@ Ordinary interactive sessions carry short coding goals and decisions across rest
 
 Notes live in private, unencrypted files under `~/.totemcode/memory`, outside the checkout. They are scoped to the Git root (or current directory), worker and configured providers. Versions of the same native CLI share notes. A fresh `/model` selection loads the destination’s notes. A compact handoff carries active context for the current session. Use `/memory reload` to start from the new worker's own notes. Automatic project memory stays off in your home directory, shell scripts and named checkpoints.
 
-The first short project task, such as “Build an inventory editor”, can become a saved goal. Ordinary chat transcripts, code attachments, test output and assistant replies are excluded. Keep secrets out of notes. A local filter excludes common credential patterns and multiline text, but it cannot recognize every secret. Remembered text can be sent with later requests. For a full transcript and pending patch recovery, start a named session.
+The first short coding request, such as “Build an inventory editor”, can become a saved goal even after a greeting. Subsequent tasks leave it in place until you change it with `/goal`. Ordinary chat transcripts, code attachments, test output and assistant replies are excluded. Keep secrets out of notes. A local filter excludes common credential patterns and multiline text, but it cannot recognize every secret. Remembered text can be sent with later requests. For a full transcript and pending patch recovery, start a named session.
 
 ### Named checkpoints
 
@@ -394,7 +394,7 @@ Use the first command once. After exiting, the second prints a pending patch, if
 
 `/memory` shows your session goal, recent instruction and active decisions. The first ordinary chat request can supply a temporary goal. The latest instruction follows into repairs even when chat rolls off. Both are limited to 4,096 characters. `/goal TEXT` pins a requirement for all selected workers, including other models.
 
-TotemCLI also recognizes short user directives such as “Always preserve leading zeros” and shows a turn number when it remembers one. This is a local wording heuristic and can miss or misclassify rules. Inspect with `/memory`. Use `/decision TEXT` to add a rule, `/replace 7 TEXT` to revise decision 7 or `/forget 7` to remove it. Edits to remembered rules clear old chat to avoid reintroducing stale text. The list holds 16 rules of up to 512 bytes each. Decisions carry over during `/switch` and automatic handoffs. `/goal clear` also removes saved project notes for the active worker. `/close` and `/clear` reset the current session.
+TotemCLI also recognizes short user directives such as “Always preserve leading zeros” and shows a turn number when it remembers one. This is a local wording heuristic and can miss or misclassify rules. Inspect with `/memory`. Use `/decision TEXT` to add a rule, `/replace 7 TEXT` to revise decision 7 or `/forget 7` to remove it. Edits to remembered rules clear old chat to avoid reintroducing stale text. The list holds 16 rules of up to 512 bytes each. Decisions carry over during `/switch` and automatic handoffs. `/goal clear` also removes saved project notes for the active worker. `/close` and `/clear` reset the current conversation. If there are saved project notes, these commands pause them until `/memory reload` or your next session.
 
 Full checkpoint storage is opt-in. The private `~/.totemcode/NAME.json` checkpoint contains local plaintext, including chat, goals, decisions, selected paths, model, fallback preference, team and any pending proposal with its original source and verification inputs. A reviewed change can also save the reviewer and their approval reason, or a paused review with its task and diff. Keep it private. `/close` clears the conversation, attachment, tests and proposal. `/clear` also resets the team to solo.
 

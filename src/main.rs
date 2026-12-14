@@ -1025,7 +1025,7 @@ impl Session {
             }
             "/close" | "/clear" => {
                 self.clear();
-                self.state.forget();
+                self.reset_conversation();
                 self.matches.clear();
                 self.state.inputs.clear();
                 self.state.pytest = false;
@@ -1358,9 +1358,9 @@ impl Session {
 
     fn record_chat(&mut self, task: &str, answer: String) {
         let previous = self.state.decisions.len();
-        let first = self.state.goal.is_empty();
+        self.remember_task(task);
         self.state.remember(task, self.memory_on());
-        if self.state.decisions.len() != previous || (first && self.memory_on()) {
+        if self.state.decisions.len() != previous {
             self.save_memory();
         }
         self.state

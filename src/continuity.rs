@@ -151,6 +151,9 @@ impl State {
             );
         }
         if action == "/decision" {
+            if self.decisions.iter().any(|d| d.text == text) {
+                return Ok(());
+            }
             ensure!(
                 self.decisions.len() < 16,
                 "Review /memory and replace a decision first."
