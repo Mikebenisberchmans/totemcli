@@ -1,0 +1,149 @@
+# TotemCode CLI
+
+```text
+             ▟▌
+     ˚      ▗█▘
+            █▛    ·    ▀▀█▀▀ ▟▀▀▀▙ ▀▀█▀▀ █▀▀▀▀ █▙ ▟█  ▟▀▀▀▀ ▟▀▀▀▙ █▀▀▀▙ █▀▀▀▀
+      ✦    ▟█▘           █   █   █   █   █▀▀   █ ▀ █  █     █   █ █   █ █▀▀
+          ▟██            █   ▜▄▄▄▛   █   █▄▄▄▄ █   █  ▜▄▄▄▄ ▜▄▄▄▛ █▄▄▄▛ █▄▄▄▄
+  ▗▄▄▄▄▄▟████▖   ·
+    ▝▀████████▖        /model   Choose a model    /open   Attach a file
+       ▜████████▄▄▖    @name    Ask an agent      /edit   Propose a change
+   ·    ███▀▘
+        ▜█▘    ✧
+```
+
+TotemCode is a Rust coding assistant for one developer. Bring your own model, reproduce a failing test and review the proposed fix in your terminal. You control when to call another agent and when to write a change.
+
+[Quick start](#quick-start) · [Personal profiles](#personal-profiles) · [Roadmap and measurements](docs/roadmap.md) · [Contributors](CONTRIBUTORS.md) · [MIT license](LICENSE)
+
+## Quick start
+
+Use a recent stable Rust toolchain. Build from the repository root and preview the monochrome welcome screen without contacting a model.
+
+```sh
+git clone https://github.com/brandontautuan/totemcode-cli.git
+cd totemcode-cli
+cargo build --locked
+cargo run --quiet --locked --example welcome
+TC="$PWD/target/debug/totemcode"
+"$TC" --help
+```
+
+For a local OpenAI-compatible server, run `"$TC"` and select an installed model with `/model`. If you already use the Codex CLI, run `"$TC" --model codex`. Both modes work without a separate router.
+
+To install the command for use in other projects, run `cargo install --path . --locked`. Start `totemcode` from the directory you want to work in.
+
+### Choose a model
+
+- Select `codex` or `codex:MODEL_ID` for an ephemeral read-only Codex request in an empty temporary directory. Responses are buffered. The CLI uses low reasoning effort and a five-minute deadline. Requests use your account and may incur charges.
+- For an OpenAI-compatible server, set `TOTEMCODE_BASE_URL` to the API root including `/v1` and `TOTEMCODE_MODEL` to its model ID. The default endpoint is local Ollama at `http://127.0.0.1:11434/v1`. Use `/model` to list HTTP models and `/model NAME` to switch. Supply `TOTEMCODE_API_KEY` through a secret manager if needed and explicitly set the base URL. Use HTTPS outside loopback. HTTP chat supports streaming, with a five-minute read timeout and a 30-minute request limit.
+- Use `/help` for commands, `/status` to check your settings, Ctrl+C to interrupt a turn and `/quit` to exit. A remote request may keep running after a local interruption. No model is downloaded or started.
+
+## Repair a bug
+
+Try this in the same shell after exiting the CLI. The example creates an isolated disposable project and makes a live model request. It requires macOS and Python 3.
+
+```sh
+(
+  cd "$(mktemp -d)" || exit 1
+  printf '%s\n' 'def add(left, right): return left - right' > maths.py
+  printf '%s\n' 'from maths import add' 'assert add(2, 3) == 5' 'assert add(-2, 1) == -1' > checks.py
+  "$TC" --model codex --solve --file maths.py --test checks.py \
+    "Fix addition for positive and negative numbers"
+)
+```
+
+The original file stays unchanged. Progress goes to stderr and the proposed unified diff goes to stdout. Use `--check --file maths.py --test checks.py` for a local test without calling a model. Add up to six supporting files with repeated `--with PATH` flags.
+
+For interactive review in your own project, start `"$TC" --model codex` in its root. Use your project's relative paths.
+
+```text
+/open maths.py
+/test checks.py
+/solve Fix addition for positive and negative numbers
+/diff
+/apply
+/check
+```
+
+1. TotemCode runs the original check. If it passes, the run stops before contacting a model.
+2. The selected model receives the task, selected source, check, supporting files and failure output. It gets at most two attempts, including feedback on the first rejected edit or failing test.
+3. Each attempt uses a fresh temporary copy. Only a passing proposal appears for review. Inspect the change for correctness beyond the supplied tests.
+4. Use `/apply` to write or `/discard` to drop it. TotemCode rechecks the source, test and supporting files for changes before writing. Switching to another file clears the current checks and proposal.
+
+**Check scope.** The verifier uses macOS `sandbox-exec` with a clean environment, restricted file access, network disabled, a 30-second deadline and a 64 KiB limit per output stream. Use trusted projects and toolchains. It supports standalone Python scripts that execute their assertions at top level and return normally, or Rust test files compiled with `rustc --test` that import the source with e.g. `mod maths;`. Python uses isolated mode without site packages. There is no pytest discovery, Cargo dependency resolution or general project command runner. The model cannot select a shell command. The verifier runs proposed code, so use normal review precautions.
+
+## Explore and edit
+
+```text
+/find pub fn welcome
+/open src/lib.rs
+Explain how the compact logo is selected.
+/edit Change the welcome question to "What should we build?"
+/diff
+/discard
+```
+
+`/find` searches tracked files with Git and shows filenames only. `/edit` produces an untested proposal. A one-shot edit also prints a patch for review. A prompt from stdin is treated as data, including a leading agent mention.
+
+```sh
+"$TC" --model codex --file src/lib.rs "Explain the width thresholds"
+"$TC" --model codex --edit --file src/lib.rs "Improve the greeting"
+```
+
+## Save and recover
+
+```sh
+"$TC" --model codex --session parser
+"$TC" --resume parser --diff
+"$TC" --resume parser
+```
+
+Use the first command once. After exiting, the second prints a pending patch, if any. The third restores the session in the same working directory with the same provider endpoints and agent profiles. A lock prevents concurrent use. After a crash, TotemCode restores the last checkpoint without replaying a request or reapplying a change. There is no background worker or mid-response continuation.
+
+Session storage is opt-in. The private `~/.totemcode/NAME.json` checkpoint contains local plaintext, including chat, selected paths, model, team and any pending proposal with its original source and verification inputs. Keep it private. `/close` clears the conversation, attachment, tests and proposal. `/clear` also resets the team to solo.
+
+## Personal profiles
+
+Try the [example profiles](examples/agents.json) from the repository root. All three use your existing Codex login. Use `/agents` to list them and `/route Fix a Rust compiler error` to try selection without sending a job.
+
+```sh
+TOTEMCODE_AGENTS="$PWD/examples/agents.json" "$TC" --model codex
+```
+
+For your own profiles, set `TOTEMCODE_AGENTS` to the path of an owner-controlled JSON file outside your repo. Replace the model IDs with available ones. Each profile can use the configured HTTP server or the native Codex adapter.
+
+```json
+[
+  {
+    "id": "rust",
+    "name": "Rust developer",
+    "model": "local-coder",
+    "capabilities": ["fix Rust code", "explain compiler errors"],
+    "sharedContext": "Selected Rust source file"
+  },
+  {
+    "id": "reviewer",
+    "name": "Reviewer",
+    "model": "codex",
+    "capabilities": ["review diffs", "check compatibility"],
+    "instructions": "Prioritize behavior changes. Give a concrete failing input when possible."
+  }
+]
+```
+
+- `/agents` lists profiles. `@reviewer check this change` sends a turn directly to that profile. Use `/solve @rust repair the parser` to pin a specialist.
+- `/route TASK` shows a selection without launching the specialist. `@auto TASK` and `/solve @auto TASK` use the selected specialist. Leave `TOTEMCODE_ROUTER_URL` unset to let your selected personal model choose. Ordinary prompts and solo solves skip routing.
+- `/team rust,reviewer` or `--team rust,reviewer` opts into two independent repair attempts in parallel, each with one possible retry. The shorter passing diff in bytes wins, with ties going to the first profile. This can cost up to four model calls. `/team solo` resets the choice. A pinned agent and a team cannot be combined.
+- Optional [Totem Router 8B](https://github.com/brandontautuan/totem-router) configuration accepts a server origin, e.g. `http://127.0.0.1:8162`, or a full `/v1/route` or `/v1/chat/completions` endpoint as `TOTEMCODE_ROUTER_URL`. Chat defaults to model ID `totem-router-8b` and accepts `TOTEMCODE_ROUTER_MODEL`. Supply an optional bearer through `TOTEMCODE_ROUTER_KEY`. Abstention, unknown IDs and routing errors stop dispatch. The model and serving infrastructure are separate from this repository.
+
+## Data and limits
+
+Opening a file selects it for future requests. Your provider receives the task, current selected file and any proposed diff on chat turns. Chat retains up to six previous exchanges within 64,000 bytes. Named agents get fresh context. Routing sends the task and candidate descriptions, including shared context. Files, conversation history and private profile instructions are excluded from the routing payload. Keep sensitive data out of prompts, files, test output and descriptions. Path exclusions cannot detect every secret.
+
+Each edit changes one unambiguous span in one existing UTF-8 file up to 128 KiB. Applying replaces the file using a temporary copy in the same directory and preserves permission bits. Keep backups for special metadata or hard links. Concurrent edits during the final rename can still race. Profiles are local definitions.
+
+## Development
+
+The [contributor guide](CONTRIBUTORS.md) covers local checks, submitting a change and getting credit. The [roadmap](docs/roadmap.md) tracks the limits of the current verifier and the methodology for the optional live benchmark.

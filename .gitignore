@@ -1,0 +1,36 @@
+# Build and test output
+/target/
+__pycache__/
+*.py[cod]
+.DS_Store
+
+# Local sessions, profiles and provider settings
+.totemcode/
+agents.json
+!examples/agents.json
+.env
+.env.*
+*.env
+!.env.example
+.envrc
+.direnv/
+.dev.vars*
+.aws/
+credentials*
+*.pem
+*.key
+*.p12
+*.pfx
+
+# Local data and weights
+*.db
+*.sqlite*
+*.sql
+*.gguf
+*.safetensors
+*.pt
+*.pth
+*.ckpt
+*.onnx
+/models/
+/output/

@@ -1,0 +1,23 @@
+[
+  {
+    "id": "rust",
+    "name": "Rust developer",
+    "model": "codex",
+    "capabilities": ["repair Rust code", "explain Rust compiler errors"],
+    "instructions": "Preserve public signatures and prefer standard library solutions."
+  },
+  {
+    "id": "python",
+    "name": "Python developer",
+    "model": "codex",
+    "capabilities": ["repair Python code", "debug Python exceptions"],
+    "instructions": "Keep the fix narrow and preserve types and call signatures."
+  },
+  {
+    "id": "review",
+    "name": "Code reviewer",
+    "model": "codex",
+    "capabilities": ["review patches", "check API compatibility", "identify missing regression tests"],
+    "instructions": "Report concrete regressions with a failing input if one exists."
+  }
+]
