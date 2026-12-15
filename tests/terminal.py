@@ -4057,6 +4057,23 @@ else:
         )
         self.quit(master, proc)
 
+    def test_typeahead_after_escape_keeps_the_first_character(self):
+        master, proc, prompt = self.interactive()
+        prompt()
+        for gap in (0, 0.20):
+            os.write(master, b"\x1b[200~old draft\nsecond line\x1b[201~\x1b")
+            if gap:
+                time.sleep(gap)
+            prompt("\x1bnew draft")
+            self.assertEqual(
+                json.loads(self.server.calls[-1][1]["messages"][-1]["content"])["task"],
+                "new draft",
+            )
+        self.assertIn("Agent · solo", prompt("discard\x1b\x1b/status"))
+        self.assertEqual(len(self.server.calls), 2)
+        self.assertNotIn("old draft", str(self.server.calls))
+        self.quit(master, proc)
+
     def test_menu_history_and_private_default(self):
         self.env["HOME"] = str(self.root.parent)
         del self.env["TOTEMCODE_MODEL"]

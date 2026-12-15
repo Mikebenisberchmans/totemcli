@@ -129,7 +129,7 @@ fn editor(
             ColorMode::Disabled
         })
         // Bound the wait for an escape sequence. A later slash starts a command.
-        .keyseq_timeout(Some(150))
+        .keyseq_timeout(Some(35))
         .history_ignore_space(true)
         .max_history_size(100)?
         .build();
@@ -148,10 +148,9 @@ fn editor(
     ] {
         editor.bind_sequence(key, EventHandler::Conditional(Box::new(draft.clone())));
     }
-    // A fast Esc followed by / can arrive as one Alt+/ event.
     editor.bind_sequence(
-        KeyEvent(KeyCode::Char('/'), Modifiers::ALT),
-        EventHandler::Simple(rustyline::Cmd::Insert(1, "/".into())),
+        rustyline::Event::Any,
+        EventHandler::Conditional(Box::new(images::AfterEscape(draft.clone()))),
     );
     let exit = composer::Exit::default();
     editor.bind_sequence(
@@ -918,6 +917,9 @@ async fn conversation(mut session: Session, warning: Option<String>) -> Result<(
             Err(err) => return Err(err.into()),
         };
         exit.disarm();
+        if let Some(c) = draft.take_prefix() {
+            raw.insert(0, c);
+        }
         let pasted = draft.take_paste();
         let just_asked = std::mem::take(&mut confirming_edit);
         let mut from_menu = false;

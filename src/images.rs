@@ -159,9 +159,21 @@ pub struct Draft {
     items: Arc<Mutex<Vec<(String, Image)>>>,
     notice: Arc<Mutex<Option<String>>>,
     pasted: Arc<std::sync::atomic::AtomicBool>,
+    prefix: Arc<std::sync::atomic::AtomicU32>,
 }
 
 impl Draft {
+    pub fn take_prefix(&self) -> Option<char> {
+        char::from_u32(self.prefix.swap(0, std::sync::atomic::Ordering::Relaxed))
+            .filter(|c| *c != '\0')
+    }
+
+    fn clear(&self) {
+        self.take_prefix();
+        self.items.lock().unwrap().clear();
+        self.take_paste();
+    }
+
     pub fn take_paste(&self) -> bool {
         self.pasted
             .swap(false, std::sync::atomic::Ordering::Relaxed)
@@ -254,6 +266,44 @@ impl Draft {
     }
 }
 
+// Unix readline can fold Esc Esc and the next printable key into
+// one Alt chord. Stay in the editor so queued input is never flushed.
+pub(crate) struct AfterEscape(pub Draft);
+
+impl ConditionalEventHandler for AfterEscape {
+    fn handle(&self, event: &Event, _: RepeatCount, _: bool, ctx: &EventContext) -> Option<Cmd> {
+        use rustyline::Modifiers;
+        let KeyEvent(KeyCode::Char(c), mods) = *event.get(0)? else {
+            return None;
+        };
+        if c.is_control() {
+            return None;
+        }
+        if mods == Modifiers::NONE {
+            return self
+                .0
+                .take_prefix()
+                .map(|first| Cmd::Insert(1, format!("{first}{c}")));
+        }
+        // Preserve readline's word editing and history shortcuts.
+        if mods != Modifiers::ALT
+            || (!ctx.line().is_empty() && "<>bcdfltuy".contains(c.to_ascii_lowercase()))
+        {
+            return None;
+        }
+        self.0.clear();
+        if ctx.line().is_empty() {
+            return Some(Cmd::Insert(1, c.to_string()));
+        }
+        // Kill the stale draft before inserting the prefix with the next
+        // character or Enter. Cmd::Replace positions the cursor before it.
+        self.0
+            .prefix
+            .store(c as u32, std::sync::atomic::Ordering::Relaxed);
+        Some(Cmd::Kill(Movement::WholeBuffer))
+    }
+}
+
 impl ConditionalEventHandler for Draft {
     fn handle(&self, event: &Event, _: RepeatCount, _: bool, ctx: &EventContext) -> Option<Cmd> {
         let KeyEvent(key, _) = *event.get(0)?;
@@ -265,10 +315,10 @@ impl ConditionalEventHandler for Draft {
                 return None;
             }
             KeyCode::Esc => {
-                self.items.lock().unwrap().clear();
-                self.take_paste();
+                self.clear();
                 return Some(Cmd::Kill(Movement::WholeBuffer));
             }
+            KeyCode::Backspace if self.take_prefix().is_some() => return Some(Cmd::Repaint),
             KeyCode::Backspace => {
                 let left = &line[..ctx.pos()];
                 let text = left.strip_suffix(' ').unwrap_or(left);
