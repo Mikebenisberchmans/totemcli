@@ -338,9 +338,12 @@ class Terminal(Preferences, PoolTests, McpTests, unittest.TestCase):
         self.assertEqual(self.file.read_text(), self.original)
         m, p, ask = self.interactive("--file", "add.rs")
         self.assertIn("Auto edits", ask())
-        self.assertIn("Apply this change?", ask("/edit fix addition, preview only"))
-        self.assertEqual(self.file.read_text(), self.original)
-        ask("n")
+        for stop in ("preview only", "ask me first", "show me a diff first",
+                     "wait for my approval", "do NOT   change files", "don't actually write it",
+                     "leave the file unchanged", "just tell me what to do"):
+            self.assertIn("Apply this change?", ask("/edit fix addition, " + stop))
+            self.assertEqual(self.file.read_text(), self.original)
+            ask("n")
         result = ask("/edit fix addition")
         self.assertIn("Applied", result)
         self.assertIn("Tests have not run", result)
@@ -458,6 +461,45 @@ class Terminal(Preferences, PoolTests, McpTests, unittest.TestCase):
         self.assertIn("Applied", ask("/apply"))
         self.assertIn("left + right", self.file.read_text())
         self.quit(master, proc)
+
+    @unittest.skipUnless(sys.platform == "darwin", "macOS verifier")
+    def test_named_pair_working_together_verifies_the_edit_and_respects_permissions(self):
+        bins, m, p, ask = self.handoff_fixture()
+        path = self.root / "maths.py"
+        original = path.read_text()
+        result = ask("ok can u have Codex and Claude work together to fix the add function")
+        for label in ("Builder", "Codex", "Reviewer", "Claude", "Apply this change?"):
+            self.assertIn(label, result)
+        self.assertEqual(path.read_text(), original)
+        received = [json.loads(row) for row in (bins / "requests").read_text().splitlines()]
+        self.assertEqual([name for name, _ in received], ["codex", "claude"])
+        self.assertNotIn("local-only", str(received))
+        self.assertNotIn("local.py", str(received))
+        self.assertIn("left + right", json.loads(received[1][1][-1]["content"])["proposed_change"])
+        self.assertIn("Applied", ask("yes"))
+        self.assertIn("left + right", path.read_text())
+        self.quit(m, p)
+
+    def test_named_pair_discussion_under_auto_permissions_is_read_only(self):
+        self.env.pop("TOTEMCLI_PERMISSIONS")
+        bins, m, p, ask = self.handoff_fixture()
+        path = self.root / "maths.py"
+        original = path.read_text()
+        for request in ("fix maths.py, preview only", "explain how to fix the add function",
+                        "fix maths.py in parallel", "fix the add function but don't change files",
+                        "fix maths.py, but leave my files alone", "fix maths.py but ask me first",
+                        "fix maths.py, show me a diff first", "fix maths.py but wait for my approval"):
+            out = ask("have Codex and Claude work together to " + request)
+            self.assertNotIn("Applied", out)
+            self.assertEqual(original, path.read_text())
+        received = [json.loads(row) for row in (bins / "requests").read_text().splitlines()]
+        self.assertEqual(len(received), 16)
+        for _, messages in received:
+            data = json.loads(messages[-1]["content"])
+            self.assertNotIn("original_failure", data)
+            self.assertNotIn("proposed_change", data)
+            self.assertNotIn("local-only", str(messages))
+        self.quit(m, p)
 
     def test_worker_programming_questions_remain_solo(self):
         for text in [

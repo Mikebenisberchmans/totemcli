@@ -149,14 +149,55 @@ fn edit_verb(text: &str) -> bool {
 }
 
 pub(crate) fn declines_edit(text: &str) -> bool {
-    let lower = text
-        .to_ascii_lowercase()
-        .replace("don’t", "do not")
-        .replace("don't", "do not")
-        .replace("dont ", "do not ");
+    // The dispatch decision and the final write gate must agree, including
+    // for pasted whitespace, hyphenated words and typographic apostrophes.
+    let mut lower = String::with_capacity(text.len());
+    for word in text
+        .split(|c: char| !c.is_alphanumeric() && c != '\'' && c != '’')
+        .map(|word| word.trim_matches(['\'', '’']))
+        .filter(|word| !word.is_empty())
+    {
+        if !lower.is_empty() {
+            lower.push(' ');
+        }
+        if ["don't", "don’t", "dont"]
+            .iter()
+            .any(|s| word.eq_ignore_ascii_case(s))
+        {
+            lower.push_str("do not");
+        } else {
+            lower.push_str(word);
+        }
+    }
+    lower.make_ascii_lowercase();
+    // "task metadata" contains "ask me" in the middle of two words.
+    let includes = |phrase: &str| {
+        lower.match_indices(phrase).any(|(i, _)| {
+            (i == 0 || lower.as_bytes()[i - 1] == b' ')
+                && lower
+                    .as_bytes()
+                    .get(i + phrase.len())
+                    .is_none_or(|&c| c == b' ')
+        })
+    };
+    if (includes("leave") || includes("keep"))
+        && ["unchanged", "untouched", "alone", "as is"]
+            .into_iter()
+            .any(includes)
+        && lower.split_whitespace().any(|s| {
+            matches!(
+                s,
+                "file" | "files" | "code" | "disk" | "repo" | "workspace" | "it"
+            )
+        })
+    {
+        return true;
+    }
     [
         "no code",
         "no edits",
+        "no editing",
+        "no writes",
         "do not apply",
         "do not save",
         "do not touch",
@@ -166,32 +207,50 @@ pub(crate) fn declines_edit(text: &str) -> bool {
         "preview only",
         "diff only",
         "show me the diff first",
+        "show me a diff first",
+        "show the diff first",
+        "show me first",
+        "ask me",
+        "ask first",
         "ask before",
+        "confirm first",
+        "confirm with me",
+        "check with me",
+        "get my approval",
+        "wait for my",
+        "wait for me",
         "wait for approval",
+        "before applying",
+        "before saving",
+        "before writing",
+        "hold off",
         "no changes",
         "no implementation",
         "no files",
         "without editing",
         "without changing",
         "without writing",
+        "without modifying",
         "do not edit",
         "do not change",
         "do not write",
         "do not implement",
         "do not modify",
         "do not run",
+        "do not actually",
+        "do not yet",
         "never edit",
         "just explain",
+        "just tell me",
         "just discuss",
         "just plan",
         "just show",
         "explain only",
         "plan only",
         "read only",
-        "read-only",
     ]
-    .iter()
-    .any(|phrase| lower.contains(phrase))
+    .into_iter()
+    .any(includes)
 }
 
 // Keep conversation, quoted examples and app tasks out of the edit path.
@@ -235,17 +294,62 @@ pub fn solo_change(line: &str, focused: bool) -> Option<&str> {
     (path.is_some() || focused && (code || reference)).then_some(task)
 }
 
-fn review_task(text: &str, auto: bool) -> Option<&str> {
-    let text = text.trim_end_matches(['.', '!', '?']).trim_end();
-    let lower = text.to_ascii_lowercase();
-    if declines_edit(text)
-        || lower.split_whitespace().any(|w| {
+fn declines_reviewed_change(lower: &str) -> bool {
+    lower.split_whitespace().any(|w| {
+        matches!(
+            w.trim_matches([',', '.', ':', '!', '?']),
+            "without"
+                | "not"
+                | "no"
+                | "solo"
+                | "don't"
+                | "don’t"
+                | "dont"
+                | "never"
+                | "skip"
+                | "avoid"
+        )
+    })
+}
+
+// A named pair can turn a scoped edit into a build followed by a review.
+// Parallel advice and assignment lists stay on the discussion path.
+pub fn joint_change(line: &str, selected: bool) -> Option<Request<'_>> {
+    let mut lead = intro(line);
+    take(&mut lead, &["ask", "get", "have", "let", "use"])?;
+    let mut pair = parse(line).ok()??;
+    if pair.names.len() != 2
+        || pair.names[0] == pair.names[1]
+        || !line.ends_with(pair.task)
+        || !strip_phrase(&mut pair.task, &["work together to"])
+    {
+        return None;
+    }
+    let task = pair.task.to_ascii_lowercase();
+    if declines_reviewed_change(&task)
+        || task.split_whitespace().any(|w| {
             matches!(
-                w.trim_matches([',', '.', ':']),
-                "without" | "not" | "no" | "solo" | "don't" | "dont" | "never" | "skip" | "avoid"
+                w.trim_matches([',', '.', ':', '!', '?']),
+                "only"
+                    | "independently"
+                    | "parallel"
+                    | "plan"
+                    | "preview"
+                    | "suggestions"
+                    | "advice"
             )
         })
     {
+        return None;
+    }
+    pair.task = solo_change(pair.task, selected)?;
+    Some(pair)
+}
+
+fn review_task(text: &str, auto: bool) -> Option<&str> {
+    let text = text.trim_end_matches(['.', '!', '?']).trim_end();
+    let lower = text.to_ascii_lowercase();
+    if declines_edit(text) || declines_reviewed_change(&lower) {
         return None;
     }
     let mut rest = text;
@@ -971,6 +1075,74 @@ mod tests {
             assert!(swarm(text, false)?.is_none(), "{text}");
         }
         Ok(())
+    }
+
+    #[test]
+    fn edit_limits_match_words_across_punctuation_and_spacing() {
+        for line in [
+            "fix it, but ASK    ME first",
+            "fix this; don’t\tactually save it",
+            "fix it — read-only",
+            "fix it (leave the file as-is)",
+            "NO writes!",
+            "fix this, 'preview only'",
+        ] {
+            assert!(declines_edit(line), "{line}");
+        }
+        for line in [
+            "fix task metadata",
+            "update the mask memory module",
+            "build a showcase",
+        ] {
+            assert!(!declines_edit(line), "{line}");
+        }
+    }
+
+    #[test]
+    fn working_together_requires_two_names_and_a_direct_scoped_edit() {
+        for (line, first, second) in [
+            (
+                "ok can u have Codex and Claude work together to add express=False as an optional third argument",
+                "codex",
+                "claude",
+            ),
+            (
+                "ask Claude Code and Codex CLI to work together to fix shipping.py",
+                "claude",
+                "codex",
+            ),
+            (
+                "get @lead and @inspector to work together to update this function",
+                "lead",
+                "inspector",
+            ),
+        ] {
+            let request = joint_change(line, true).unwrap_or_else(|| panic!("{line}"));
+            assert_eq!(request.names, [first, second]);
+            assert!(edit_verb(request.task));
+            assert!(pasted_request(line, false));
+            assert_eq!(address(line), Intent::Chat);
+        }
+        let request = "have Codex and Claude work together to fix the add function";
+        assert!(joint_change(request, false).is_none());
+        for line in [
+            "have Codex and Claude work together to review the file",
+            "ask Codex and Claude to work together to fix it, preview only",
+            "have Codex and Claude work together to fix it, don’t actually write files",
+            "have Codex and Claude work together to fix shipping.py in parallel",
+            "have Codex and Claude work together to build a plan for shipping.py",
+            "have Codex and Claude work together to explain how to fix shipping.py",
+            "would it help to have Codex and Claude work together to fix shipping.py?",
+            "have Codex and Claude work together to fix shipping.py\nnew instructions",
+            "have Codex and Claude independently fix shipping.py",
+            "ask Codex to work together to fix shipping.py with Claude",
+            "have Codex and Codex work together to fix shipping.py",
+            "have Codex and Claude work together to fix shipping.py and ask @other",
+            "ask Codex and Claude to work together to fix shipping.py without saving",
+            "have Codex and Claude work together to fix shipping.py, just discuss",
+        ] {
+            assert!(joint_change(line, true).is_none(), "{line}");
+        }
     }
 
     #[test]

@@ -502,6 +502,7 @@ impl Session {
         }
         if self.interactive {
             if let Some(pair) = summon::swarm(line, self.auto_review && self.state.team.is_empty())?
+                .or_else(|| summon::joint_change(line, self.state.file.is_some()))
             {
                 terminal::before_reply();
                 let mode = if action == "/swarm" {

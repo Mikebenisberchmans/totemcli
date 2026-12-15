@@ -96,6 +96,8 @@ Use `/default` to save the mode with your current model setup. To start in revie
 
 Both modes reject stale inputs, failed checks and blocked reviews. If `/edit` skips a selected test or guard, the patch stays pending so you can run `/check pending`. One-shot `--edit` and `--solve` print proposals. The edit switch leaves desktop controls, MCP approvals and the restrictions on native workers unchanged.
 
+For a single proposal, try `/edit fix the add function, ask me first`. Phrases such as “preview only” are recognized locally. For reliable control across requests, set `/permissions ask` and save it with `/default`.
+
 ### Connect an API key
 
 1. Enter `/connect` and choose OpenAI, Anthropic, Google Gemini, OpenRouter or a custom OpenAI-compatible server. You can also go straight to `/connect openai`, `/connect anthropic`, `/connect gemini`, `/connect openrouter` or `/connect custom`.
@@ -226,6 +228,7 @@ You can choose who answers in plain English.
 | `switch back to codex and explain the test` | Selects Codex and sends the question in the same turn. |
 | `can we switch to claude?` | Switches locally and leaves the next prompt ready for Claude. |
 | `ask both Claude and Codex to review this file` | Sends the selected inputs to both workers for one turn. |
+| `have Codex and Claude work together to fix the add function` | With a file selected, Codex proposes the edit and Claude reviews it. TotemCLI runs configured checks and respects your write setting. |
 | `Have Claude and Codex been used in this chat?` | Keeps your current chat settings. Mentioning providers in a question does not assign them work. |
 | `talk to @builder` | Selects a configured agent or pool alias. Typing `@builder` alone also works. |
 
