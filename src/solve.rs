@@ -8,6 +8,7 @@ use crate::{
 };
 use anyhow::{Result, bail, ensure};
 use serde_json::json;
+mod function;
 mod handoff;
 pub(crate) use handoff::SavedReview;
 
@@ -138,6 +139,11 @@ impl Job<'_> {
                 "instruction":"Correct the issue against the original source only within the user's requirements."});
         }
         let first = if revision.is_some() { 2 } else { 1 };
+        let mut signature = if self.failure.is_some() && revision.is_none() {
+            function::signature(&self.files)
+        } else {
+            None
+        };
         let mut failed_files = None;
         for attempt in first..=2 {
             self.session.jobs.stage(
@@ -157,13 +163,18 @@ impl Job<'_> {
                     crate::native::describe(turn.model(model))
                 );
             }
+            let prompt = if signature.is_some() {
+                function::PROMPT
+            } else {
+                &system
+            };
             let answer = turn
                 .send(
                     self.session,
                     model,
                     agent,
                     vec![
-                        json!({"role":"system","content":system}),
+                        json!({"role":"system","content":prompt}),
                         json!({"role":"user","content":data.to_string()}),
                     ],
                     crate::provider::Output::Silent,
@@ -171,7 +182,11 @@ impl Job<'_> {
                 )
                 .await?;
             self.validate()?;
-            let diagnostic = match Proposal::new(&self.files, &answer) {
+            let proposal = match signature {
+                Some(header) => function::proposal(&self.files, header, &answer),
+                None => Proposal::new(&self.files, &answer),
+            };
+            let diagnostic = match proposal {
                 Ok(mut proposal) => {
                     proposal.baseline_passed = baseline_passed;
                     if let Some((prior, _)) = revision {
@@ -254,6 +269,17 @@ impl Job<'_> {
                     Rejected(format!("{name} exhausted both attempts. {diagnostic}")).into(),
                 );
             }
+            if let Some(header) = signature
+                && failed_files.is_some()
+            {
+                // Give the second attempt a fresh start. Retain the task,
+                // decisions and public checks, without either failing body.
+                data["file"]["text"] = json!(format!("{header}\n    ...\n"));
+                data["retry"] = json!({"diagnostic":diagnostic,
+                    "instruction":"Your first solution failed. Write a different edit. Derive the algorithm from the requirements."});
+                continue;
+            }
+            signature = None;
             let instruction = if failed_files.is_some() {
                 "The previous change failed a visible check. Trace the expected result for each example. Fix the logic with a different edit against the original source."
             } else {

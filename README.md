@@ -354,6 +354,8 @@ If the check imports a local helper, use `/with helpers.py` after `/test`. You c
 3. Each attempt uses a fresh temporary copy. TotemCLI checks whether the source or test inputs changed after routing and before retrying. Only a passing proposal appears for review. Inspect the change for correctness beyond the supplied tests.
 4. Answer `yes` to write or `no` to drop the proposal. You can also use `/apply` or `/discard`. TotemCLI rechecks the source, test and supporting files for changes before writing. Resolve a pending change before switching files. Switching to a different file clears the current checks.
 
+For a failing Python file up to 1 KiB with one simple function, the worker can return just the function. TotemCLI keeps the original signature and checks the new body. If a visible test fails, the retry gets the signature, requirements and public checks without either failing implementation. A malformed reply falls back to an exact edit against the full file. Other files keep the usual edit format.
+
 **Check scope.** The verifier uses macOS `sandbox-exec` with a clean environment, restricted file access, network disabled, a 30-second deadline and a 64 KiB limit per output stream. Use trusted projects and toolchains. The verifier runs proposed code, so review changes carefully.
 
 | Entry point | What runs |

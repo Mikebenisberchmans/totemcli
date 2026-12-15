@@ -421,6 +421,19 @@ impl Proposal {
                 .context("Expected an edits array with file, before and after")?
                 .edits
         };
+        Self::from_edits(files, edits)
+    }
+
+    pub fn replace_file(file: &Source, after: String) -> Result<Self> {
+        let edit = Edit {
+            file: None,
+            before: file.text.clone(),
+            after,
+        };
+        Self::from_edits(std::slice::from_ref(file), vec![edit])
+    }
+
+    fn from_edits(files: &[Source], edits: Vec<Edit>) -> Result<Self> {
         ensure!(
             !edits.is_empty() && edits.len() <= files.len(),
             "Supply one edit per changed file"

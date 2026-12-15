@@ -95,6 +95,10 @@ class Endpoint(BaseHTTPRequestHandler):
                 json.dumps({"choices": [{"message": {"content": json.dumps(answer)}}]})
             )
             return
+        if hasattr(self.server, "answers"):
+            result = self.server.answers.pop(0)
+            self.reply(json.dumps({"choices": [{"message": {"content": result}}]}))
+            return
         if hasattr(self.server, "edits"):
             result = json.dumps({"edits": self.server.edits.pop(0)})
             self.reply(json.dumps({"choices": [{"message": {"content": result}}]}))
@@ -2330,6 +2334,57 @@ time.sleep(12)
         self.env["TOTEMCODE_BASE_URL"] += "/different"
         self.run_cli("--resume", "memory", "private", success=False)
         self.assertEqual(len(self.server.calls), 3)
+
+    @unittest.skipUnless(sys.platform == "darwin", "macOS verifier")
+    def test_function_retry_keeps_the_contract_and_discards_failed_bodies(self):
+        original = "def add(left,right):\n    return left - right\n"
+        source = self.root / "maths.py"
+        source.write_text(original)
+        (self.root / "checks.py").write_text("from maths import add\nassert add(2,3)==5\n")
+        (self.root / "private.py").write_text("from maths import add\nassert add(31,13)==44\n")
+        flags = ["--solve", "--file", source.name, "--test", "checks.py",
+                 "--guard", "private.py", "--goal", "keep argument names"]
+        self.server.answers = [
+            "def add(left, right):\n    return left * right",
+            "def add(left, right):\n    return left + right",
+        ]
+        output = self.run_cli(*flags, "fix addition")
+        self.assertIn("+    return left + right", output)
+        self.assertEqual(source.read_text(), original)
+        first, second = [json.loads(body["messages"][-1]["content"]) for _, body in self.server.calls]
+        self.assertEqual(first["file"]["text"], original)
+        self.assertEqual(second["file"]["text"], "def add(left,right):\n    ...\n")
+        self.assertEqual(first["checks"], second["checks"])
+        self.assertEqual(first["task"], second["task"])
+        self.assertIn("keep argument names", str(second))
+        self.assertIn("AssertionError", second["retry"]["diagnostic"])
+        self.assertNotIn("left * right", str(second))
+        self.assertNotIn("left - right", str(second))
+        self.assertNotIn("private.py", str(self.server.calls))
+        self.assertNotIn("31,13", str(self.server.calls))
+
+        self.server.calls.clear()
+        self.server.answers = ["def add(left, right):\n    return 5"]
+        self.run_cli(*flags, "fix addition", success=False)
+        self.assertEqual(len(self.server.calls), 1)
+        self.assertEqual(source.read_text(), original)
+        self.assertNotIn("31,13", str(self.server.calls))
+
+    @unittest.skipUnless(sys.platform == "darwin", "macOS verifier")
+    def test_invalid_function_reply_recovers_with_exact_edit(self):
+        original = "def add(left,right):\n    return left - right\n"
+        (self.root / "maths.py").write_text(original)
+        (self.root / "checks.py").write_text("from maths import add\nassert add(2,3)==5\n")
+        self.server.answers = [
+            "def add(left, right):\n    return left + right\nextra = 1",
+            json.dumps({"before": "left - right", "after": "left + right"}),
+        ]
+        output = self.run_cli("--solve", "--file", "maths.py", "--test", "checks.py", "fix")
+        self.assertNotIn("extra", output)
+        self.assertIn("+    return left + right", output)
+        system, user = self.server.calls[1][1]["messages"]
+        self.assertIn("before and after", system["content"])
+        self.assertEqual(json.loads(user["content"])["file"]["text"], original)
 
     @unittest.skipUnless(sys.platform == "darwin", "macOS verifier")
     def test_equivalent_failed_edits_are_only_checked_once(self):
