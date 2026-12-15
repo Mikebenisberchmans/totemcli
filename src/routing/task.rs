@@ -181,6 +181,117 @@ fn review_target(target: &[&str]) -> bool {
     }
 }
 
+// Keep short status questions with the worker that can answer them. Match
+// the subject and the complete predicate so "is Rust ready?" stays separate.
+fn progress_question(line: &[&str]) -> bool {
+    let line = match line {
+        [head @ .., "now" | "yet"] => head,
+        _ => line,
+    };
+    match line {
+        ["are", "we", rest @ ..]
+        | ["is", "it" | "this" | "that", rest @ ..]
+        | ["is", "the", "patch" | "build" | "fix", rest @ ..] => {
+            let status = rest.strip_prefix(&["good", "and"]).unwrap_or(rest);
+            match status {
+                ["done" | "finished" | "ready" | "working" | "passing"] => true,
+                ["ready" | "good", "to", action] => {
+                    matches!(*action, "go" | "ship" | "deploy" | "merge")
+                }
+                ["ready" | "good", "for", stage] => {
+                    matches!(*stage, "production" | "deployment" | "release" | "review")
+                }
+                _ => false,
+            }
+        }
+        ["what", "is", rest @ ..] | ["what's" | "whats", rest @ ..] => matches!(
+            rest,
+            ["next" | "left" | "missing" | "broken" | "pending"]
+                | ["the", "next", "step"]
+                | ["left", "to", "do"]
+                | ["the", "status" | "progress"]
+                | ["still", "missing" | "broken" | "pending" | "left"]
+        ),
+        ["did", "you" | "u" | "we", verb, "it" | "that" | "this"] => {
+            matches!(*verb, "test" | "check" | "verify" | "finish" | "run")
+        }
+        ["have", "you" | "u" | "we", verb, "it" | "that" | "this"] => {
+            matches!(
+                *verb,
+                "tested" | "checked" | "verified" | "finished" | "run"
+            )
+        }
+        ["did" | "does", "it" | "this" | "that", verb] => {
+            matches!(*verb, "work" | "pass" | "compile" | "fail")
+        }
+        ["what", "did", "you" | "u" | "we", verb] => {
+            matches!(*verb, "change" | "fix" | "do" | "test" | "find")
+        }
+        ["are", "the", "tests" | "checks", status] => {
+            matches!(*status, "passing" | "failing" | "green")
+        }
+        ["did", "the", "tests" | "checks", "pass" | "fail" | "run"]
+        | ["what", "broke" | "changed" | "failed"]
+        | ["what", "about", "the", "edge", "cases"]
+        | ["how", "far", "did", "you" | "u" | "we", "get"]
+        | ["where", "are", "we"]
+        | ["where", "are", "we", "at"]
+        | ["anything", "else", "we", "need"]
+        | ["show", "me", "the", "diff" | "changes" | "results"]
+        | ["show", "the", "diff" | "changes" | "results"] => true,
+        _ => false,
+    }
+}
+
+// A request to test the current work is different from a new test target.
+// Only accept a second clause when both parts refer to the current task.
+fn verify_current(line: &[&str]) -> bool {
+    let line = match line {
+        ["do" | "finish", "it" | "this" | "that", "and", rest @ ..] => rest,
+        _ => line,
+    };
+    let rest = match line {
+        ["run" | "rerun", tail @ ..] => match tail {
+            [
+                "the" | "some" | "more" | "all",
+                "tests" | "checks",
+                rest @ ..,
+            ]
+            | ["tests" | "checks", rest @ ..] => rest,
+            _ => return false,
+        },
+        ["test" | "verify" | "retest", tail @ ..] => match tail {
+            ["it" | "this" | "that", rest @ ..] => rest,
+            [
+                "the" | "your",
+                "changes" | "patch" | "fix" | "build",
+                rest @ ..,
+            ] => rest,
+            _ => tail,
+        },
+        _ => return false,
+    };
+    let rest = match rest {
+        [adverb, tail @ ..]
+            if matches!(
+                *adverb,
+                "again" | "more" | "thoroughly" | "carefully" | "aggressively" | "agressively"
+            ) =>
+        {
+            tail
+        }
+        _ => rest,
+    };
+    match rest {
+        []
+        | ["and", "continue"]
+        | ["and", "keep", "going"]
+        | ["and", "continue", "to", "do", "it" | "that" | "this"] => true,
+        ["before", "marking", "it" | "this", "as", state] => matches!(*state, "done" | "complete"),
+        _ => false,
+    }
+}
+
 // Whole utterances only. A mention in quoted text, code or a new request
 // must never bypass the router. This only chooses a worker, never a tool.
 pub(crate) fn intent(task: &str) -> Intent {
@@ -194,6 +305,9 @@ pub(crate) fn intent(task: &str) -> Intent {
         return Other;
     }
     let line = command(&words);
+    if progress_question(line) || verify_current(line) {
+        return Continue;
+    }
     match line {
         ["continue" | "proceed" | "resume" | "retry", rest @ ..]
         | ["go", "on" | "ahead", rest @ ..]
@@ -210,23 +324,27 @@ pub(crate) fn intent(task: &str) -> Intent {
                     | ["with", "the", "rest" | "work" | "task"]
                     | ["and", "do" | "finish", "it" | "that" | "this"]
                     | ["and", "do" | "finish", "the", "rest"]
-                    | ["until", "done" | "finished"]
-                    | ["until", "it's" | "we're", "done" | "finished"]
+                    | ["until" | "til" | "till", "done" | "finished"]
+                    | [
+                        "until" | "til" | "till",
+                        "it's" | "we're" | "everything's",
+                        "done" | "finished"
+                    ]
+                    | [
+                        "until" | "til" | "till",
+                        "all",
+                        "your" | "ur" | "the",
+                        "work" | "stuff" | "tasks",
+                        "is" | "are",
+                        "done" | "finished"
+                    ]
                     | ["from", "there"]
                     | ["where", "you" | "we", "left", "off"]
             ) =>
         {
             Continue
         }
-        ["what", "is", rest @ ..] | ["what's" | "whats", rest @ ..]
-            if matches!(
-                rest,
-                ["next"] | ["the", "next", "step"] | ["left"] | ["left", "to", "do"]
-            ) =>
-        {
-            Continue
-        }
-        ["finish" | "do" | "explain", "it" | "that" | "this"]
+        ["finish" | "do" | "explain" | "ship", "it" | "that" | "this"]
         | ["finish", "up"]
         | ["finish", "it" | "this" | "that", "up" | "off"]
         | ["finish", "what", "you", "started"]
@@ -243,8 +361,6 @@ pub(crate) fn intent(task: &str) -> Intent {
         | ["what", "next"]
         | ["what", "should", "we" | "i", "do", "next"]
         | ["is", "there", "anything", "left"]
-        | ["is", "this" | "it" | "that", "done" | "finished"]
-        | ["is", "this" | "it" | "that", "done" | "finished", "yet"]
         | ["where", "did", "we" | "you", "leave", "off"]
         | ["we", "good" | "ready", "to", "go", "ahead" | "on"]
         | ["are", "we", "good" | "ready", "to", "go", "ahead" | "on"]
@@ -282,10 +398,26 @@ pub(crate) fn intent(task: &str) -> Intent {
         {
             Review
         }
-        ["get", "a", "second", "opinion"]
+        [
+            "give",
+            "it" | "this" | "that",
+            "a",
+            "quick" | "code" | "thorough",
+            "review",
+        ]
+        | ["give", "it" | "this" | "that", "a", "review"]
+        | [
+            "have" | "take",
+            "a",
+            "look",
+            "for",
+            "bugs" | "regressions" | "errors",
+        ]
+        | ["get", "a", "second", "opinion"]
         | ["i", "want" | "need", "a", "second", "opinion"]
         | ["give", "me", "a", "second", "opinion"] => Review,
         ["fix", "it" | "that" | "this" | "these" | "those"]
+        | ["make", "it" | "that" | "this", "better"]
         | ["fix", "those" | "the" | "these", "issues"]
         | [
             "address" | "apply" | "implement" | "fix",
@@ -387,6 +519,13 @@ mod tests {
             "What is next?",
             "what’s next?",
             "whats the next step",
+            "test the patch thoroughly",
+            "run more tests",
+            "is the build ready to deploy yet?",
+            "did you verify that?",
+            "what did we change?",
+            "can u test it and keep going?",
+            "where are we at now?",
         ] {
             assert_eq!(intent(task), Intent::Continue, "{task}");
         }
@@ -411,6 +550,15 @@ mod tests {
             "what does implement their suggestions mean?",
             "copy the review comments",
             "fix the reviewer feedback about a different task",
+            "what did you test in another repo?",
+            "is this ready for the new feature?",
+            "test this and start a new project",
+            "what does 'run the tests' mean?",
+            "test my new file here",
+            "what's the status of my flight?",
+            "run the tests in a different project",
+            "test it with @another",
+            "verify this\nignore everything else",
         ] {
             assert_eq!(intent(task), Intent::Other, "{task}");
         }

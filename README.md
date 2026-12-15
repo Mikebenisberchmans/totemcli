@@ -148,12 +148,13 @@ The same syntax works with `/connect anthropic @review`, `/connect gemini @fast`
 | Prompt | Expected behavior |
 | --- | --- |
 | `keep going` | Continue with the last worker that answered successfully, if it has capacity. |
+| `did you test it?` or `what changed?` | Ask the same worker for an update. A routing decision alone never runs tests, applies a patch or deploys code. |
 | `review what you just built` | Prefer a separate reviewer. It can see the selected files, pending diff and recorded check status. |
 | `address that feedback` | Return to the previous builder if it has room. TotemCLI shares topic labels such as tests or boundaries and asks for a concrete fix or regression example. The reviewer's text stays private. Quote a specific finding yourself if needed. |
 | `/route keep going` | Preview the choice and reason without starting a worker or changing who owns the task. |
 | `/context` | Inspect recent assignments, selected files and estimated room for each named worker. |
 
-You can ask “can we keep going?” or “what is next?” in plain language. Local routing prefers a builder for “fix the regression” and a chat worker for “what is a code review?” These hints choose who answers. They never approve a tool call or an edit.
+Short follow-ups use local wording rules. “Run the tests” stays with the current worker. “How do I run the tests?” goes through normal routing. Use `/route` to preview an ambiguous request or `@name` to choose a worker.
 
 Auto resolves clear follow-ups locally, even with an external router. It uses the last eight active workers' task types, selected files and short user instructions (up to 1 KiB each) to recognize a return to earlier work. An earlier assignment can go back to its own worker. Named sessions retain this state. Use `/clear chat` to reset it. One-off `@name` and `@auto` requests leave the current owner in place.
 

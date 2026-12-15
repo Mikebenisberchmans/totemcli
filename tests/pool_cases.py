@@ -179,10 +179,13 @@ class PoolTests:
         ask("Implement the checkout retry logic")
         self.server.choice = {"agentId": "fast", "abstained": False}
         ask("@fast unrelated one-off")
-        for follow in ["keep going", "ok, can u continue?", "do that", "go on"]:
+        followups = ["keep going", "ok, can u continue?", "do that", "go on",
+                     "did u test it?", "run the tests", "what changed?", "is this ready yet?"]
+        for follow in followups:
             self.assertIn("@builder", ask("/route " + follow))
             self.assertIn("reply from second", ask(follow))
-        self.assertEqual((len(self.server.calls), len(builder.calls), len(fast.calls)), (1, 5, 1))
+        self.assertEqual((len(self.server.calls), len(builder.calls), len(fast.calls)),
+                         (1, 1 + len(followups), 1))
         self.assertIn("reply from second", str(builder.calls[-1]))
         self.assertNotIn("unrelated one-off", str(builder.calls))
         self.assertNotIn("keep going", ask("/memory"))
@@ -206,6 +209,8 @@ class PoolTests:
         self.assertIn("left + right", data["proposed_change"])
         self.assertIn("implement correct addition", str(data))
         self.assertIn("reply from reviewer", ask("keep going"))
+        self.assertIn("reply from reviewer", ask("what's still missing?"))
+        self.assertIn("@builder", ask("/route make it better"))
         builder.answer = ""
         self.assertIn("reply from second", ask("address that feedback"))
         self.assertNotIn("reply from reviewer", str(builder.calls))
@@ -215,6 +220,7 @@ class PoolTests:
         self.assertNotIn("PRIVATE-NOTE", str(builder.calls))
         self.assertNotIn("@fast", str(builder.calls))
         self.assertNotIn("review_topics", str(review.calls))
+        self.assertIn("reply from second", ask("ship it"))
         self.assertFalse(fast.calls)
         self.assertEqual(self.file.read_text(), self.original)
         self.quit(m, p)
@@ -331,12 +337,17 @@ class PoolTests:
         for role, phrases in [
             ("builder", ["yup, keep going", "can we continue?", "finish this off",
                          "pick up where we left off", "add tests for the API",
-                         "fix the regression", "implement the review comments"]),
+                         "fix the regression", "implement the review comments",
+                         "test it", "please test thoroughly", "what did u change?",
+                         "does it pass now?", "are we ready to ship?", "show me the diff"]),
             ("review", ["check your work", "please double-check the diff",
-                        "can you take a second look at that?"]),
+                        "can you take a second look at that?", "give it a quick review",
+                        "have a look for regressions"]),
             ("fast", ["What is a code review?", "don't build anything", "do not review it",
                       "does git checkout accept a branch?", "new question about invoices",
-                      "What does the word build mean?", "translate 'fix it' to German"]),
+                      "What does the word build mean?", "translate 'fix it' to German",
+                      "how do I run the tests?", "don't test this", "what does ship it mean?",
+                      "is Python ready for production?", "what's the status of the train?"]),
         ]:
             for phrase in phrases:
                 with self.subTest(phrase=phrase):
