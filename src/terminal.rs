@@ -891,7 +891,7 @@ fn edit_answer(line: &str, just_asked: bool) -> Option<&'static str> {
 pub async fn run(session: Session, warning: Option<String>) -> Result<()> {
     #[cfg(unix)]
     {
-        use rustix::termios::{OptionalActions, tcgetattr, tcsetattr};
+        use nix::sys::termios::{SetArg, tcgetattr, tcsetattr};
         // Readline waits synchronously. Keep signal delivery live while it owns
         // the terminal, and let async turns drop their worker and temp guards.
         let tty = tcgetattr(std::io::stdin())?;
@@ -903,7 +903,7 @@ pub async fn run(session: Session, warning: Option<String>) -> Result<()> {
                     // An active turn unwinds normally. A blocked input prompt cannot
                     // poll the receiver, so restore its original terminal explicitly.
                     std::thread::sleep(Duration::from_millis(200));
-                    let _ = tcsetattr(std::io::stdin(), OptionalActions::Now, &tty);
+                    let _ = tcsetattr(std::io::stdin(), SetArg::TCSANOW, &tty);
                     let _ =
                         rustix::io::write(std::io::stdout(), b"\x1b[?2004l\x1b[?2026l\x1b[?25h");
                     std::process::exit(1);

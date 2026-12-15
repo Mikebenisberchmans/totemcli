@@ -3,8 +3,8 @@
 //! alternate screen or scroll margins, so long answers stay in scrollback.
 use super::composer::Permissions;
 use crate::jobs::Jobs;
-use rustix::termios::{
-    InputModes, LocalModes, OptionalActions, SpecialCodeIndex, Termios, tcgetattr, tcsetattr,
+use nix::sys::termios::{
+    InputFlags, LocalFlags, SetArg, SpecialCharacterIndices, Termios, tcgetattr, tcsetattr,
 };
 use std::{
     cell::Cell,
@@ -210,7 +210,7 @@ impl Dock<'_> {
 impl Drop for Dock<'_> {
     fn drop(&mut self) {
         self.hide();
-        let _ = tcsetattr(io::stdin(), OptionalActions::Now, &self.original);
+        let _ = tcsetattr(io::stdin(), SetArg::TCSANOW, &self.original);
         let _ = io::stdout().write_all(b"\x1b[?2004l\x1b[?2026l");
         let _ = io::stdout().flush();
         if !self.draft.line.is_empty() {
@@ -234,12 +234,12 @@ pub(super) async fn during<T>(
     };
     let mut typing = original.clone();
     typing
-        .local_modes
-        .remove(LocalModes::ICANON | LocalModes::ECHO | LocalModes::IEXTEN);
-    typing.input_modes.remove(InputModes::IXON);
-    typing.special_codes[SpecialCodeIndex::VMIN] = 1;
-    typing.special_codes[SpecialCodeIndex::VTIME] = 0;
-    if tcsetattr(io::stdin(), OptionalActions::Now, &typing).is_err() {
+        .local_flags
+        .remove(LocalFlags::ICANON | LocalFlags::ECHO | LocalFlags::IEXTEN);
+    typing.input_flags.remove(InputFlags::IXON);
+    typing.control_chars[SpecialCharacterIndices::VMIN as usize] = 1;
+    typing.control_chars[SpecialCharacterIndices::VTIME as usize] = 0;
+    if tcsetattr(io::stdin(), SetArg::TCSANOW, &typing).is_err() {
         return work.await;
     }
     tokio::pin!(work);

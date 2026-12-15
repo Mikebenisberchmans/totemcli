@@ -3,6 +3,7 @@
 set -eu
 package=$(cd "$(dirname "$1")" && pwd)/$(basename "$1")
 version=$(node -p 'require(process.argv[1]).version' "$(pwd)/npm/package.json")
+suite="$(pwd)/tests/terminal.py"
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 cd "$work"
@@ -16,3 +17,7 @@ done
 npm install --no-audit --no-fund "$package"
 test "$(npx --offline totemcli --version)" = "totemcli $version"
 npx --offline totemcli --help | grep -q '/memory'
+# A working --version can still hide a broken terminal or lost interrupts.
+TC_TEST_CLI="$work/global install/bin/totem" python3 -B "$suite" \
+    Terminal.test_ctrl_c_interrupt_then_exit \
+    Terminal.test_double_ctrl_c_quits_with_empty_or_nonempty_draft

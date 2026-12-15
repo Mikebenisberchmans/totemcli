@@ -26,20 +26,20 @@ fn prompt(label: &str) -> Result<String> {
 // send the remainder as a chat message. Restore terminal modes on every exit.
 #[cfg(unix)]
 fn read_key() -> Result<Secret> {
-    use rustix::termios::{OptionalActions, Termios, tcgetattr, tcsetattr};
+    use nix::sys::termios::{SetArg, Termios, cfmakeraw, tcgetattr, tcsetattr};
     use std::io::{Write, stdin, stdout};
 
     struct Restore(Termios);
     impl Drop for Restore {
         fn drop(&mut self) {
-            let _ = tcsetattr(stdin(), OptionalActions::Flush, &self.0);
+            let _ = tcsetattr(stdin(), SetArg::TCSAFLUSH, &self.0);
             let _ = writeln!(stdout(), "\x1b[?2004l");
         }
     }
     let original = tcgetattr(stdin())?;
     let mut raw = original.clone();
-    raw.make_raw();
-    tcsetattr(stdin(), OptionalActions::Now, &raw)?;
+    cfmakeraw(&mut raw);
+    tcsetattr(stdin(), SetArg::TCSANOW, &raw)?;
     let _restore = Restore(original);
     print!("\x1b[?2004h  API key (hidden)  › ");
     stdout().flush()?;

@@ -1278,6 +1278,7 @@ dependencies = [
  "futures-util",
  "getrandom 0.4.3",
  "memchr",
+ "nix",
  "reqwest",
  "rustix",
  "rustyline",

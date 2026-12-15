@@ -26,7 +26,8 @@ from pool_cases import PoolTests
 from preferences import Preferences
 
 
-CLI = (
+# Preserve the launcher symlink when testing an installed npm package.
+CLI = Path(os.environ["TC_TEST_CLI"]).absolute() if "TC_TEST_CLI" in os.environ else (
     Path(__file__).resolve().parents[1]
     / "target"
     / ("release" if os.environ.get("TC_BUILD") == "release" else "debug")
@@ -4203,9 +4204,12 @@ else:
         self.server.api_checks = []
         master, proc, prompt = self.interactive()
         prompt()
+        editing = termios.tcgetattr(master)
         self.enter_endpoint(master)
+        self.assertFalse(termios.tcgetattr(master)[3] & (termios.ECHO | termios.ICANON | termios.ISIG))
         os.write(master, b"test-only-connection\x03")
         self.assertNotIn("test-only-connection", prompt(wait_for="cancelled"))
+        self.assertEqual(termios.tcgetattr(master), editing)
         self.assertFalse(self.server.calls)
         self.wizard(master, b"/connect custom\r", "API root including")
         os.write(master, b"http://example.com/v1\r")
@@ -4336,6 +4340,8 @@ else:
         stopped = prompt(wait_for="Interrupted locally")
         self.assertIn("again within 2s", stopped)
         self.quit(master, proc, b"\x03")
+        flags = termios.tcgetattr(master)[3]
+        self.assertTrue(flags & termios.ECHO and flags & termios.ICANON and flags & termios.ISIG)
 
     def test_double_ctrl_c_quits_with_empty_or_nonempty_draft(self):
         for line in [b"", b"partly typed"]:

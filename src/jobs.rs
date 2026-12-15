@@ -573,15 +573,16 @@ pub fn asks_review(line: &str) -> bool {
 // Canonical terminal input supplies a full line with normal backspace and SIGINT.
 #[cfg(unix)]
 pub(crate) fn input() -> Option<tokio::io::unix::AsyncFd<std::os::fd::OwnedFd>> {
+    use nix::sys::termios::{LocalFlags, tcgetattr};
     use rustix::{
         fs::{Mode, OFlags, open},
-        termios::{LocalModes, tcgetattr, ttyname},
+        termios::ttyname,
     };
     let stdin = std::io::stdin();
     if !tcgetattr(&stdin)
         .ok()?
-        .local_modes
-        .contains(LocalModes::ICANON)
+        .local_flags
+        .contains(LocalFlags::ICANON)
     {
         return None;
     }
