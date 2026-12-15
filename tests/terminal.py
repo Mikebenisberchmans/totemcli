@@ -347,7 +347,10 @@ class Terminal(Preferences, PoolTests, McpTests, unittest.TestCase):
                      "I want to approve it before you write", "without making any changes",
                      "only show me the patch", "show me the diff before you apply it",
                      "preview the changes first", "please ask permission first",
-                     "for review only", "draft only", "without touching the code"):
+                     "for review only", "draft only", "without touching the code",
+                     "do not overwrite my file", "never replace the original", "no file updates",
+                     "don't do it yet", "please do not alter my code", "keep my files intact",
+                     "show me a preview and wait", "I only want a diff", "just review the change"):
             self.assertIn("Apply this change?", ask("/edit fix addition, " + stop), stop)
             self.assertEqual(self.file.read_text(), self.original, stop)
             ask("n")
@@ -406,6 +409,25 @@ class Terminal(Preferences, PoolTests, McpTests, unittest.TestCase):
         self.assertIn("Applied", ask("yes"))
         self.assertIn("left + right", self.file.read_text())
         self.assertEqual(len(self.server.calls), 1)
+        self.quit(m, p)
+
+    def test_reenabling_auto_only_applies_to_new_requests(self):
+        del self.env["TOTEMCLI_PERMISSIONS"]
+        self.env.pop("NO_COLOR")
+        self.env["TOTEMCLI_MOTION"] = "off"
+        self.server.hold_edit = True
+        m, p, ask = self.interactive("--file", "add.rs", columns=80)
+        self.assertIn("Auto edits", ask())
+        self.wizard(m, b"/edit fix addition\r", "Draft a follow-up")
+        self.assertTrue(self.server.waiting.wait(3))
+        self.wizard(m, b"\x1b[Z", "Ask first")
+        self.wizard(m, b"\x1b[Z", "Auto edits")
+        self.server.release.set()
+        self.assertIn("Apply this change?", ask(wait_for="Apply this change?"))
+        self.assertEqual(self.file.read_text(), self.original)
+        ask("n")
+        self.assertIn("Applied", ask("/edit fix addition"))
+        self.assertIn("left + right", self.file.read_text())
         self.quit(m, p)
 
     def test_permissions_menu_saved_default_and_pasted_commands(self):
@@ -496,7 +518,9 @@ class Terminal(Preferences, PoolTests, McpTests, unittest.TestCase):
                     "fix maths.py in parallel", "fix the add function but don't change files",
                     "fix maths.py, but leave my files alone", "fix maths.py but ask me first",
                     "fix maths.py, show me a diff first", "fix maths.py but wait for my approval",
-                    "fix maths.py, dry run", "fix maths.py, let me review the changes first")
+                    "fix maths.py, dry run", "fix maths.py, let me review the changes first",
+                    "fix maths.py, just give me the diff", "fix maths.py but leave maths.py alone",
+                    "fix maths.py, don't overwrite the original")
         for request in requests:
             out = ask("have Codex and Claude work together to " + request)
             self.assertNotIn("Applied", out)

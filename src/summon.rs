@@ -148,6 +148,28 @@ fn edit_verb(text: &str) -> bool {
     )
 }
 
+// Only match the object of the request. “Just fix the diff viewer” is an edit.
+fn preview_request(tail: &[&str]) -> bool {
+    const LEAD_IN: &[&str] = &[
+        "want", "need", "give", "send", "return", "provide", "output", "me", "a", "an", "the",
+    ];
+    const OUTPUTS: &[&str] = &[
+        "diff",
+        "preview",
+        "plan",
+        "draft",
+        "proposal",
+        "review",
+        "explanation",
+        "suggestion",
+        "suggestions",
+    ];
+    tail.iter()
+        .take(5)
+        .find(|w| !LEAD_IN.contains(w))
+        .is_some_and(|w| OUTPUTS.contains(w))
+}
+
 pub(crate) fn declines_edit(text: &str) -> bool {
     // Use the same whole-word check at dispatch and just before writing.
     // Keep the entire request: a condition can come after a long task.
@@ -157,7 +179,8 @@ pub(crate) fn declines_edit(text: &str) -> bool {
         .map(|word| word.trim_matches(['\'', '’']))
         .filter(|word| !word.is_empty())
         .map(|word| match word {
-            "don't" | "don’t" | "dont" => "not",
+            "dont" => "not",
+            w if w.ends_with("n't") || w.ends_with("n’t") => "not",
             _ => word,
         })
         .collect();
@@ -169,14 +192,25 @@ pub(crate) fn declines_edit(text: &str) -> bool {
         match rest {
             ["keep" | "leave", ..] => keep = true,
             [
-                "file" | "files" | "code" | "disk" | "repo" | "workspace" | "it",
+                "file" | "files" | "code" | "disk" | "repo" | "workspace" | "original" | "source"
+                | "it",
                 ..,
             ] => target = true,
-            ["unchanged" | "untouched" | "alone", ..] | ["as", "is", ..] => unchanged = true,
+            ["unchanged" | "untouched" | "alone" | "intact", ..] | ["as", "is", ..] => {
+                unchanged = true
+            }
             // Negation may include qualifiers, as in "don't make any file changes".
             ["no", "code" | "files" | "implementation", ..]
-            | ["never" | "not", "run" | "actually" | "yet", ..] => return true,
-            ["no" | "never" | "not" | "without" | "avoid", tail @ ..] => {
+            | ["never" | "not", "run" | "actually" | "yet", ..]
+            | [
+                "never" | "not",
+                "do",
+                "it" | "that" | "this" | "anything",
+                ..,
+            ]
+            | ["nothing", "yet" | "until" | "for", ..] => return true,
+            ["no" | "never" | "not" | "without" | "avoid", tail @ ..]
+            | ["make" | "with", "zero", tail @ ..] => {
                 const ACTIONS: &[&str] = &[
                     "apply",
                     "applying",
@@ -193,13 +227,24 @@ pub(crate) fn declines_edit(text: &str) -> bool {
                     "write",
                     "writes",
                     "writing",
+                    "overwrite",
+                    "overwriting",
+                    "replace",
+                    "replacing",
+                    "alter",
+                    "altering",
+                    "alterations",
+                    "delete",
+                    "deleting",
                     "modify",
                     "modifying",
                     "modifications",
                     "implement",
                     "update",
+                    "updates",
                     "updating",
                     "patch",
+                    "patches",
                     "permission",
                     "approval",
                 ];
@@ -217,7 +262,7 @@ pub(crate) fn declines_edit(text: &str) -> bool {
             ]
             | [
                 "just" | "only",
-                "explain" | "discuss" | "plan" | "show" | "preview" | "suggest" | "draft",
+                "explain" | "discuss" | "show" | "suggest" | "review",
                 ..,
             ]
             | ["just" | "only", "tell", "me", ..]
@@ -240,7 +285,12 @@ pub(crate) fn declines_edit(text: &str) -> bool {
             | ["i", "approve" | "confirm", ..]
             | ["until", "i" | "approved" | "confirmed", ..]
             | ["wait", "for", "my" | "me", ..]
-            | ["hold", "off", ..]
+            | [
+                "get" | "await",
+                "confirmation" | "approval" | "permission",
+                ..,
+            ]
+            | ["hold", "off" | "on", ..]
             | [
                 "before",
                 "applying" | "saving" | "writing" | "editing" | "changing" | "modifying",
@@ -252,20 +302,22 @@ pub(crate) fn declines_edit(text: &str) -> bool {
                 "write" | "apply" | "edit" | "change" | "save" | "make" | "modify",
                 ..,
             ] => return true,
+            // Restrict the deliverable: “just a preview”, “I only want the diff”.
+            ["just" | "only", tail @ ..] if preview_request(tail) => return true,
             [
                 "show" | "preview" | "review" | "propose" | "draft" | "diff" | "patch",
                 tail @ ..,
             ] if tail
                 .iter()
                 .take(7)
-                .any(|w| matches!(*w, "first" | "before")) =>
+                .any(|w| matches!(*w, "first" | "before" | "wait")) =>
             {
                 return true;
             }
             _ => {}
         }
     }
-    keep && target && unchanged
+    keep && unchanged && (target || crate::workspace::plan::source_names(text).next().is_some())
 }
 
 // Keep conversation, quoted examples and app tasks out of the edit path.
@@ -1109,6 +1161,15 @@ mod tests {
             "please wait until I confirm",
             "draft ONLY, let me review",
             "no on-disk modifications",
+            "don't do anything to my files",
+            "you shouldn’t overwrite the source",
+            "make zero changes to disk",
+            "I just need a preview",
+            "only a suggestion please",
+            "just give me the diff",
+            "only return a plan",
+            "leave maths.py alone",
+            "fix nothing yet",
         ] {
             assert!(declines_edit(line), "{line}");
         }
@@ -1121,6 +1182,11 @@ mod tests {
             "update the preview module",
             "refactor without making the parser slower",
             "fix the dry runner function",
+            "fix the zero changes counter",
+            "add support for an overwrite flag",
+            "update the draft preview",
+            "fix the diff viewer",
+            "just fix the diff viewer",
         ] {
             assert!(!declines_edit(line), "{line}");
         }

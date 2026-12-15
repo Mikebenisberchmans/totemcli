@@ -1407,10 +1407,11 @@ async fn conversation(mut session: Session, warning: Option<String>) -> Result<(
         let had_proposal = session.state.proposal.is_some();
         // A newly granted permission is never retroactive. In particular
         // /diff, /pick, a resumed review and model replies cannot authorize a write.
+        let auto_revision = permissions.auto_revision();
         let allow_edit = turn
             && !had_proposal
             && !session.state.review_paused()
-            && !permissions.ask()
+            && auto_revision.is_some()
             && !pasted;
         let outcome = {
             #[cfg(unix)]
@@ -1466,7 +1467,7 @@ async fn conversation(mut session: Session, warning: Option<String>) -> Result<(
         let switched = session.state.settings.ask_edits != permissions.ask();
         session.state.settings.ask_edits = permissions.ask();
         if allow_edit
-            && !permissions.ask()
+            && permissions.auto_revision() == auto_revision
             && matches!(outcome, Some(Ok(None)))
             && let Some(patch) = &session.state.proposal
             && !summon::declines_edit(line)

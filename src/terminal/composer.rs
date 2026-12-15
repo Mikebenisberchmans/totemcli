@@ -11,7 +11,7 @@ use std::{
     fmt::Write,
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, AtomicUsize, Ordering},
+        atomic::{AtomicUsize, Ordering},
     },
     time::{Duration, Instant},
 };
@@ -21,19 +21,28 @@ use unicode_width::UnicodeWidthStr;
 // The prompt and foreground worker read the same local switch. The model
 // never receives this control and cannot set it through its response.
 #[derive(Clone, Default)]
-pub(super) struct Permissions(Arc<AtomicBool>);
+pub(super) struct Permissions(Arc<AtomicUsize>);
 
 impl Permissions {
     pub fn set(&self, ask: bool) {
-        self.0.store(ask, Ordering::Relaxed);
+        if self.ask() != ask {
+            self.toggle();
+        }
     }
 
     pub fn ask(&self) -> bool {
-        self.0.load(Ordering::Relaxed)
+        self.auto_revision().is_none()
+    }
+
+    // Even revisions grant Auto. A round trip through Ask revokes the
+    // in-flight request even when Auto is on again by the time it finishes.
+    pub fn auto_revision(&self) -> Option<usize> {
+        let revision = self.0.load(Ordering::Relaxed);
+        revision.is_multiple_of(2).then_some(revision)
     }
 
     pub fn toggle(&self) {
-        self.0.fetch_xor(true, Ordering::Relaxed);
+        self.0.fetch_add(1, Ordering::Relaxed);
     }
 
     pub fn status(&self, model: &str, width: usize) -> String {
