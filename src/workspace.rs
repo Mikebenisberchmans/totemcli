@@ -507,6 +507,8 @@ impl Proposal {
         Source::validate_inputs(root, self.files().map(|f| &f.source).chain(&self.checked))
     }
 
+    pub const PASSED_CHECKS: &str = "TotemCLI ran the configured checks on this change in isolation. They passed. Test contents and coverage are not provided.";
+
     // Share a verdict only. Test files, paths and captured output stay local.
     pub fn check_status(&self, root: &Path, applied: bool) -> &'static str {
         if self.check_failed {
@@ -523,7 +525,7 @@ impl Proposal {
             self.validate_base(root).is_ok()
         };
         if current {
-            "TotemCLI ran the configured checks on this change in isolation. They passed. Test contents and coverage are not provided."
+            Self::PASSED_CHECKS
         } else {
             "Inputs changed. Earlier check results are stale."
         }

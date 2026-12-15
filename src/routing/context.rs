@@ -3,6 +3,12 @@ use super::{Intent, Work, intent, related_task};
 use crate::{Agent, Session, Source, State, provider::pool::Member};
 use serde::{Deserialize, Serialize};
 
+pub(crate) const HANDOFF: &str =
+    "Earlier messages are private. Use the supplied task and artifacts.";
+pub(crate) const FEEDBACK: &str = "The review topics imply no verdict. Independently inspect the change. Give a concrete correction or a regression case with input and expected result. Do not request private messages or tests. Ask only if a requirement is missing.";
+// Reserve the entire fixed vocabulary without consulting the reviewer's reply.
+const TOPICS_BYTES: usize = 128;
+
 // At most eight recently active workers, scoped to this chat. Repeated
 // follow-ups must not push out the original builder during a long review.
 // The mask refers to selected file slots. A fixed specialist outside the pool
@@ -30,18 +36,33 @@ impl State {
             .filter(|a| a.work == Work::Build)
     }
 
+    fn feedback_for(&self, task: &str, builder: &str) -> bool {
+        matches!(self.routes.last(), Some(reviewer)
+            if reviewer.work == Work::Review
+                && self.model.strip_prefix('@') == Some(reviewer.id.as_str()))
+            && self.review_builder().is_some_and(|a| a.id == builder)
+            && intent(task) == Intent::Revise
+            && task.split(|c: char| !c.is_alphabetic()).any(|s| {
+                matches!(
+                    s.to_ascii_lowercase().as_str(),
+                    "feedback" | "comments" | "suggestions" | "findings"
+                )
+            })
+    }
+
+    pub(super) fn handoff_tokens(&self, task: &str, recipient: &str) -> usize {
+        let bytes = if self.feedback_for(task, recipient) {
+            FEEDBACK.len() + TOPICS_BYTES
+        } else {
+            HANDOFF.len()
+        };
+        (bytes + r#","handoff":"""#.len()).div_ceil(3)
+    }
+
     // Only after the user explicitly asks to act on feedback, and only
     // after routing. A reply cannot choose a worker, a tool or a verdict.
     pub fn review_topics(&self, task: &str, builder: &str) -> Vec<&'static str> {
-        if !matches!(self.routes.last(), Some(reviewer)
-            if reviewer.work == Work::Review
-                && self.model.strip_prefix('@') == Some(reviewer.id.as_str()))
-            || self.review_builder().is_none_or(|a| a.id != builder)
-            || intent(task) != Intent::Revise
-            || !task
-                .split(|c: char| !c.is_alphabetic())
-                .any(|s| s.eq_ignore_ascii_case("feedback") || s.eq_ignore_ascii_case("comments"))
-        {
+        if !self.feedback_for(task, builder) {
             return Vec::new();
         }
         let mut topics = Vec::new();
@@ -56,7 +77,8 @@ impl State {
                 .filter(|s| (4..=13).contains(&s.len()))
             {
                 let label = match word.to_ascii_lowercase().as_str() {
-                    "test" | "tests" | "tested" | "coverage" | "assertions" => "tests",
+                    "test" | "tests" | "tested" | "untested" | "coverage" | "assertions"
+                    | "regression" => "tests",
                     "boundary" | "boundaries" | "threshold" | "edge" => "boundaries",
                     "validation" | "invalid" | "malformed" => "input validation",
                     "error" | "errors" | "exception" => "error handling",
@@ -69,6 +91,12 @@ impl State {
                 }
             }
         }
+        debug_assert!(
+            serde_json::json!({"review_topics": topics})
+                .to_string()
+                .len()
+                <= TOPICS_BYTES
+        );
         topics
     }
 
@@ -285,6 +313,14 @@ impl Session {
     pub(super) fn budget(&self, task: &str, scope: Scope) -> Budget {
         let state = &self.state;
         let mut bytes = encoded_len(task) + scope.bytes + 11;
+        if scope.ordinary
+            && !scope.writing
+            && !state.routes.is_empty()
+            && (state.proposal.is_some() || self.last_applied.is_some())
+        {
+            // Bound the longest verdict without rereading files for a preview.
+            bytes += crate::Proposal::PASSED_CHECKS.len() + r#","verification":"""#.len();
+        }
         if (scope.ordinary || state.pinned) && !state.goal.is_empty() {
             bytes += encoded_len(&state.goal) + 18;
         }

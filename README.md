@@ -147,7 +147,7 @@ The same syntax works with `/connect anthropic @review`, `/connect gemini @fast`
 | --- | --- |
 | `keep going` | Continue with the last worker that answered successfully, if it has capacity. |
 | `review what you just built` | Prefer a separate reviewer. It can see the selected files, pending diff and recorded check status. |
-| `address that feedback` | Prefer the preceding builder. It can see topic labels such as tests or boundaries from the last review. Include any specific finding it needs from the reviewer's private reply. |
+| `address that feedback` | Return to the previous builder if it has room. TotemCLI shares topic labels such as tests or boundaries and asks for a concrete fix or regression example. The reviewer's text stays private. Quote a specific finding yourself if needed. |
 | `/route keep going` | Preview the choice and reason without starting a worker or changing who owns the task. |
 | `/context` | Inspect recent assignments, selected files and estimated room for each named worker. |
 

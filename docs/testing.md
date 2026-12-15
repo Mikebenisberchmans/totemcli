@@ -60,6 +60,8 @@ For a manual test with no API calls, start a fresh terminal session with Codex a
 
 ## Connections, delegation and cancellation
 
+For Auto routing, run `TC_BUILD=release python3 tests/terminal.py -v -k test_auto_` after a release build. The feedback tests compare the preview with the worker that actually receives the request at several remaining token counts. They also check that the router and backup receive no reviewer text or topic labels.
+
 ```sh
 TC_BUILD=debug python3 tests/terminal.py -v -k connect -k summon -k ctrl_c -k slash -k mcp
 ```

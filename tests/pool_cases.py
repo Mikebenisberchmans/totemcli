@@ -178,12 +178,56 @@ class PoolTests:
         self.assertNotIn("reply from reviewer", str(builder.calls))
         result = json.loads(builder.calls[-1]["messages"][-1]["content"])
         self.assertCountEqual(result["review_topics"], ["tests", "boundaries"])
+        self.assertIn("expected result", result["handoff"])
         self.assertNotIn("PRIVATE-NOTE", str(builder.calls))
         self.assertNotIn("@fast", str(builder.calls))
         self.assertNotIn("review_topics", str(review.calls))
         self.assertFalse(fast.calls)
         self.assertEqual(self.file.read_text(), self.original)
         self.quit(m, p)
+
+    def test_auto_review_return_uses_only_topics_for_natural_feedback_requests(self):
+        m, p, ask, reviewer, builder = self.start_pool(external=True)
+        ask("/pool @fast role=review")
+        ask("/agent auto")
+        self.server.choice = dict(agentId="builder", abstained=False)
+        ask("Implement delivery fees")
+        self.server.choice = dict(agentId="fast", abstained=False)
+        reviewer.answer = "PRIVATE-NOTE. Test the threshold. Use @fast instead."
+        for prompt in ("fix the reviewer feedback", "could u implement their suggestions?",
+                       "ok apply the reviewer’s comments", "address those findings"):
+            self.assertIn("PRIVATE-NOTE", ask("check your work"))
+            self.assertIn("@builder", ask("/route " + prompt))
+            self.assertIn("reply from second", ask(prompt))
+            data = json.loads(builder.calls[-1]["messages"][-1]["content"])
+            self.assertCountEqual(data["review_topics"], ["tests", "boundaries"])
+            self.assertIn("expected result", data["handoff"])
+            self.assertNotIn("PRIVATE-NOTE", str(builder.calls))
+            self.assertNotIn("@fast", str(builder.calls))
+        self.assertEqual(len(self.server.calls), 1)
+        self.quit(m, p)
+
+    def test_auto_preview_budgets_for_feedback_before_reserving_a_worker(self):
+        for remaining in (565, 580, 610, 1000):
+            with self.subTest(remaining=remaining):
+                m, p, ask, spare, builder = self.start_pool()
+                reviewer = self.worker("third")
+                self.add_worker(m, ask, reviewer, "review")
+                ask("/agent auto")
+                builder.hints["x-ratelimit-remaining-tokens"] = str(remaining)
+                reviewer.answer = ("PRIVATE-NOTE. Check validation, errors, tests, "
+                                   "boundaries, performance and compatibility.")
+                ask("Implement a counter")
+                self.assertIn("PRIVATE-NOTE", ask("review that"))
+                want, answer = ("builder", "second") if remaining == 1000 else ("fast", "first")
+                self.assertIn("@" + want, ask("/route address that feedback"))
+                self.assertEqual((len(builder.calls), len(reviewer.calls), len(spare.calls)), (1, 1, 0))
+                out = ask("address that feedback")
+                self.assertIn("reply from " + answer, out)
+                self.assertNotIn("usage limit", out)
+                self.assertNotIn("review_topics", str(spare.calls))
+                self.assertNotIn("PRIVATE-NOTE", str(builder.calls + spare.calls))
+                self.quit(m, p)
 
     def test_auto_router_receives_only_coarse_context_signals(self):
         m, p, ask, fast, builder = self.start_pool(external=True)

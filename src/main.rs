@@ -1275,12 +1275,12 @@ impl Session {
                 data["verification"] = patch.check_status(&self.root, true).into();
             }
             if !conversational && private_history.is_empty() {
-                data["handoff"] = "Previous worker's messages omitted. Use the supplied artifacts. If required code or feedback is missing, say so.".into();
+                data["handoff"] = routing::HANDOFF.into();
                 if let Some(a) = agent.filter(|_| pooled_chat) {
                     let topics = self.state.review_topics(task, &a.id);
                     if !topics.is_empty() {
                         data["review_topics"] = json!(topics);
-                        data["handoff"] = "The reviewer mentioned these topics. Their message is private. These labels imply no verdict. Independently check the supplied change against these topics and ask for any missing specifics.".into();
+                        data["handoff"] = routing::FEEDBACK.into();
                     }
                 }
             }

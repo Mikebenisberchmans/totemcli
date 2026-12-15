@@ -5,7 +5,7 @@ mod task;
 
 use crate::{Agent, Session, native, provider::pool::Member};
 use anyhow::{Context, Result, bail, ensure};
-pub(crate) use context::{Activity, Scope, estimate, message_estimate};
+pub(crate) use context::{Activity, FEEDBACK, HANDOFF, Scope, estimate, message_estimate};
 use std::time::{Duration, Instant};
 use task::related_task;
 pub(crate) use task::{Intent, Work, intent};
@@ -143,7 +143,12 @@ impl Session {
                 let prior = c
                     .prior_task
                     .map_or(0, |s| (context::encoded_len(s) + 22).div_ceil(3));
-                let compact = budget.compact + prior;
+                let handoff = if owner.is_some() && !scope.writing {
+                    state.handoff_tokens(task, &agent.id)
+                } else {
+                    0
+                };
+                let compact = budget.compact + prior + handoff;
                 let tokens = if same { budget.full + prior } else { compact };
                 // Reserve room for the next reply. A long transcript can be
                 // omitted for this worker too, but only if that actually helps.

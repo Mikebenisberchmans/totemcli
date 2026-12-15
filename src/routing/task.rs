@@ -287,13 +287,17 @@ pub(crate) fn intent(task: &str) -> Intent {
         | ["give", "me", "a", "second", "opinion"] => Review,
         ["fix", "it" | "that" | "this" | "these" | "those"]
         | ["fix", "those" | "the" | "these", "issues"]
-        | ["address" | "apply", "that" | "the", "feedback"]
+        | [
+            "address" | "apply" | "implement" | "fix",
+            "that" | "the" | "their" | "those" | "these",
+            "feedback" | "comments" | "suggestions" | "findings",
+        ]
         | ["make", "those" | "the", "changes" | "fixes"]
         | [
-            "address" | "implement" | "apply",
+            "address" | "implement" | "apply" | "fix",
             "the",
-            "review",
-            "comments" | "feedback",
+            "review" | "reviewer" | "reviewer's",
+            "comments" | "feedback" | "suggestions" | "findings",
         ]
         | [
             "fix" | "address",
@@ -388,6 +392,8 @@ mod tests {
         }
         assert_eq!(intent("please review what you just wrote"), Intent::Review);
         assert_eq!(intent("yeah fix those issues"), Intent::Revise);
+        assert_eq!(intent("please implement their suggestions"), Intent::Revise);
+        assert_eq!(intent("apply the reviewer’s comments"), Intent::Revise);
     }
 
     #[test]
@@ -401,6 +407,10 @@ mod tests {
             "keep going @another",
             "do it in a different project",
             "explain this algorithm",
+            "don't address their feedback",
+            "what does implement their suggestions mean?",
+            "copy the review comments",
+            "fix the reviewer feedback about a different task",
         ] {
             assert_eq!(intent(task), Intent::Other, "{task}");
         }
