@@ -1162,7 +1162,10 @@ async fn conversation(mut session: Session, warning: Option<String>) -> Result<(
                 continue;
             }
             session.choices.clear();
+            // Poll Ctrl+C before the command can block for approval or announce a
+            // running tool. A signal sent at that boundary must have a listener.
             tokio::select! {
+                biased;
                 _=tokio::signal::ctrl_c()=> {
                     exit.arm();
                     eprintln!("  Interrupted locally. Remote execution may continue.");
@@ -1190,11 +1193,13 @@ async fn conversation(mut session: Session, warning: Option<String>) -> Result<(
             }
             let outcome = if action == "/pool" {
                 tokio::select! {
+                    biased;
                     _=tokio::signal::ctrl_c()=>Err(anyhow::anyhow!("Connection cancelled.")),
                     outcome=session.manage_pool(arg)=>outcome,
                 }
             } else if action == "/connect" {
                 tokio::select! {
+                    biased;
                     _=tokio::signal::ctrl_c()=>Err(anyhow::anyhow!("Connection cancelled.")),
                     outcome=session.connect(arg)=>outcome,
                 }
@@ -1226,6 +1231,7 @@ async fn conversation(mut session: Session, warning: Option<String>) -> Result<(
         }
         if action == "/computer" && attachments.is_empty() {
             tokio::select! {
+                biased;
                 _=tokio::signal::ctrl_c()=> {
                     exit.arm();
                     eprintln!("  Desktop request interrupted.");
@@ -1438,6 +1444,7 @@ async fn conversation(mut session: Session, warning: Option<String>) -> Result<(
                 }
             };
             tokio::select! {
+                biased;
                 _=tokio::signal::ctrl_c()=> None,
                 result=work=>Some(result),
             }

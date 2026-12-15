@@ -268,15 +268,20 @@ class McpTests:
         self.quit(master, proc)
 
     def test_mcp_interrupt_cannot_replay_a_tool(self):
-        self.mcp_fixtures()
+        log = self.mcp_fixtures()
         master, proc, prompt = self.interactive()
         prompt()
-        self.mcp_open(master, prompt)
-        self.wizard(master, b'/mcp call lookup {"q":"wait"}\r', "[y/N]")
-        self.wizard(master, b"y\r", "Running lookup")
-        proc.send_signal(signal.SIGINT)
-        prompt(wait_for="Interrupted locally")
-        self.assertIn("Reconnect", prompt("/mcp call lookup"))
+        for _ in range(5):
+            self.mcp_open(master, prompt)
+            offset = len(log.read_text().splitlines())
+            self.wizard(master, b'/mcp call lookup {"q":"wait"}\r', "[y/N]")
+            self.wizard(master, b"y\r", "Running lookup")
+            # Interrupt immediately. The signal listener must already be armed.
+            proc.send_signal(signal.SIGINT)
+            prompt(wait_for="Interrupted locally")
+            self.assertIn("Reconnect", prompt("/mcp call lookup"))
+            events = [json.loads(line) for line in log.read_text().splitlines()[offset:]]
+            self.assertLessEqual(sum(e.get("method") == "tools/call" for e in events), 1)
         self.quit(master, proc)
 
     def test_mcp_picker_prefills_arguments_but_never_runs_on_selection(self):

@@ -1466,6 +1466,7 @@ async fn shutdown() -> Result<()> {
 
 async fn interruptible<T>(task: impl Future<Output = Result<T>>) -> Result<T> {
     tokio::select! {
+        biased;
         signal = shutdown() => {signal?; bail!("Stopped locally.")},
         _ = tokio::signal::ctrl_c() => bail!("Interrupted locally. Remote execution may continue."),
         result = task => result,
