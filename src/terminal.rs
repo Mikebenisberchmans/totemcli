@@ -825,13 +825,14 @@ impl Session {
 
 // Keep decisions and desktop instructions out of the chat editor's history.
 pub(crate) fn question(question: &str, initial: &str) -> Result<String> {
+    ensure!(!stopping(), "Request cancelled.");
     let mut input = Editor::<(), MemHistory>::with_config(
         Config::builder().history_ignore_space(true).build(),
     )?;
     println!("  {question}");
     match input.readline_with_initial("  ❯ ", (initial, "")) {
-        Ok(line) => Ok(line.trim().to_owned()),
-        Err(ReadlineError::Interrupted | ReadlineError::Eof) => {
+        Ok(line) if !stopping() => Ok(line.trim().to_owned()),
+        Ok(_) | Err(ReadlineError::Interrupted | ReadlineError::Eof) => {
             anyhow::bail!("Request cancelled.")
         }
         Err(e) => Err(e.into()),
@@ -906,12 +907,21 @@ pub async fn run(session: Session, warning: Option<String>) -> Result<()> {
         use nix::sys::{
             pthread::{Pthread, pthread_kill, pthread_self},
             signal::Signal,
-            termios::{SetArg, tcgetattr, tcsetattr},
+            termios::{FlushArg, SetArg, Termios, tcflush, tcgetattr, tcsetattr},
         };
         use std::sync::mpsc::{self, RecvTimeoutError::Timeout};
+
+        fn restore(original: &Termios) {
+            // Don't let partial input from a hidden prompt reach the shell.
+            let _ = tcsetattr(std::io::stdin(), SetArg::TCSANOW, original);
+            let _ = tcflush(std::io::stdin(), FlushArg::TCIFLUSH);
+            let _ = rustix::io::write(std::io::stdout(), b"\x1b[?2004l\x1b[?2026l\x1b[?25h");
+        }
+
         // Subscribe before readline can disable echo. A newly spawned watcher
         // may not run until after the first prompt is already visible.
         let tty = tcgetattr(std::io::stdin())?;
+        let original = tty.clone();
         let shutdown = crate::listen_for_shutdown()?;
         // Readline temporarily handles SIGINT itself. Keep an interrupt
         // listener installed across the gaps between prompts.
@@ -924,21 +934,24 @@ pub async fn run(session: Session, warning: Option<String>) -> Result<()> {
             .spawn(move || {
                 if crate::run_async(shutdown).is_ok() {
                     STOPPING.store(true, Ordering::Relaxed);
-                    if tx.send(()).is_err()
-                        || exit.recv_timeout(Duration::from_millis(25)) != Err(Timeout)
-                    {
+                    if tx.send(()).is_err() {
                         return;
                     }
-                    // Wake this process's input thread so the session drops its
-                    // worker guards. Never signal the shell's process group.
-                    let _ = pthread_kill(main_thread as Pthread, Signal::SIGINT);
-                    if exit.recv_timeout(Duration::from_secs(1)) != Err(Timeout) {
-                        return;
+                    // The first wake-up may arrive between drawing the question
+                    // and blocking for input. Retry only on this CLI's main thread.
+                    for attempt in 0..20 {
+                        if exit.recv_timeout(Duration::from_millis(50)) != Err(Timeout) {
+                            return;
+                        }
+                        if attempt > 0 {
+                            // A terminal that stopped reading can block readline's
+                            // TCSADRAIN. Release queued output only on shutdown.
+                            let _ = tcflush(std::io::stdin(), FlushArg::TCOFLUSH);
+                        }
+                        let _ = pthread_kill(main_thread as Pthread, Signal::SIGINT);
                     }
                     // A blocked device or a non-readline input may not wake.
-                    let _ = tcsetattr(std::io::stdin(), SetArg::TCSANOW, &tty);
-                    let _ =
-                        rustix::io::write(std::io::stdout(), b"\x1b[?2004l\x1b[?2026l\x1b[?25h");
+                    restore(&tty);
                     std::process::exit(1);
                 }
             })?;
@@ -949,7 +962,10 @@ pub async fn run(session: Session, warning: Option<String>) -> Result<()> {
         };
         drop(finished);
         // A normal /quit still gives a completed worker its cleanup grace.
-        ensure!(!stopping(), "Stopped locally.");
+        if stopping() {
+            restore(&original);
+            anyhow::bail!("Stopped locally.");
+        }
         result
     }
     #[cfg(not(unix))]
@@ -987,7 +1003,9 @@ async fn conversation(mut session: Session, warning: Option<String>) -> Result<(
     let mut initial = String::new();
     let mut confirming_edit = false;
     let mut desktop = crate::computer::Desktop::default();
-    loop {
+    // A nested approval or connection prompt can receive the wake-up signal.
+    // Unwind its session instead of blocking again in the outer editor.
+    while !stopping() {
         let prompt = if decorated {
             let helper = editor.helper_mut().unwrap();
             helper.follow_up = !session.state.history.is_empty()
@@ -1004,8 +1022,8 @@ async fn conversation(mut session: Session, warning: Option<String>) -> Result<(
         };
         editor.helper().unwrap().palette.reset();
         let mut raw = match editor.readline_with_initial(prompt, (&initial, "")) {
-            Ok(line) => line,
-            Err(ReadlineError::Eof | ReadlineError::Interrupted) => {
+            Ok(line) if !stopping() => line,
+            Ok(_) | Err(ReadlineError::Eof | ReadlineError::Interrupted) => {
                 editor.helper().unwrap().logo.close();
                 break;
             }
@@ -1502,7 +1520,8 @@ async fn conversation(mut session: Session, warning: Option<String>) -> Result<(
         }
         let switched = session.state.settings.ask_edits != permissions.ask();
         session.state.settings.ask_edits = permissions.ask();
-        if allow_edit
+        if !stopping()
+            && allow_edit
             && permissions.auto_revision() == auto_revision
             && matches!(outcome, Some(Ok(None)))
             && let Some(patch) = &session.state.proposal

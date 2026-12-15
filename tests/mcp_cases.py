@@ -4,6 +4,7 @@ import json
 import os
 import sys
 import signal
+import termios
 
 
 TOOL = {
@@ -266,6 +267,38 @@ class McpTests:
         self.assertEqual(sum(b["method"] == "tools/call" for _, b in self.server.calls), 1)
         self.assertNotIn("/mcp/copied", [p for p, _ in self.server.calls])
         self.quit(master, proc)
+
+    def test_mcp_shutdown_during_nested_prompts(self):
+        log = self.mcp_fixtures()
+        script = log.with_suffix(".py")
+        # Stay alive briefly after EOF so a closed pipe cannot mask a leaked server.
+        script.write_text(
+            "import os, pathlib\n"
+            "pathlib.Path(__file__).with_suffix('.pid').write_text(str(os.getpid()))\n"
+            + script.read_text() + "\nimport time\ntime.sleep(4)\n"
+        )
+        for field, sig in [("tool", signal.SIGHUP), ("url", signal.SIGTERM), ("key", signal.SIGHUP)]:
+            with self.subTest(field=field):
+                master, proc, prompt = self.interactive()
+                prompt()
+                self.mcp_open(master, prompt)
+                pid = int(log.with_suffix(".pid").read_text())
+                if field == "tool":
+                    self.wizard(master, b"/mcp call lookup\r", "[y/N]")
+                elif field == "url":
+                    self.wizard(master, b"/connect custom\r", "API root including")
+                else:
+                    self.enter_endpoint(master)
+                    os.write(master, b"test-only-connection")
+                os.kill(pid, 0)
+                proc.send_signal(sig)
+                self.assertEqual(proc.wait(timeout=3), 1)
+                with self.assertRaises(ProcessLookupError):
+                    os.kill(pid, 0)
+                flags = termios.tcgetattr(master)[3]
+                self.assertTrue(flags & termios.ECHO and flags & termios.ICANON)
+        self.assertNotIn('"tools/call"', log.read_text())
+        self.assertFalse(self.server.calls)
 
     def test_mcp_interrupt_cannot_replay_a_tool(self):
         log = self.mcp_fixtures()

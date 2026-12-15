@@ -13,10 +13,13 @@ use rustyline::{Editor, error::ReadlineError, history::MemHistory};
 use std::time::Duration;
 
 fn prompt(label: &str) -> Result<String> {
+    ensure!(!super::stopping(), "Connection cancelled.");
     let mut editor = Editor::<(), MemHistory>::with_config(rustyline::Config::default())?;
     match editor.readline(&format!("  {label}  › ")) {
-        Ok(line) => Ok(line.trim().to_owned()),
-        Err(ReadlineError::Eof | ReadlineError::Interrupted) => bail!("Connection cancelled."),
+        Ok(line) if !super::stopping() => Ok(line.trim().to_owned()),
+        Ok(_) | Err(ReadlineError::Eof | ReadlineError::Interrupted) => {
+            bail!("Connection cancelled.")
+        }
         Err(e) => Err(e.into()),
     }
 }
@@ -26,8 +29,10 @@ fn prompt(label: &str) -> Result<String> {
 // send the remainder as a chat message. Restore terminal modes on every exit.
 #[cfg(unix)]
 fn read_key() -> Result<Secret> {
+    use nix::poll::{PollFd, PollFlags, poll};
     use nix::sys::termios::{SetArg, Termios, cfmakeraw, tcgetattr, tcsetattr};
     use std::io::{Write, stdin, stdout};
+    use std::os::fd::AsFd;
 
     struct Restore(Termios);
     impl Drop for Restore {
@@ -47,9 +52,17 @@ fn read_key() -> Result<Secret> {
     let mut paste = false;
     let mut invalid = false;
     let mut byte = [0u8; 1];
+    // This raw input bypasses readline. Bound the wait so a shutdown can
+    // restore echo, discard the partial key and drop the connected tools.
+    let input = stdin();
+    let mut fds = [PollFd::new(input.as_fd(), PollFlags::POLLIN)];
     loop {
+        ensure!(!super::stopping(), "Connection cancelled.");
+        if poll(&mut fds, 100u16)? == 0 {
+            continue;
+        }
         ensure!(
-            rustix::io::read(stdin(), &mut byte)? == 1,
+            rustix::io::read(&input, &mut byte)? == 1,
             "Connection cancelled."
         );
         match byte[0] {
@@ -81,6 +94,7 @@ fn read_key() -> Result<Secret> {
             }
         }
     }
+    ensure!(!super::stopping(), "Connection cancelled.");
     ensure!(!invalid, "API key too long.");
     while key.last().is_some_and(u8::is_ascii_whitespace) {
         key.pop();
