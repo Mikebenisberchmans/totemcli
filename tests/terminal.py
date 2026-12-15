@@ -747,6 +747,32 @@ class Terminal(Preferences, PoolTests, McpTests, unittest.TestCase):
         self.run_cli("--model", "codex", "--backup", "spare", "answer", success=False)
         self.assertEqual(len(self.server.calls), 1)
 
+    def test_claude_limits_switch_from_text_and_json_results(self):
+        self.env.pop("TOTEMCODE_AGENTS")
+        adapter = self.root.parent / "claude"
+        self.env["PATH"] = str(self.root.parent)
+        # Claude Code 2.1 output for an API key 429, a plan limit and a 401.
+        rate = "API Error: Request rejected (429) · This request would exceed your account's rate limit. Please try again later."
+        plan = "You've hit your session limit · resets 12:06pm (America/New_York)"
+        auth = "Invalid API key · Fix external API key"
+
+        def event(status, result):
+            return json.dumps(dict(type="result", subtype="success", is_error=True,
+                                   api_error_status=status, result=result), ensure_ascii=False)
+
+        adapter.write_text('#!/bin/sh\n/bin/cat >/dev/null\n/bin/cat "$0.out"\nexit 1\n')
+        adapter.chmod(0o700)
+        for output, switches in [(rate, True), (event(429, rate), True), (plan, True),
+                                 (event(429, plan), True), (event(401, auth), False)]:
+            with self.subTest(output=output):
+                calls = len(self.server.calls)
+                adapter.with_suffix(".out").write_text(output + "\n")
+                out = self.run_cli("--model", "cli:claude", "--backup", "spare", "answer", success=switches)
+                self.assertEqual(len(self.server.calls), calls + switches)
+                if switches:
+                    self.assertIn("ok", out)
+                    self.assertEqual(self.server.calls[-1][1]["model"], "spare")
+
     def mock_native_pair(self):
         self.env.pop("TOTEMCODE_MODEL")
         self.env.pop("TOTEMCODE_AGENTS")

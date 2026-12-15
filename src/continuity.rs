@@ -307,8 +307,9 @@ impl Limit {
             "rate limit exceeded",
             "usage limit reached",
             "hit your usage limit",
-            "you've hit your limit",
-            "you’ve hit your limit",
+            // Claude Code names the plan limit, such as "session limit".
+            "you've hit your ",
+            "you’ve hit your ",
             "reached your usage limit",
             "quota exceeded",
             "out of extra usage",

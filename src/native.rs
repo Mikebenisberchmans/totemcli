@@ -135,6 +135,16 @@ fn failed_limit(stdout: &str, stderr: &[u8]) -> Option<Limit> {
         .any(|p| line.starts_with(p))
     }
     let stderr = String::from_utf8_lossy(stderr);
+    // Claude's JSON output formats end a failed turn with an error result.
+    let event = stdout
+        .lines()
+        .last()
+        .and_then(|line| serde_json::from_str::<Value>(line).ok())
+        .filter(|event| event["type"] == "result" && event["is_error"] == true);
+    let stdout = match &event {
+        Some(event) => event["result"].as_str().unwrap_or_default(),
+        None => stdout,
+    };
     let line = if stdout.trim().is_empty() {
         // Earlier retries can contain a different error than the terminal one.
         stderr
@@ -152,7 +162,8 @@ fn failed_limit(stdout: &str, stderr: &[u8]) -> Option<Limit> {
     };
     if let Some(code) = line
         .strip_prefix("API Error: ")
-        .and_then(|tail| tail.split_whitespace().next())
+        .map(|tail| tail.strip_prefix("Request rejected (").unwrap_or(tail))
+        .and_then(|tail| tail.split(|c: char| !c.is_ascii_digit()).next())
     {
         match code {
             "429" => return Some(Limit::Usage),
