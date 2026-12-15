@@ -584,6 +584,32 @@ class Terminal(Preferences, PoolTests, McpTests, unittest.TestCase):
         self.assertNotIn("local-only-value", str(self.server.calls))
         self.assertIn("AssertionError", str(self.server.calls))
 
+    @unittest.skipUnless(sys.platform == "darwin", "macOS verifier")
+    def test_repair_categorizes_type_errors_without_sending_runtime_values(self):
+        source = self.root / "maths.py"
+        checks = self.root / "checks.py"
+        checks.write_text(
+            "from maths import add\n"
+            "value = type('private-' + 'runtime-name', (), {'__hash__': None})()\n"
+            "assert add(value, value) is value\n"
+        )
+        (self.root / "constants.py").write_text("ZERO = 0\n")
+        for expression, category in [
+            ("{left, right}", "unhashable"),
+            ("left - right", "unsupported operand"),
+            ("list(left)", "non-iterable"),
+        ]:
+            with self.subTest(category=category):
+                self.server.calls.clear()
+                source.write_text(f"def add(left,right): return {expression}\n")
+                self.server.edits = [[{"file": 1, "before": expression, "after": "left"}]]
+                self.run_cli("--solve", "--file", source.name, "--add", "constants.py",
+                             "--test", checks.name, "return the first argument")
+                self.assertEqual(len(self.server.calls), 1)
+                data = json.loads(self.server.calls[0][1]["messages"][-1]["content"])
+                self.assertIn(category, data["original_failure"])
+                self.assertNotIn("private-runtime-name", str(self.server.calls))
+
     def test_personal_model_router(self):
         del self.env["TOTEMCODE_ROUTER_URL"]
         self.run_cli("@auto help with Rust")

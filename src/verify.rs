@@ -39,9 +39,22 @@ impl Check {
             "ZeroDivisionError",
             "OverflowError",
         ] {
-            if self.output.lines().any(|line| {
+            if let Some(line) = self.output.lines().rev().find(|&line| {
                 line == kind || line.strip_prefix(kind).is_some_and(|s| s.starts_with(':'))
             }) {
+                // Keep the failed operation without exposing type names,
+                // values or exception text from the project.
+                if let Some(detail) = line.strip_prefix("TypeError: ") {
+                    if detail.contains("unhashable type:") {
+                        return "TypeError: unhashable value. Do not use it in a set or as a dictionary key. Consider equality comparisons.";
+                    }
+                    if detail.starts_with("unsupported operand type") {
+                        return "TypeError: unsupported operand types. Check the types on both sides of the operator.";
+                    }
+                    if detail.ends_with("object is not iterable") {
+                        return "TypeError: the code tried to iterate over a non-iterable value.";
+                    }
+                }
                 return kind;
             }
         }
