@@ -20,13 +20,23 @@ pub(crate) struct Activity {
 }
 
 impl State {
+    // A review can move through multiple workers before the user requests
+    // changes. Only look through that chain, never through an unrelated chat.
+    pub(super) fn review_builder(&self) -> Option<&Activity> {
+        self.routes
+            .iter()
+            .rev()
+            .find(|a| a.work != Work::Review)
+            .filter(|a| a.work == Work::Build)
+    }
+
     // Only after the user explicitly asks to act on feedback, and only
     // after routing. A reply cannot choose a worker, a tool or a verdict.
     pub fn review_topics(&self, task: &str, builder: &str) -> Vec<&'static str> {
-        if !matches!(self.routes.as_slice(), [.., prior, reviewer]
-            if prior.id == builder && prior.work == Work::Build
-                && reviewer.work == Work::Review
+        if !matches!(self.routes.last(), Some(reviewer)
+            if reviewer.work == Work::Review
                 && self.model.strip_prefix('@') == Some(reviewer.id.as_str()))
+            || self.review_builder().is_none_or(|a| a.id != builder)
             || intent(task) != Intent::Revise
             || !task
                 .split(|c: char| !c.is_alphabetic())
@@ -154,17 +164,57 @@ pub(crate) fn estimate(bytes: usize) -> usize {
     bytes.div_ceil(3) + 512
 }
 
+// The model sees a JSON document in the user message. Count the escapes in
+// that document once, without allocating another copy of every source file.
+pub(super) fn encoded_len(text: &str) -> usize {
+    text.bytes()
+        .map(|b| match b {
+            b'"' | b'\\' | b'\n' | b'\r' | b'\t' | 8 | 12 => 2,
+            0..32 => 6,
+            _ => 1,
+        })
+        .sum()
+}
+
+#[test]
+fn estimates_match_the_encoded_source_without_the_surrounding_quotes() {
+    let mut text: String = (0..=127).map(char::from).collect();
+    text.push_str("⅓ price · 雪 · café 🧪\n");
+    assert_eq!(
+        encoded_len(&text) + 2,
+        serde_json::to_string(&text).unwrap().len()
+    );
+}
+
+pub(crate) fn message_estimate(messages: &[serde_json::Value]) -> usize {
+    // The ordinary system instruction fits inside the reserved headroom.
+    // Large tool catalogs and custom profiles may need more room.
+    estimate(
+        messages
+            .iter()
+            .map(|m| {
+                let bytes = m["content"].as_str().map_or(0, str::len);
+                if m["role"] == "system" {
+                    bytes.saturating_sub(1024)
+                } else {
+                    bytes
+                }
+            })
+            .sum(),
+    )
+}
+
 #[derive(Clone, Copy)]
 pub(crate) struct Scope {
-    bytes: Option<usize>,
+    bytes: usize,
     history: bool,
     pub(super) writing: bool,
     pub(super) ordinary: bool,
 }
 
 impl Scope {
-    pub const PREVIEW: Self = Self {
-        bytes: None,
+    pub const EMPTY: Self = Self {
+        bytes: 0,
         history: true,
         writing: false,
         ordinary: true,
@@ -175,15 +225,15 @@ impl Scope {
         related: &[Source],
         writing: bool,
         ordinary: bool,
-        pending: usize,
+        pending: Option<&str>,
     ) -> Self {
         let bytes = files
             .iter()
             .chain(related)
-            .map(|f| f.path.len() + f.text.len())
+            .map(|f| encoded_len(&f.path) + encoded_len(&f.text) + 48)
             .sum::<usize>();
         Self {
-            bytes: Some(bytes + pending),
+            bytes: bytes + pending.map_or(0, |s| encoded_len(s) + 21),
             history: true,
             writing,
             ordinary,
@@ -193,7 +243,7 @@ impl Scope {
     pub fn repair(files: &[Source], visible: &[Source], ordinary: bool) -> Self {
         Self {
             history: false,
-            ..Self::chat(files, visible, true, ordinary, 0)
+            ..Self::chat(files, visible, true, ordinary, None)
         }
     }
 }
@@ -218,39 +268,35 @@ impl Session {
         }
     }
 
+    pub(crate) fn preview_scope(&self) -> anyhow::Result<Scope> {
+        if self.provider.pool.members.is_empty() {
+            return Ok(Scope::EMPTY);
+        }
+        let pending = self.state.proposal.as_ref().map(|p| p.preview());
+        Ok(Scope::chat(
+            &self.selected()?,
+            &[],
+            false,
+            true,
+            pending.as_deref(),
+        ))
+    }
+
     pub(super) fn budget(&self, task: &str, scope: Scope) -> Budget {
         let state = &self.state;
-        let files = scope.bytes.unwrap_or_else(|| {
-            state
-                .file
-                .iter()
-                .chain(&state.added)
-                .map(|p| {
-                    std::fs::symlink_metadata(self.root.join(p))
-                        .ok()
-                        .filter(|m| m.is_file())
-                        .map_or(0, |m| m.len().min(131072) as usize + p.len())
-                })
-                .sum()
-        });
-        let mut bytes = task.len() + files;
-        if scope.bytes.is_none()
-            && let Some(change) = &state.proposal
-        {
-            bytes += change.preview().len();
-        }
-        if scope.ordinary || state.pinned {
-            bytes += state.goal.len();
+        let mut bytes = encoded_len(task) + scope.bytes + 11;
+        if (scope.ordinary || state.pinned) && !state.goal.is_empty() {
+            bytes += encoded_len(&state.goal) + 18;
         }
         if scope.ordinary {
             bytes += state
                 .decisions
                 .iter()
-                .map(|d| d.text.len() + 24)
+                .map(|d| encoded_len(&d.text) + 24)
                 .sum::<usize>();
         }
-        let latest = if scope.ordinary && state.latest != state.goal {
-            state.latest.len()
+        let latest = if scope.ordinary && !state.latest.is_empty() && state.latest != state.goal {
+            encoded_len(&state.latest) + 24
         } else {
             0
         };
@@ -278,7 +324,10 @@ impl Session {
         if state.routes.is_empty() && self.provider.pool.members.is_empty() {
             return;
         }
-        let estimate = self.budget("", Scope::PREVIEW);
+        let estimate = self
+            .preview_scope()
+            .ok()
+            .map(|scope| self.budget("", scope));
         let show = |agent: &Agent, member: Option<&Member>| {
             let id = &agent.id;
             let activity = state.routes.iter().rev().find(|a| a.id == *id);
@@ -309,7 +358,7 @@ impl Session {
                     Work::Review => " · review",
                 });
             }
-            if let Some(m) = member {
+            if let (Some(m), Some(estimate)) = (member, &estimate) {
                 let size = if m.agent.model == state.model {
                     estimate.full
                 } else {
@@ -323,6 +372,8 @@ impl Session {
                 if !m.fits(size) {
                     row.push_str(" · limited");
                 }
+            } else if member.is_some() {
+                row.push_str(" · check selected files");
             }
             if let Some(a) = activity.filter(|a| a.files != 0)
                 && let Some(path) = state

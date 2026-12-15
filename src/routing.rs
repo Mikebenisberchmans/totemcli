@@ -5,7 +5,7 @@ mod task;
 
 use crate::{Agent, Session, native, provider::pool::Member};
 use anyhow::{Context, Result, bail, ensure};
-pub(crate) use context::{Activity, Scope, estimate};
+pub(crate) use context::{Activity, Scope, estimate, message_estimate};
 use std::time::{Duration, Instant};
 use task::related_task;
 pub(crate) use task::{Intent, Work, intent};
@@ -125,21 +125,34 @@ impl Session {
             };
             if let Some(m) = member {
                 let same = m.agent.model == state.model;
-                if !current && !scope.writing && topic && work == Work::Chat {
+                // Once a recalled assignment falls out of a lean transcript,
+                // keep its brief visible to that alias on subsequent turns.
+                if !scope.writing
+                    && (topic && work == Work::Chat
+                        || current && follow == Intent::Continue
+                        || follow == Intent::Revise
+                            && state.review_builder().is_some_and(|a| a.id == agent.id))
+                {
                     c.prior_task = recent
                         .map(|a| a.assignment.as_str())
-                        .filter(|s| *s != state.goal && *s != state.latest);
+                        .filter(|s| !s.is_empty() && *s != state.goal && *s != state.latest)
+                        .filter(|s| {
+                            !same || !state.history.iter().step_by(2).any(|v| v["content"] == **s)
+                        });
                 }
-                let tokens = if same { budget.full } else { budget.compact }
-                    + c.prior_task.map_or(0, |s| s.len().div_ceil(3));
+                let prior = c
+                    .prior_task
+                    .map_or(0, |s| (context::encoded_len(s) + 22).div_ceil(3));
+                let compact = budget.compact + prior;
+                let tokens = if same { budget.full + prior } else { compact };
                 // Reserve room for the next reply. A long transcript can be
                 // omitted for this worker too, but only if that actually helps.
                 c.tight = m
                     .spec
                     .context
                     .is_some_and(|n| tokens >= n - n.saturating_mul(15) / 100);
-                c.compact = same && budget.compact < tokens && (c.tight || !m.fits(tokens));
-                if !m.fits(if c.compact { budget.compact } else { tokens }) {
+                c.compact = same && compact < tokens && (c.tight || !m.fits(tokens));
+                if !m.fits(if c.compact { compact } else { tokens }) {
                     return None;
                 }
             }
@@ -175,11 +188,7 @@ impl Session {
             (c.tight || c.compact, score as i32 - affinity)
         });
         if let Some(last) = owner {
-            let previous_builder = activity
-                .iter()
-                .rev()
-                .nth(1)
-                .filter(|a| a.work == Work::Build);
+            let previous_builder = state.review_builder();
             let preferred = match follow {
                 Intent::Continue => Some(last),
                 Intent::Revise if last.work == Work::Review => previous_builder,
@@ -199,24 +208,50 @@ impl Session {
                         "previous builder"
                     }));
                 }
+                if !state.settings.auto_backup
+                    && self.images.is_empty()
+                    && let Some(c) = candidates
+                        .iter()
+                        .find(|c| c.member.is_some() && c.agent.model == state.settings.backup)
+                {
+                    return Ok(c.pick("named backup"));
+                }
                 ensure!(
                     state.settings.auto_backup && self.images.is_empty(),
-                    "Previous worker is at its limit. Use /compact, choose a worker or enable /backup auto."
+                    "Previous worker is at its limit. Use /compact, choose an available worker or enable /backup auto."
                 );
-                if let Some(c) = candidates.iter().find(|c| !c.tight && !c.compact) {
+                // Don't hand the review back to its author or ask the
+                // reviewer to implement their own feedback if we have a choice.
+                let other_role = match work {
+                    Work::Review => previous_builder,
+                    Work::Build if last.work == Work::Review => Some(last),
+                    _ => None,
+                };
+                let independent =
+                    |c: &&Candidate<'_>| other_role.is_none_or(|a| c.agent.id != a.id);
+                if let Some(c) = candidates
+                    .iter()
+                    .filter(independent)
+                    .find(|c| !c.tight && !c.compact)
+                {
                     return Ok(c.pick(if active.is_some() {
                         "context handoff"
                     } else {
                         "worker limit"
                     }));
                 }
-                if let Some(c) = active.or_else(|| candidates.first()) {
+                if let Some(c) = active
+                    .or_else(|| candidates.iter().find(independent))
+                    .or_else(|| candidates.first())
+                {
                     return Ok(c.pick("worker limit"));
                 }
             }
             if follow == Intent::Review && !scope.writing {
-                if last.work == Work::Build && candidates.iter().any(|c| !c.owner) {
-                    candidates.retain(|c| !c.owner);
+                if let Some(author) = previous_builder
+                    && candidates.iter().any(|c| c.agent.id != author.id)
+                {
+                    candidates.retain(|c| c.agent.id != author.id);
                 }
                 if let Some(c) = candidates.iter().find(|c| {
                     c.member.map_or_else(
@@ -331,7 +366,7 @@ impl Session {
         Ok((chosen, start.elapsed().as_secs_f64() * 1000.0))
     }
     pub(crate) async fn preview_route(&self, task: &str) -> Result<()> {
-        let (selection, ms) = self.route(task, Scope::PREVIEW).await?;
+        let (selection, ms) = self.route(task, self.preview_scope()?).await?;
         if let Some(a) = selection.agent {
             let name = self.provider.pool.get(&a.id).map_or_else(
                 || native::describe(a.display_model(&self.state.model)),
@@ -394,6 +429,10 @@ impl Session {
         let follow = intent(task);
         let tokens = estimate(bytes);
         let work = Work::resolve(task, tokens, follow, owner.map(|a| a.work), false);
+        let author = self
+            .state
+            .review_builder()
+            .filter(|_| ordinary && work == Work::Review);
         // Keep the original assignment on retry. If the previous worker
         // handed it off, prefer a third eligible worker before going back.
         self.provider
@@ -403,6 +442,7 @@ impl Session {
             .filter(|m| m.agent.model != primary && m.fits(tokens))
             .min_by_key(|m| {
                 (
+                    author.is_some_and(|a| a.id == m.agent.id),
                     follow != Intent::Other && owner.is_some_and(|a| a.id == m.agent.id),
                     m.score(work),
                 )

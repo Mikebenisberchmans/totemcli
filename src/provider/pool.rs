@@ -277,8 +277,14 @@ impl Member {
 
     pub async fn chat(&self, messages: &[Value], out: Output, images: &[Image]) -> Result<String> {
         let mut usage = self.usage();
-        if self.left() == Some(0) || usage.tokens == Some(0) {
+        // Final guard after tools, handoff metadata and retry feedback have
+        // been assembled. A rejected request consumes no call reservation.
+        let tokens = crate::routing::message_estimate(messages);
+        if self.left() == Some(0) || usage.tokens.is_some_and(|n| n < tokens) {
             return Err(Limit::Usage.into());
+        }
+        if self.spec.context.is_some_and(|n| n < tokens) {
+            return Err(Limit::Context.into());
         }
         // Reserve before yielding, even if several agents share the same slot.
         usage.calls = usage.calls.saturating_add(1);

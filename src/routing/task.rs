@@ -26,18 +26,34 @@ impl Work {
         }
     }
 
-    pub fn classify(task: &str, tokens: usize) -> Self {
-        let lower = task.to_ascii_lowercase();
-        let mut build = tokens > 4000 || task.len() > 600;
-        for word in lower.split(|c: char| !c.is_alphanumeric() && c != '-') {
-            match word {
-                "review" | "reviewer" | "audit" | "regression" | "critique" => return Self::Review,
-                "implement" | "build" | "design" | "refactor" | "debug" | "repair"
-                | "migration" | "multi-file" | "architecture" | "fix" => build = true,
-                _ => (),
-            }
+    fn classify(task: &str, tokens: usize) -> Self {
+        // The requested action wins over nouns such as "review" in
+        // "implement the review comments". Don't scan a pasted document.
+        let lower = normalize(task);
+        let words = words(&lower);
+        let mut line = command(&words);
+        if let ["how", "would" | "could" | "should", "you" | "we", rest @ ..] = line {
+            line = rest;
         }
-        if build { Self::Build } else { Self::Chat }
+        match line {
+            ["review" | "reviewing" | "audit" | "critique", ..]
+            | ["ask" | "get" | "have", "a" | "the", "reviewer", ..]
+            | ["give", .., "a", "review"]
+            | ["give", .., "a", "code", "review"]
+            | ["check", .., "for", "bugs" | "regressions" | "errors"] => Self::Review,
+            [
+                "implement" | "build" | "design" | "refactor" | "debug" | "repair" | "fix"
+                | "migrate" | "rewrite" | "port" | "rework" | "resolve",
+                ..,
+            ] => Self::Build,
+            [
+                "write" | "create" | "add" | "make" | "split" | "move" | "update" | "change"
+                | "remove" | "delete",
+                rest @ ..,
+            ] if rest.iter().any(|w| code_object(w)) => Self::Build,
+            _ if tokens > 4000 || task.len() > 600 => Self::Build,
+            _ => Self::Chat,
+        }
     }
 
     pub fn role(self) -> &'static str {
@@ -57,6 +73,114 @@ pub(crate) enum Intent {
     Other,
 }
 
+// Open-ended verbs need a coding object. "Write a haiku" stays in chat.
+fn code_object(word: &str) -> bool {
+    const OBJECTS: &[&str] = &[
+        "app",
+        "api",
+        "cli",
+        "parser",
+        "file",
+        "files",
+        "class",
+        "module",
+        "function",
+        "method",
+        "code",
+        "script",
+        "config",
+        "handler",
+        "test",
+        "tests",
+        "component",
+        "form",
+        "page",
+        "screen",
+        "validation",
+        "table",
+        "endpoint",
+        "service",
+        "command",
+        "feature",
+        "button",
+        "route",
+        "frontend",
+        "backend",
+        "database",
+        "migration",
+        "library",
+        "server",
+        "game",
+    ];
+    OBJECTS.contains(&word)
+        || word.rsplit_once('.').is_some_and(|(name, ext)| {
+            !name.is_empty() && ext.starts_with(|c: char| c.is_ascii_alphabetic())
+        })
+}
+
+fn normalize(task: &str) -> String {
+    let mut lower = task.replace('’', "'");
+    lower.make_ascii_lowercase();
+    lower
+}
+
+fn words(lower: &str) -> smallvec::SmallVec<[&str; 12]> {
+    summon::intro(lower)
+        .trim_end_matches(['.', '!', '?', ' '])
+        .split_whitespace()
+        .take(32)
+        .map(|w| w.trim_end_matches([',', '?', '!']))
+        .collect()
+}
+
+fn command<'a>(mut line: &'a [&'a str]) -> &'a [&'a str] {
+    // Consume only conversational fillers. In particular, don't drop negation
+    // or grab a verb out of the middle of a question.
+    loop {
+        line = match line {
+            [
+                "yes" | "yeah" | "yep" | "yup" | "sure" | "cool" | "ok" | "okay" | "please" | "pls"
+                | "now" | "just" | "then" | "let's" | "lets",
+                rest @ ..,
+            ] => rest,
+            ["can" | "could" | "would", "you" | "u" | "we", rest @ ..] => rest,
+            ["mind", "reviewing", ..] => &line[1..],
+            [rest @ .., "please" | "pls" | "plz" | "thanks"] => rest,
+            [rest @ .., "for", "me"] => rest,
+            [rest @ .., "then"] if rest != ["and"] => rest,
+            _ => return line,
+        };
+    }
+}
+
+fn review_target(target: &[&str]) -> bool {
+    match target {
+        ["it" | "this" | "that"] => true,
+        ["the" | "your" | "this" | "that" | "these", rest @ ..] => {
+            let rest = match rest {
+                ["last" | "latest" | "recent", tail @ ..] => tail,
+                _ => rest,
+            };
+            matches!(
+                rest,
+                [
+                    "work"
+                        | "patch"
+                        | "diff"
+                        | "changes"
+                        | "change"
+                        | "solution"
+                        | "implementation"
+                ]
+            )
+        }
+        ["what", "you", verb] | ["what", "you", "just", verb] => {
+            matches!(*verb, "changed" | "built" | "did" | "wrote" | "implemented")
+        }
+        _ => false,
+    }
+}
+
 // Whole utterances only. A mention in quoted text, code or a new request
 // must never bypass the router. This only chooses a worker, never a tool.
 pub(crate) fn intent(task: &str) -> Intent {
@@ -64,106 +188,120 @@ pub(crate) fn intent(task: &str) -> Intent {
     if task.len() > 160 || task.contains(['\r', '\n', '`', '@', '"']) {
         return Other;
     }
-    let lower = task.replace('’', "'").to_ascii_lowercase();
-    let words = summon::intro(&lower)
-        .trim_end_matches(['.', '!', '?', ' '])
-        .split_whitespace()
-        .map(|w| w.trim_end_matches(','))
-        .collect::<smallvec::SmallVec<[&str; 12]>>();
-    let mut line = words.as_slice();
-    // Consume only conversational fillers. In particular, don't drop negation
-    // or grab a verb out of the middle of a question.
-    loop {
-        line = match line {
-            [
-                "yes" | "yeah" | "yep" | "sure" | "cool" | "ok" | "okay" | "please" | "pls" | "now"
-                | "just" | "then" | "let's" | "lets",
-                rest @ ..,
-            ] => rest,
-            ["can" | "could" | "would", "you" | "u", rest @ ..] => rest,
-            [rest @ .., "please" | "pls" | "plz" | "thanks"] => rest,
-            [rest @ .., "then"] if rest != ["and"] => rest,
-            _ => break,
-        };
+    let lower = normalize(task);
+    let words = words(&lower);
+    if words.len() == 32 {
+        return Other;
     }
+    let line = command(&words);
     match line {
         ["continue" | "proceed" | "resume" | "retry", rest @ ..]
         | ["go", "on" | "ahead", rest @ ..]
         | ["keep", "going" | "working", rest @ ..]
         | ["carry", "on", rest @ ..]
+        | ["pick", "up", rest @ ..]
             if matches!(
                 rest,
                 [] | ["it" | "that" | "this"]
                     | ["on" | "with", "it" | "that" | "this"]
                     | ["working", "on", "it" | "that" | "this"]
                     | ["doing", "it" | "that" | "this"]
-                    | ["and", "do", "it" | "that"]
-                    | ["until", "done"]
-                    | ["until", "it's", "done"]
+                    | ["the", "work" | "task"]
+                    | ["with", "the", "rest" | "work" | "task"]
+                    | ["and", "do" | "finish", "it" | "that" | "this"]
+                    | ["and", "do" | "finish", "the", "rest"]
+                    | ["until", "done" | "finished"]
+                    | ["until", "it's" | "we're", "done" | "finished"]
                     | ["from", "there"]
-                    | ["where", "you", "left", "off"]
+                    | ["where", "you" | "we", "left", "off"]
+            ) =>
+        {
+            Continue
+        }
+        ["what", "is", rest @ ..] | ["what's" | "whats", rest @ ..]
+            if matches!(
+                rest,
+                ["next"] | ["the", "next", "step"] | ["left"] | ["left", "to", "do"]
             ) =>
         {
             Continue
         }
         ["finish" | "do" | "explain", "it" | "that" | "this"]
-        | ["finish", "it" | "this" | "that", "up"]
+        | ["finish", "up"]
+        | ["finish", "it" | "this" | "that", "up" | "off"]
         | ["finish", "what", "you", "started"]
         | ["do" | "finish", "the", "rest"]
         | ["get", "it" | "that" | "this", "done"]
-        | ["do", "the", "next", "step"]
-        | ["do", "it" | "that", "again"]
+        | ["do", "the", "next", "step" | "part"]
+        | ["do" | "try", "it" | "that", "again"]
         | ["try", "again"]
+        | ["give", "it" | "that", "another", "try"]
+        | ["try", "once", "more"]
         | ["tell", "me", "more"]
+        | ["one", "more"]
         | ["one", "more", "time"]
-        | ["what" | "what's", "next"]
+        | ["what", "next"]
+        | ["what", "should", "we" | "i", "do", "next"]
+        | ["is", "there", "anything", "left"]
+        | ["is", "this" | "it" | "that", "done" | "finished"]
+        | ["is", "this" | "it" | "that", "done" | "finished", "yet"]
+        | ["where", "did", "we" | "you", "leave", "off"]
+        | ["we", "good" | "ready", "to", "go", "ahead" | "on"]
+        | ["are", "we", "good" | "ready", "to", "go", "ahead" | "on"]
         | ["where", "were", "we"]
         | ["why"]
         | ["why", "though"]
+        | ["why", "is", "that"]
+        | ["elaborate", "on", "it" | "that" | "this"]
+        | ["explain", "what", "you", "did" | "changed" | "built"]
         | ["and", "then"]
         | ["what", "about", "that"]
         | ["same", "thing"]
-        | ["pick", "up", "where", "you", "left", "off"]
-        | ["keep", "it", "going"]
+        | ["keep", "at", "it"]
+        | ["keep", "it" | "on", "going"]
         | ["go", "for", "it"] => Continue,
-        ["review", "it" | "this" | "that"]
-        | [
-            "review",
-            "the" | "your" | "that",
-            "changes" | "work" | "patch" | "diff" | "change",
+        [
+            "review" | "reviewing" | "audit" | "critique" | "check" | "double-check"
+            | "sanity-check",
+            target @ ..,
         ]
-        | [
-            "review",
-            "what",
-            "you",
-            "just",
-            "changed" | "built" | "did" | "wrote",
-        ]
-        | ["review", "what", "you", "built" | "did" | "wrote"]
-        | ["get", "a", "second", "opinion"]
+        | ["double" | "sanity", "check", target @ ..]
+        | ["look", "over", target @ ..]
+        | ["take" | "have", "a", "second", "look", "at", target @ ..]
+        | ["take" | "have", "another", "look", "at", target @ ..]
         | [
             "have" | "get",
-            "a",
+            "a" | "the",
             "reviewer",
             "look",
-            "at",
-            "it" | "that" | "this",
+            "at" | "over",
+            target @ ..,
         ]
-        | ["double", "check", "it"]
-        | [
-            "get",
-            "another",
-            "pair",
-            "of",
-            "eyes",
-            "on",
-            "it" | "this" | "that",
-        ] => Review,
+        | ["get", "another", "pair", "of", "eyes", "on", target @ ..]
+            if review_target(target) =>
+        {
+            Review
+        }
+        ["get", "a", "second", "opinion"]
+        | ["i", "want" | "need", "a", "second", "opinion"]
+        | ["give", "me", "a", "second", "opinion"] => Review,
         ["fix", "it" | "that" | "this" | "these" | "those"]
         | ["fix", "those" | "the" | "these", "issues"]
         | ["address" | "apply", "that" | "the", "feedback"]
         | ["make", "those" | "the", "changes" | "fixes"]
-        | ["address", "the", "review", "comments"]
+        | [
+            "address" | "implement" | "apply",
+            "the",
+            "review",
+            "comments" | "feedback",
+        ]
+        | [
+            "fix" | "address",
+            "the",
+            "regression" | "issue",
+            "you",
+            "found",
+        ]
         | ["fix", "the", "edge", "case"] => Revise,
         _ => Other,
     }
@@ -175,12 +313,17 @@ pub(super) fn related_task(task: &str, previous: &str) -> bool {
     if previous.is_empty() || task.len() > 240 || task.contains(['\n', '\r', '`', '"']) {
         return false;
     }
-    let lower = task.replace('’', "'").to_ascii_lowercase();
+    let lower = normalize(task);
     if [
         "how do i ask",
         "how do you say",
         "how to say",
         "new topic",
+        "new question",
+        "change the subject",
+        "ignore the last",
+        "ignore our previous",
+        "no more ",
         "unrelated",
         "switch topics",
         "different project",
@@ -196,27 +339,32 @@ pub(super) fn related_task(task: &str, previous: &str) -> bool {
     task.split(split)
         .filter(|word| (6..=48).contains(&word.len()))
         .any(|word| {
-            !matches!(
-                word.to_ascii_lowercase().as_str(),
-                "change"
-                    | "changes"
-                    | "create"
-                    | "explain"
-                    | "implement"
-                    | "please"
-                    | "review"
-                    | "should"
-                    | "summarize"
-                    | "continue"
-                    | "project"
-                    | "example"
-                    | "function"
-                    | "question"
-                    | "earlier"
-                    | "another"
-            ) && previous
-                .split(split)
-                .any(|old| old.eq_ignore_ascii_case(word))
+            // "git checkout" and a payment checkout share a word, not a task.
+            !(word.eq_ignore_ascii_case("checkout")
+                && lower.contains("git checkout")
+                    != previous.to_ascii_lowercase().contains("git checkout"))
+                && !matches!(
+                    word.to_ascii_lowercase().as_str(),
+                    "change"
+                        | "changes"
+                        | "create"
+                        | "explain"
+                        | "implement"
+                        | "please"
+                        | "review"
+                        | "should"
+                        | "summarize"
+                        | "continue"
+                        | "project"
+                        | "example"
+                        | "function"
+                        | "question"
+                        | "earlier"
+                        | "another"
+                )
+                && previous
+                    .split(split)
+                    .any(|old| old.eq_ignore_ascii_case(word))
         })
 }
 
@@ -232,6 +380,9 @@ mod tests {
             "let’s keep going until it’s done",
             "and then?",
             "ok do it then",
+            "What is next?",
+            "what’s next?",
+            "whats the next step",
         ] {
             assert_eq!(intent(task), Intent::Continue, "{task}");
         }

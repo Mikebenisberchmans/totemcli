@@ -328,6 +328,9 @@ impl Limit {
 pub struct Turn {
     enabled: bool,
     next: Option<String>,
+    // Reuse the exact message already disclosed to the MCP recipient. Never
+    // reconstruct it from the primary's richer input after a switch.
+    pub mcp_handoff: Option<Value>,
     fixed: bool,
     pooled_auto: bool,
     pub pooled_context: bool,
@@ -344,22 +347,12 @@ impl Turn {
     ) -> Result<String> {
         // Compute the estimate at dispatch, including on a retry. Never put a
         // provider's own budget in the transcript or the next worker's prompt.
-        let used = || {
-            crate::routing::estimate(
-                messages
-                    .iter()
-                    .skip(1)
-                    .filter_map(|m| m["content"].as_str())
-                    .map(str::len)
-                    .sum(),
-            )
-        };
         let member = model
             .strip_prefix('@')
             .and_then(|id| session.provider.pool.get(id));
         let available = member
             .filter(|m| m.spec.context.is_some() && images.is_empty())
-            .and_then(|m| m.free_percent(used()));
+            .and_then(|m| m.free_percent(crate::routing::message_estimate(messages)));
         let original_len = if let Some(worker) = member
             && let Value::String(system) = &mut messages[0]["content"]
         {
@@ -406,6 +399,7 @@ impl Turn {
             pooled_context: pooled_auto && ordinary,
             fixed,
             next: None,
+            mcp_handoff: None,
         }
     }
     pub fn compacted(&self) -> bool {
@@ -528,6 +522,10 @@ impl Turn {
             &[],
         )
         .await?;
+        if output == Output::WithMcp {
+            let [_, user] = compact;
+            self.mcp_handoff = Some(user);
+        }
         self.next = Some(destination.to_owned());
         Ok(answer)
     }
