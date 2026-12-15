@@ -987,6 +987,15 @@ async fn conversation(mut session: Session, warning: Option<String>) -> Result<(
     let logo = session.welcome(decorated, warning, updates.clone());
     let draft = images::Draft::default();
     let mut editor = editor(&session, &draft, logo, decorated)?;
+    // On Unix this handle makes rustyline wait on its signal pipe as well as
+    // stdin. A resize can arrive on another thread or during a redraw, when
+    // there is no blocking terminal read for SIGWINCH to interrupt.
+    #[cfg(unix)]
+    let _editor_events = match decorated.then(|| editor.create_external_printer()) {
+        Some(Ok(events)) => Some(events),
+        None | Some(Err(ReadlineError::Errno(nix::errno::Errno::ENOTTY))) => None,
+        Some(Err(err)) => return Err(err.into()),
+    };
     let exit = editor.helper().unwrap().exit.clone();
     let permissions = editor.helper().unwrap().permissions.clone();
     let arrows = [KeyCode::Up, KeyCode::Down];

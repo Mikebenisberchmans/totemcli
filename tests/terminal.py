@@ -4079,8 +4079,24 @@ else:
                 output += os.read(master, 8192)
             return output
 
-        def resize(width, height):
+        def resize(width, height, *, background=False):
             termios.tcsetwinsize(master, (height, width))
+            # Reproduce a resize that wakes the CLI's watcher instead of
+            # interrupting the thread waiting for a keystroke. Other platforms
+            # (including Linux without tgkill) still get the normal signal.
+            if background and sys.platform.startswith("linux"):
+                import ctypes
+                notify = getattr(ctypes.CDLL(None), "tgkill", None)
+                tasks = Path(f"/proc/{proc.pid}/task")
+                if notify and tasks.is_dir():
+                    for task in tasks.iterdir():
+                        try:
+                            name = (task / "comm").read_text().strip()
+                        except FileNotFoundError:
+                            continue
+                        if name == "totem-signals":
+                            self.assertEqual(notify(proc.pid, int(task.name), signal.SIGWINCH), 0)
+                            return
             proc.send_signal(signal.SIGWINCH)
 
         resize(99, 48)
@@ -4101,7 +4117,7 @@ else:
         self.assertFalse(self.server.calls)
         resize(38, 18)
         self.assertNotIn(b"\x1b7", read_until(b"Keep my draft"))
-        resize(94, 41)
+        resize(94, 41, background=True)
         self.assertIn(b"\x1b[38;1H", read_until(b"Keep my draft"))
         prompt(" please")
         task = self.server.calls[0][1]["messages"][-1]["content"]
