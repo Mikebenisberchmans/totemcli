@@ -340,9 +340,15 @@ class Terminal(Preferences, PoolTests, McpTests, unittest.TestCase):
         self.assertIn("Auto edits", ask())
         for stop in ("preview only", "ask me first", "show me a diff first",
                      "wait for my approval", "do NOT   change files", "don't actually write it",
-                     "leave the file unchanged", "just tell me what to do"):
-            self.assertIn("Apply this change?", ask("/edit fix addition, " + stop))
-            self.assertEqual(self.file.read_text(), self.original)
+                     "leave the file unchanged", "just tell me what to do",
+                     "don't make any edits yet", "let me review it first", "dry run",
+                     "ask for my approval first", "wait until I approve it",
+                     "I want to approve it before you write", "without making any changes",
+                     "only show me the patch", "show me the diff before you apply it",
+                     "preview the changes first", "please ask permission first",
+                     "for review only", "draft only", "without touching the code"):
+            self.assertIn("Apply this change?", ask("/edit fix addition, " + stop), stop)
+            self.assertEqual(self.file.read_text(), self.original, stop)
             ask("n")
         result = ask("/edit fix addition")
         self.assertIn("Applied", result)
@@ -485,15 +491,17 @@ class Terminal(Preferences, PoolTests, McpTests, unittest.TestCase):
         bins, m, p, ask = self.handoff_fixture()
         path = self.root / "maths.py"
         original = path.read_text()
-        for request in ("fix maths.py, preview only", "explain how to fix the add function",
-                        "fix maths.py in parallel", "fix the add function but don't change files",
-                        "fix maths.py, but leave my files alone", "fix maths.py but ask me first",
-                        "fix maths.py, show me a diff first", "fix maths.py but wait for my approval"):
+        requests = ("fix maths.py, preview only", "explain how to fix the add function",
+                    "fix maths.py in parallel", "fix the add function but don't change files",
+                    "fix maths.py, but leave my files alone", "fix maths.py but ask me first",
+                    "fix maths.py, show me a diff first", "fix maths.py but wait for my approval",
+                    "fix maths.py, dry run", "fix maths.py, let me review the changes first")
+        for request in requests:
             out = ask("have Codex and Claude work together to " + request)
             self.assertNotIn("Applied", out)
             self.assertEqual(original, path.read_text())
         received = [json.loads(row) for row in (bins / "requests").read_text().splitlines()]
-        self.assertEqual(len(received), 16)
+        self.assertEqual(len(received), 2 * len(requests))
         for _, messages in received:
             data = json.loads(messages[-1]["content"])
             self.assertNotIn("original_failure", data)

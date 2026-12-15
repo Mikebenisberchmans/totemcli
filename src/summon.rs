@@ -149,108 +149,123 @@ fn edit_verb(text: &str) -> bool {
 }
 
 pub(crate) fn declines_edit(text: &str) -> bool {
-    // The dispatch decision and the final write gate must agree, including
-    // for pasted whitespace, hyphenated words and typographic apostrophes.
-    let mut lower = String::with_capacity(text.len());
-    for word in text
-        .split(|c: char| !c.is_alphanumeric() && c != '\'' && c != '’')
+    // Use the same whole-word check at dispatch and just before writing.
+    // Keep the entire request: a condition can come after a long task.
+    let lower = text.to_ascii_lowercase();
+    let words: smallvec::SmallVec<[&str; 16]> = lower
+        .split(|c: char| !c.is_alphanumeric() && !matches!(c, '\'' | '’'))
         .map(|word| word.trim_matches(['\'', '’']))
         .filter(|word| !word.is_empty())
-    {
-        if !lower.is_empty() {
-            lower.push(' ');
-        }
-        if ["don't", "don’t", "dont"]
-            .iter()
-            .any(|s| word.eq_ignore_ascii_case(s))
-        {
-            lower.push_str("do not");
-        } else {
-            lower.push_str(word);
+        .map(|word| match word {
+            "don't" | "don’t" | "dont" => "not",
+            _ => word,
+        })
+        .collect();
+    let mut keep = false;
+    let mut target = false;
+    let mut unchanged = false;
+    for i in 0..words.len() {
+        let rest = &words[i..];
+        match rest {
+            ["keep" | "leave", ..] => keep = true,
+            [
+                "file" | "files" | "code" | "disk" | "repo" | "workspace" | "it",
+                ..,
+            ] => target = true,
+            ["unchanged" | "untouched" | "alone", ..] | ["as", "is", ..] => unchanged = true,
+            // Negation may include qualifiers, as in "don't make any file changes".
+            ["no", "code" | "files" | "implementation", ..]
+            | ["never" | "not", "run" | "actually" | "yet", ..] => return true,
+            ["no" | "never" | "not" | "without" | "avoid", tail @ ..] => {
+                const ACTIONS: &[&str] = &[
+                    "apply",
+                    "applying",
+                    "save",
+                    "saving",
+                    "touch",
+                    "touching",
+                    "edit",
+                    "edits",
+                    "editing",
+                    "change",
+                    "changes",
+                    "changing",
+                    "write",
+                    "writes",
+                    "writing",
+                    "modify",
+                    "modifying",
+                    "modifications",
+                    "implement",
+                    "update",
+                    "updating",
+                    "patch",
+                    "permission",
+                    "approval",
+                ];
+                if tail.iter().take(5).any(|w| ACTIONS.contains(w)) {
+                    return true;
+                }
+            }
+            // An explicit request to preview, wait, or ask wins over Auto edits.
+            ["dry", "run", ..]
+            | ["read", "only", ..]
+            | [
+                "preview" | "diff" | "explain" | "plan" | "draft" | "review" | "patch" | "proposal",
+                "only",
+                ..,
+            ]
+            | [
+                "just" | "only",
+                "explain" | "discuss" | "plan" | "show" | "preview" | "suggest" | "draft",
+                ..,
+            ]
+            | ["just" | "only", "tell", "me", ..]
+            | ["ask", "me" | "first" | "before" | "permission", ..]
+            | ["confirm", "first", ..]
+            | ["check" | "confirm", "with", "me", ..]
+            | ["my", "approval" | "permission" | "confirmation", ..]
+            | [
+                "ask" | "wait",
+                "for",
+                "approval" | "permission" | "confirmation",
+                ..,
+            ]
+            | [
+                "let",
+                "me",
+                "review" | "approve" | "confirm" | "check" | "see",
+                ..,
+            ]
+            | ["i", "approve" | "confirm", ..]
+            | ["until", "i" | "approved" | "confirmed", ..]
+            | ["wait", "for", "my" | "me", ..]
+            | ["hold", "off", ..]
+            | [
+                "before",
+                "applying" | "saving" | "writing" | "editing" | "changing" | "modifying",
+                ..,
+            ]
+            | [
+                "before",
+                "you" | "u",
+                "write" | "apply" | "edit" | "change" | "save" | "make" | "modify",
+                ..,
+            ] => return true,
+            [
+                "show" | "preview" | "review" | "propose" | "draft" | "diff" | "patch",
+                tail @ ..,
+            ] if tail
+                .iter()
+                .take(7)
+                .any(|w| matches!(*w, "first" | "before")) =>
+            {
+                return true;
+            }
+            _ => {}
         }
     }
-    lower.make_ascii_lowercase();
-    // "task metadata" contains "ask me" in the middle of two words.
-    let includes = |phrase: &str| {
-        lower.match_indices(phrase).any(|(i, _)| {
-            (i == 0 || lower.as_bytes()[i - 1] == b' ')
-                && lower
-                    .as_bytes()
-                    .get(i + phrase.len())
-                    .is_none_or(|&c| c == b' ')
-        })
-    };
-    if (includes("leave") || includes("keep"))
-        && ["unchanged", "untouched", "alone", "as is"]
-            .into_iter()
-            .any(includes)
-        && lower.split_whitespace().any(|s| {
-            matches!(
-                s,
-                "file" | "files" | "code" | "disk" | "repo" | "workspace" | "it"
-            )
-        })
-    {
-        return true;
-    }
-    [
-        "no code",
-        "no edits",
-        "no editing",
-        "no writes",
-        "do not apply",
-        "do not save",
-        "do not touch",
-        "do not make changes",
-        "without applying",
-        "without saving",
-        "preview only",
-        "diff only",
-        "show me the diff first",
-        "show me a diff first",
-        "show the diff first",
-        "show me first",
-        "ask me",
-        "ask first",
-        "ask before",
-        "confirm first",
-        "confirm with me",
-        "check with me",
-        "get my approval",
-        "wait for my",
-        "wait for me",
-        "wait for approval",
-        "before applying",
-        "before saving",
-        "before writing",
-        "hold off",
-        "no changes",
-        "no implementation",
-        "no files",
-        "without editing",
-        "without changing",
-        "without writing",
-        "without modifying",
-        "do not edit",
-        "do not change",
-        "do not write",
-        "do not implement",
-        "do not modify",
-        "do not run",
-        "do not actually",
-        "do not yet",
-        "never edit",
-        "just explain",
-        "just tell me",
-        "just discuss",
-        "just plan",
-        "just show",
-        "explain only",
-        "plan only",
-        "read only",
-    ]
-    .into_iter()
-    .any(includes)
+    keep && target && unchanged
 }
 
 // Keep conversation, quoted examples and app tasks out of the edit path.
@@ -1086,6 +1101,14 @@ mod tests {
             "fix it (leave the file as-is)",
             "NO writes!",
             "fix this, 'preview only'",
+            "fix this, do NOT make even a single change",
+            "propose a patch first",
+            "don’t auto-apply this",
+            "fix it without making edits",
+            "fix this — DRY-RUN",
+            "please wait until I confirm",
+            "draft ONLY, let me review",
+            "no on-disk modifications",
         ] {
             assert!(declines_edit(line), "{line}");
         }
@@ -1093,9 +1116,17 @@ mod tests {
             "fix task metadata",
             "update the mask memory module",
             "build a showcase",
+            "fix the check for permission denied",
+            "add support for the approval workflow",
+            "update the preview module",
+            "refactor without making the parser slower",
+            "fix the dry runner function",
         ] {
             assert!(!declines_edit(line), "{line}");
         }
+        let long = format!("fix {} but ask for permission", "a function ".repeat(100));
+        assert!(declines_edit(&long));
+        assert!(solo_change(&long, true).is_none());
     }
 
     #[test]

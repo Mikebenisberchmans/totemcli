@@ -96,7 +96,7 @@ Use `/default` to save the mode with your current model setup. To start in revie
 
 Both modes reject stale inputs, failed checks and blocked reviews. If `/edit` skips a selected test or guard, the patch stays pending so you can run `/check pending`. One-shot `--edit` and `--solve` print proposals. The edit switch leaves desktop controls, MCP approvals and the restrictions on native workers unchanged.
 
-For a single proposal, try `/edit fix the add function, ask me first`. Phrases such as “preview only” are recognized locally. For reliable control across requests, set `/permissions ask` and save it with `/default`.
+For a single proposal, try `/edit fix the add function, ask me first`. TotemCLI recognizes phrases such as “dry run”, “let me review it first” and “don’t make any changes” locally. Natural language can be ambiguous. To require approval on every edit, set `/permissions ask` and save it with `/default`.
 
 ### Connect an API key
 
