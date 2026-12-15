@@ -249,9 +249,13 @@ impl Session {
             .iter()
             .map(Candidate::public_profile)
             .collect::<Vec<_>>();
+        let current = candidates
+            .iter()
+            .find(|c| c.owner)
+            .map(|c| c.agent.id.as_str());
         let picked = tokio::time::timeout(
             Duration::from_secs(60),
-            self.provider.route(&profiles, &state.model, task),
+            self.provider.route(&profiles, &state.model, task, current),
         )
         .await
         .context("Routing timed out. No agent called.")??;

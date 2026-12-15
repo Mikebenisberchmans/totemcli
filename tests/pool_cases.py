@@ -414,6 +414,26 @@ class PoolTests:
         self.assertFalse(fast.calls)
         self.quit(m, p)
 
+    def test_auto_personal_router_gets_an_eligible_owner_without_the_transcript(self):
+        self.env["HOME"] = str(self.root.parent)
+        self.env.pop("TOTEMCODE_ROUTER_URL")
+        m, p, ask = self.interactive("--agent", "auto")
+        ask()
+        question = "/route How would you handle an empty input?"
+        ask(question)
+        self.assertNotIn("current specialist", self.server.calls[-1][1]["messages"][0]["content"])
+        ask("Implement inventory validation in Rust")
+        ask(question)
+        route = self.server.calls[-1][1]
+        self.assertEqual(route["model"], "personal")
+        self.assertIn("current specialist is rust", route["messages"][0]["content"])
+        self.assertNotIn("inventory", str(route))
+        self.assertNotIn("Keep this local", str(route))
+        ask("/clear chat")
+        ask(question)
+        self.assertNotIn("current specialist", self.server.calls[-1][1]["messages"][0]["content"])
+        self.quit(m, p)
+
     def test_auto_external_specialist_private_thread_stays_with_owner(self):
         self.env["HOME"] = str(self.root.parent)
         custom = self.root / "agents.json"
