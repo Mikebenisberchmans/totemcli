@@ -762,8 +762,18 @@ class Terminal(Preferences, PoolTests, McpTests, unittest.TestCase):
 
         adapter.write_text('#!/bin/sh\n/bin/cat >/dev/null\n/bin/cat "$0.out"\nexit 1\n')
         adapter.chmod(0o700)
-        for output, switches in [(rate, True), (event(429, rate), True), (plan, True),
-                                 (event(429, plan), True), (event(401, auth), False)]:
+        for output, switches in [
+            (rate, True), (event(429, rate), True), (plan, True), (event(429, plan), True),
+            ("You've hit your 5-hour limit · resets 2pm", True),
+            ("You’ve hit your weekly limit", True), ("You've hit your Opus limit", True),
+            ("API Error: 429 Too many requests", True), (event(429, "Too many requests"), True),
+            (event(401, auth), False), (event(403, plan), False),
+            ("API Error: Request rejected (401) · quota exceeded", False),
+            ("API Error: Request rejected (429xyz)", False),
+            ("You've hit your target.", False), ("You've hit your file size limit", False),
+            ("partial reply\n" + event(429, rate), False),
+            (event(429, "API Error: Server is temporarily limiting requests (not your usage limit)"), False),
+        ]:
             with self.subTest(output=output):
                 calls = len(self.server.calls)
                 adapter.with_suffix(".out").write_text(output + "\n")
@@ -772,6 +782,13 @@ class Terminal(Preferences, PoolTests, McpTests, unittest.TestCase):
                 if switches:
                     self.assertIn("ok", out)
                     self.assertEqual(self.server.calls[-1][1]["model"], "spare")
+
+        # A terminal error without result text must not revive an earlier retry.
+        adapter.write_text('#!/bin/sh\n/bin/cat >/dev/null\necho "ERROR: quota exceeded" >&2\n/bin/cat "$0.out"\nexit 1\n')
+        adapter.with_suffix(".out").write_text(event(401, None))
+        calls = len(self.server.calls)
+        self.run_cli("--model", "cli:claude", "--backup", "spare", "answer", success=False)
+        self.assertEqual(len(self.server.calls), calls)
 
     def mock_native_pair(self):
         self.env.pop("TOTEMCODE_MODEL")
@@ -824,7 +841,12 @@ elif "look up the fixture" in turns[-1]["content"]:
     print(json.dumps(dict(tool="mcp",name="lookup",arguments={"q":"blue"})))
 elif "Independently review the proposed change" in turns[0]["content"]:
     if exe.with_suffix(".review_limit").exists():
-        print("ERROR: usage_limit_reached", file=sys.stderr)
+        if exe.name == "claude":
+            assert sys.argv[sys.argv.index("--output-format") + 1] == "json"
+            print(json.dumps(dict(type="result", subtype="success", is_error=True,
+                                  api_error_status=429, result="You've hit your session limit")))
+        else:
+            print("ERROR: usage_limit_reached", file=sys.stderr)
         sys.exit(1)
     verdict = exe.with_suffix(".verdict")
     answer = json.dumps(dict(approved=True,reason="Adds both operands.",revise=False))
@@ -1026,18 +1048,21 @@ else:
     @unittest.skipUnless(sys.platform == "darwin", "macOS verifier")
     def test_handoff_backup_only_retries_exhausted_phase(self):
         for phase, expected in [("review_limit", ["codex", "codex", "claude"]),
+                                ("review_limit", ["claude", "claude", "codex"]),
                                 ("mode", ["codex", "claude", "claude"])]:
-            with self.subTest(phase=phase):
+            primary, backup = expected[0], expected[-1]
+            with self.subTest(phase=phase, primary=primary):
                 case = Terminal()
                 case.setUp()
                 self.addCleanup(case.doCleanups)
-                bins, m, p, ask = case.handoff_fixture("--backup", "auto")
-                (bins / ("codex." + phase)).write_text("quota")
+                args = ("--model", "cli:claude") if primary == "claude" else ()
+                bins, m, p, ask = case.handoff_fixture("--backup", "auto", *args)
+                (bins / (primary + "." + phase)).write_text("quota")
                 result = ask("can u fix maths.py and get a second opinion")
                 self.assertIn("usage limit", result)
                 self.assertIn("Apply this change?", result)
-                self.assertIn("Claude", result)
-                self.assertIn("Claude", ask("what did the reviewer say?"))
+                self.assertIn(backup.title(), result)
+                self.assertIn(backup.title(), ask("what did the reviewer say?"))
                 log = (bins / "requests").read_text()
                 calls = [json.loads(line) for line in log.splitlines()]
                 self.assertEqual([n for n, _ in calls], expected)
@@ -1048,7 +1073,7 @@ else:
                     self.assertEqual(calls[1][1][-1], calls[2][1][-1])
                 self.assertIn("left - right", (case.root / "maths.py").read_text())
                 self.assertIn("Applied", ask("apply it"))
-                self.assertIn("claude answered", ask("which files changed?"))
+                self.assertIn(backup + " answered", ask("which files changed?"))
                 case.quit(m, p)
 
     @unittest.skipUnless(sys.platform == "darwin", "macOS verifier")

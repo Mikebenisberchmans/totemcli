@@ -116,9 +116,39 @@ async fn diagnostic_tail(mut pipe: tokio::process::ChildStderr) -> std::io::Resu
     }
 }
 
+#[derive(serde::Deserialize)]
+struct ClaudeResult {
+    r#type: String,
+    is_error: bool,
+    api_error_status: Option<u16>,
+    result: Option<String>,
+}
+
+// Only stream-json can have events before the final error. Never discard a
+// partial answer, an earlier result, or unrecognized output to find a limit.
+fn claude_error(stdout: &str, stream_json: bool) -> Option<ClaudeResult> {
+    let result = if stream_json {
+        let mut lines = stdout.lines().rev();
+        let last = lines.next()?;
+        for line in lines {
+            let event: Value = serde_json::from_str(line).ok()?;
+            match event["type"].as_str()? {
+                "system" | "rate_limit_event" => {}
+                "assistant" if event["error"] == "rate_limit" => {}
+                _ => return None,
+            }
+        }
+        last
+    } else {
+        stdout
+    };
+    let event: ClaudeResult = serde_json::from_str(result).ok()?;
+    (event.r#type == "result" && event.is_error).then_some(event)
+}
+
 // Some adapters put a terminal quota notice on stdout. A partial answer or
 // successful response is never evidence of a limit, even if it quotes one.
-fn failed_limit(stdout: &str, stderr: &[u8]) -> Option<Limit> {
+fn failed_limit(adapter: Adapter, stdout: &str, stderr: &[u8], stream_json: bool) -> Option<Limit> {
     fn notice(line: &str) -> bool {
         [
             "ERROR:",
@@ -135,17 +165,10 @@ fn failed_limit(stdout: &str, stderr: &[u8]) -> Option<Limit> {
         .any(|p| line.starts_with(p))
     }
     let stderr = String::from_utf8_lossy(stderr);
-    // Claude's JSON output formats end a failed turn with an error result.
-    let event = stdout
-        .lines()
-        .last()
-        .and_then(|line| serde_json::from_str::<Value>(line).ok())
-        .filter(|event| event["type"] == "result" && event["is_error"] == true);
-    let stdout = match &event {
-        Some(event) => event["result"].as_str().unwrap_or_default(),
-        None => stdout,
-    };
-    let line = if stdout.trim().is_empty() {
+    let stdout = stdout.trim();
+    let claude = matches!(adapter, Adapter::Claude);
+    let event;
+    let line = if stdout.is_empty() {
         // Earlier retries can contain a different error than the terminal one.
         stderr
             .lines()
@@ -153,25 +176,68 @@ fn failed_limit(stdout: &str, stderr: &[u8]) -> Option<Limit> {
             .take(6)
             .map(str::trim)
             .find(|line| notice(line))?
-    } else {
-        let line = stdout.trim();
-        if line.lines().count() != 1 || !notice(line) {
-            return None;
+    } else if claude && stdout.starts_with('{') {
+        event = claude_error(stdout, stream_json)?;
+        let message = event.result.as_deref().unwrap_or_default().trim();
+        match event.api_error_status {
+            Some(401 | 403) => return None,
+            // Claude also uses 429 for temporary server capacity limits.
+            Some(429) => {
+                return (!message.contains("not your usage limit")).then_some(Limit::Usage);
+            }
+            _ => message,
         }
-        line
+    } else {
+        stdout
     };
-    if let Some(code) = line
-        .strip_prefix("API Error: ")
-        .map(|tail| tail.strip_prefix("Request rejected (").unwrap_or(tail))
-        .and_then(|tail| tail.split(|c: char| !c.is_ascii_digit()).next())
-    {
+    if line.lines().count() != 1 || !notice(line) {
+        return None;
+    }
+    if let Some(tail) = line.strip_prefix("API Error: ") {
+        let code = match tail.strip_prefix("Request rejected (") {
+            Some(rest) if claude => rest.split_once(')')?.0,
+            _ => tail.split_whitespace().next()?,
+        };
         match code {
             "429" => return Some(Limit::Usage),
             "401" | "403" => return None,
             _ => {}
         }
     }
+    if claude
+        && let Some(plan) = line
+            .strip_prefix("You've hit your ")
+            .or_else(|| line.strip_prefix("You’ve hit your "))
+        && matches!(
+            plan.split('·').next()?.trim_end().trim_end_matches('.'),
+            "session limit"
+                | "5-hour limit"
+                | "weekly limit"
+                | "7-day limit"
+                | "Opus limit"
+                | "Sonnet limit"
+        )
+    {
+        return Some(Limit::Usage);
+    }
     Limit::classify(line)
+}
+
+#[test]
+fn claude_stream_limit_requires_a_fresh_failure() {
+    let error = r#"{"type":"result","is_error":true,"api_error_status":429}"#;
+    let prefix = r#"{"type":"system","subtype":"init"}
+{"type":"rate_limit_event"}
+{"type":"assistant","error":"rate_limit"}"#;
+    let stream = format!("{prefix}\n{error}\n");
+    let classify = |text: &str| failed_limit(Adapter::Claude, text, b"", true);
+    assert_eq!(classify(&stream), Some(Limit::Usage));
+    let partial = r#"{"type":"assistant","message":{"content":"draft"}}"#;
+    assert_eq!(classify(&format!("{partial}\n{stream}")), None);
+    assert_eq!(classify(&format!("{error}\n{stream}")), None);
+    assert_eq!(classify(&error.replace("true", "false")), None);
+    assert_eq!(failed_limit(Adapter::Claude, &stream, b"", false), None);
+    assert_eq!(failed_limit(Adapter::Codex, error, b"", false), None);
 }
 
 // An installed CLI may be a launcher which starts another process. Stop
@@ -539,7 +605,7 @@ impl Adapter {
             codex::Response::Plain(text) | codex::Response::Completed(text) => text,
         };
         if matches!(status.code(), Some(1..=125))
-            && let Some(limit) = failed_limit(&text, &stderr)
+            && let Some(limit) = failed_limit(self, &text, &stderr, structured)
         {
             return Err(anyhow::Error::new(limit)
                 .context(format!("{label} · {} · {limit}", describe(model))));
