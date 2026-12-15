@@ -292,6 +292,9 @@ impl Session {
             return format!("{}  ·  {}  ·  /tools", clean(self.model_label()), link.id);
         }
         if !self.provider.pool.members.is_empty() && self.state.settings.agent == "@auto" {
+            if let Some(owner) = self.state.routes.last() {
+                return format!("Auto  ·  last @{}  ·  /context", owner.id);
+            }
             return format!(
                 "Auto  ·  {} models  ·  {}  ·  /pool",
                 self.provider.pool.members.len(),

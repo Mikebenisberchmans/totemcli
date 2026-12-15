@@ -431,7 +431,7 @@ pub struct Agent {
     pub name: String,
     pub capabilities: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    shared_context: Option<String>,
+    pub(crate) shared_context: Option<String>,
     #[serde(skip_serializing)]
     pub model: String,
     #[serde(default, skip_serializing)]

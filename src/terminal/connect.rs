@@ -315,6 +315,7 @@ impl Session {
         if let Some(id) = arg.strip_prefix('@') {
             self.mutable_pool()?;
             self.provider.pool.remove(id)?;
+            self.state.remove_route(id);
             if self.state.model == arg {
                 let next = self
                     .provider
@@ -441,6 +442,9 @@ impl Session {
             false
         };
         self.provider.pool.add(spec, client, save)?;
+        if self.provider.pool.members.len() == 1 {
+            self.state.routes.clear();
+        }
         if self.state.model.is_empty() {
             self.state.model = alias.to_owned();
             self.model_source = "connected pool member";
@@ -496,9 +500,11 @@ impl Session {
                     .strip_prefix('@')
                     .context("Use /pool list, /pool add or /pool @NAME.")?;
                 self.provider.pool.tune(id, options)?;
-                if options.split_whitespace().any(|s| s.starts_with("model="))
-                    && self.state.model == action
-                {
+                let model_changed = options.split_whitespace().any(|s| s.starts_with("model="));
+                if model_changed {
+                    self.state.remove_route(id);
+                }
+                if model_changed && self.state.model == action {
                     self.state.forget();
                     self.jobs.clear();
                     self.load_memory();

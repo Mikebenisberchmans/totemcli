@@ -141,7 +141,19 @@ The same syntax works with `/connect anthropic @review`, `/connect gemini @fast`
 | Save the current routing setup | `/default auto` |
 | Remove one model and its saved pool key | `/disconnect @fast` |
 
-**How Auto decides.** With a pool, Auto selects only among its members. Without a configured external router, the selection is local and makes no model request. It estimates context from the task, selected files and chat size, filters workers with too little configured context or reported capacity, then considers task type, relative cost, observed response time and remaining calls. An external router such as Totem Router 8B receives eligible aliases and capabilities in ranked order and makes the final choice. `/route` never dispatches the worker, although an external routing call may incur usage.
+**Follow a task across workers.** Solo remains the default. After `/agent auto`, try these prompts with the pool above.
+
+| Prompt | Expected behavior |
+| --- | --- |
+| `keep going` | Continue with the last worker that answered successfully, if it has capacity. |
+| `review what you just built` | Prefer a separate reviewer. It can see the selected files, pending diff and recorded check status. |
+| `address that feedback` | Prefer the preceding builder. It can see topic labels such as tests or boundaries from the last review. Include any specific finding it needs from the reviewer's private reply. |
+| `/route keep going` | Preview the choice and reason without starting a worker or changing who owns the task. |
+| `/context` | Inspect recent assignments, selected files and estimated room for each named worker. |
+
+Auto resolves clear follow-ups locally, even with an external router. It uses the last eight active workers' task types, selected files and short user instructions (up to 1 KiB each) to recognize a return to earlier work. An earlier assignment can go back to its own worker. Named sessions retain this state. Use `/clear chat` to reset it. One-off `@name` and `@auto` requests leave the current owner in place.
+
+**How Auto decides.** With a pool, only pool members are eligible. Auto checks the estimated request size and reported capacity, then weighs task fit, related work, cost, observed latency and remaining calls. Local routing needs no model request. When configured, an external router such as Totem Router 8B can choose among the eligible aliases on other prompts, including previews. It receives the new prompt, public capabilities and short labels such as `current owner`, `related files` or `low context`. These labels exclude earlier messages, filenames and account details. A router call can incur usage.
 
 ```text
 /pool @fast role=fast cost=10 context=32000 limit=50
@@ -151,7 +163,7 @@ The same syntax works with `/connect anthropic @review`, `/connect gemini @fast`
 ```
 
 - Roles are `fast`, `build`, `review`, `general` and `local`. Names like `fast`, `builder` and `review` infer their roles automatically. A pool alias can replace a built-in specialty. `@codex`, `@claude` and `@auto` keep their existing meanings.
-- Cost is a relative preference from 0 to 100, with 50 as the default. A lower value favors that worker. Context is the model's declared window in tokens. The estimate uses three bytes per token with 512 tokens of headroom. Actual tokenization varies.
+- Cost is a relative preference from 0 to 100, with 50 as the default. A lower value favors that worker. Declare each model's window in tokens with `context=`. TotemCLI estimates three bytes per token plus 512 tokens of headroom. The worker gets its own estimate on text requests. Unknown windows stay unknown. At about 85% projected use, Auto can move a continuation to another eligible worker or omit chat history to stay on the same one. Actual tokenization varies.
 - The limit counts attempted model calls for this alias in this process, including retries and follow-up answers. Use `off` to clear a cost, context or call limit. TotemCLI also uses remaining request and token headers where available and gives rate-limited workers a one-minute cooldown. These are routing signals. They cannot establish your provider balance or enforce a billing cap.
 - A named worker can receive your task, selected files, proposed changes and approved inputs. Auto keeps chat history on the same worker. A switch carries the goal, decisions and recent instruction without the earlier transcript. One automatic retry can use another pool member on a recognized usage or context limit. `/backup off` disables the retry. Explicit `@name` prompts stay pinned.
 - Saving stores model settings in `~/.totemcode/model-pool` and scopes an OS credential to the alias and full endpoint. Declining keeps the model in memory. Save the pool members before persisting Auto. A named checkpoint is bound to its model pool, so set up the pool before starting that checkpoint. A changed roster invalidates earlier routing preferences and checkpoints.
@@ -228,7 +240,7 @@ Questions like “Can I use Claude to review code without signing in?” follow 
 | `/agent auto` | Route ordinary requests. `/fallback solo` permits a direct worker on an explicit abstention. |
 | `/backup` | See the current backup. Use `/backup auto` to enable automatic selection and reset the list of exhausted accounts, or `/backup off` to disable switching. |
 | `/backup cli:claude` | Specify a particular backup for a usage or context limit. |
-| `/context` | Show chat usage and retained decisions. Choose `lean` (1 exchange, 8 KB), `balanced` (6, 64 KB) or `deep` (24, 160 KB). These are chat budgets in bytes. |
+| `/context` | Show recent workers, estimated room, chat usage and retained decisions. Choose `lean` (1 exchange, 8 KB), `balanced` (6, 64 KB) or `deep` (24, 160 KB). These are chat budgets in bytes. |
 | `/compact` | Trim to the lean budget once. Keep the goal, decisions, recent instruction and selected files. If the newest exchange is too long, keep excerpts from its start and end. |
 | `/switch MODEL` | Carry that compact context to a new model. `/model MODEL` changes models with a fresh conversation. |
 | `/default` | Save this combination, including an explicit Solo fallback. Use `--agent`, `--context` and `--backup` for a single run. |
@@ -558,7 +570,7 @@ Each direct request uses that CLI’s account and sends it the selected context.
 
 The built-in profiles `@rust`, `@python` and `@review` follow the selected model. Type `/agents` to list them. A custom profile file replaces this roster. The [example file](examples/agents.json) pins all three to the Codex CLI.
 
-Use `/route Fix a Rust compiler error` or `"$TC" --model codex --route "Fix a Rust compiler error"` to ask the router without launching a worker. The command-line form prints JSON with `agentId`, `abstained` and `route_ms`. This still makes one routing call. To try the example profile file, run the following from the repo root.
+Use `/route Fix a Rust compiler error` or `"$TC" --model codex --route "Fix a Rust compiler error"` to ask the router without launching a worker. The command-line form prints JSON with `agentId`, `abstained` and `route_ms`. A preview may make one routing call. To try the example profile file, run the following from the repo root.
 
 ```sh
 TOTEMCLI_AGENTS="$PWD/examples/agents.json" "$TC" --model codex

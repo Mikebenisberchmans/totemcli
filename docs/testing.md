@@ -45,10 +45,12 @@ latency, correctness and file-edit workflows separately.
 
 ```sh
 cargo build --locked
-TC_BUILD=debug python3 tests/terminal.py -v -k pool
+TC_BUILD=debug python3 tests/terminal.py -v -k pool -k test_auto_
 ```
 
 The pool suite launches independent loopback servers with the same model ID and separate synthetic keys. It covers parallel workers, API and CLI routing, rate limits, account isolation, cost and latency ranking, context estimates, transcript separation, saved selections and an edit through `/apply`. On macOS add `TC_TEST_KEYSTORE=1` to include a disposable Keychain with two saved credentials.
+
+The Auto cases check both router HTTP formats, local continuations, returning to a previous topic, a builder and reviewer across 120 follow-ups, quota and context handoffs, and recovery after restart. They inspect the actual requests sent to each fixture. The fixtures exercise the router protocol without loading model weights. Use `/route keep going` and `/context` in a live Auto session to compare the choice and available room before the next turn.
 
 For a manual test with no API calls, start a fresh terminal session with Codex and Claude Code installed and no external router configured. Add `/connect codex @builder` and `/connect claude @review`. Decline saving both. `/route implement pagination` should choose `@builder` and `/route review this diff` should choose `@review`. Use `/pool list` to inspect the two entries. Exit with Ctrl+C twice. Sending an actual task instead of a route preview can incur usage.
 

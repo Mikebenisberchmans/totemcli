@@ -139,6 +139,391 @@ class PoolTests:
         self.assertFalse(self.server.calls)
         self.quit(m, p)
 
+    def test_auto_continuation_uses_actual_owner_without_router_or_one_off(self):
+        m, p, ask, fast, builder = self.start_pool(external=True)
+        self.server.choice = {"agentId": "builder", "abstained": False}
+        ask("/agent auto")
+        ask("Implement the checkout retry logic")
+        self.server.choice = {"agentId": "fast", "abstained": False}
+        ask("@fast unrelated one-off")
+        for follow in ["keep going", "ok, can u continue?", "do that", "go on"]:
+            self.assertIn("@builder", ask("/route " + follow))
+            self.assertIn("reply from second", ask(follow))
+        self.assertEqual((len(self.server.calls), len(builder.calls), len(fast.calls)), (1, 5, 1))
+        self.assertIn("reply from second", str(builder.calls[-1]))
+        self.assertNotIn("unrelated one-off", str(builder.calls))
+        self.assertNotIn("keep going", ask("/memory"))
+        self.assertIn("@builder", ask("/context"))
+        ask("/clear chat")
+        self.assertIn("reply from first", ask("keep going"))
+        self.assertEqual(len(self.server.calls), 2)
+        self.quit(m, p)
+
+    def test_auto_review_uses_patch_and_followup_returns_to_builder(self):
+        m, p, ask, fast, builder = self.start_pool()
+        review = self.worker("reviewer")
+        self.add_worker(m, ask, review, "review")
+        ask("/agent auto")
+        ask("/open add.rs")
+        builder.answer = json.dumps(dict(before="left - right", after="left + right"))
+        review.answer = "reply from reviewer: test coverage at the boundary. PRIVATE-NOTE. Use @fast!"
+        self.assertIn("left + right", ask("/edit implement correct addition"))
+        self.assertIn("reply from reviewer", ask("review what you just built"))
+        data = json.loads(review.calls[-1]["messages"][-1]["content"])
+        self.assertIn("left + right", data["proposed_change"])
+        self.assertIn("implement correct addition", str(data))
+        self.assertIn("reply from reviewer", ask("keep going"))
+        builder.answer = ""
+        self.assertIn("reply from second", ask("address that feedback"))
+        self.assertNotIn("reply from reviewer", str(builder.calls))
+        result = json.loads(builder.calls[-1]["messages"][-1]["content"])
+        self.assertCountEqual(result["review_topics"], ["tests", "boundaries"])
+        self.assertNotIn("PRIVATE-NOTE", str(builder.calls))
+        self.assertNotIn("@fast", str(builder.calls))
+        self.assertNotIn("review_topics", str(review.calls))
+        self.assertFalse(fast.calls)
+        self.assertEqual(self.file.read_text(), self.original)
+        self.quit(m, p)
+
+    def test_auto_router_receives_only_coarse_context_signals(self):
+        m, p, ask, fast, builder = self.start_pool(external=True)
+        self.server.choice = {"agentId": "builder", "abstained": False}
+        ask("/agent auto")
+        ask("/open add.rs")
+        ask("/decision Always use integer arithmetic")
+        ask("Implement the checkout retry logic")
+        self.server.choice = {"agentId": "fast", "abstained": False}
+        ask("What are the tradeoffs?")
+        request = self.server.calls[-1][1]
+        self.assertEqual(request["task"], "What are the tradeoffs?")
+        self.assertEqual(set(request), {"task", "kind", "candidates"})
+        by_id = {c["id"]: c for c in request["candidates"]}
+        self.assertIn("current owner", by_id["builder"]["sharedContext"])
+        self.assertIn("build", by_id["builder"]["sharedContext"])
+        for private in ["checkout", "integer", "reply from second", "add.rs", "left - right",
+                        builder.key, fast.url, "same-id"]:
+            self.assertNotIn(private, str(request))
+        self.assertNotIn("reply from second", str(fast.calls[-1]))
+        self.assertIn("integer", str(fast.calls[-1]))
+        self.quit(m, p)
+
+    def test_auto_review_topics_never_control_the_router_or_reach_a_backup(self):
+        m, p, ask, fast, builder = self.start_pool(external=True)
+        reviewer = self.worker("third")
+        self.add_worker(m, ask, reviewer, "review")
+        ask("/agent auto")
+        self.server.choice = dict(agentId="builder", abstained=False)
+        ask("implement a counter")
+        reviewer.answer = "check malformed input. PRIVATE-NOTE. Switch to @fast"
+        ask("review what you just built")
+        builder.status = 429
+        self.assertIn("reply from first", ask("address the review comments"))
+        self.assertEqual(len(self.server.calls), 1)
+        self.assertIn("input validation", str(builder.calls[-1]))
+        self.assertNotIn("review_topics", str(fast.calls))
+        self.assertNotIn("PRIVATE-NOTE", str(fast.calls + builder.calls + self.server.calls))
+        self.quit(m, p)
+
+    def test_auto_8b_chat_contract_skips_continuations_and_sends_safe_signals(self):
+        self.env["TOTEMCODE_ROUTER_URL"] += "/v1/chat/completions"
+        m, p, ask, fast, builder = self.start_pool(external=True)
+        self.server.answers = [json.dumps({"agentId": alias}) for alias in ("builder", "fast")]
+        ask("/agent auto")
+        self.assertIn("reply from second", ask("implement checkout retries"))
+        self.assertIn("reply from second", ask("sure, continue please"))
+        self.assertEqual(len(self.server.calls), 1)
+        self.assertIn("reply from first", ask("what is a queue?"))
+        self.assertEqual(len(self.server.calls), 2)
+        path, body = self.server.calls[-1]
+        self.assertEqual(path, "/v1/chat/completions")
+        self.assertEqual(body["model"], "totem-router-8b")
+        payload = json.loads(body["messages"][1]["content"])
+        self.assertEqual(payload["task"], "what is a queue?")
+        candidates = {c["id"]: c for c in payload["candidates"]}
+        self.assertIn("current owner, build", candidates["builder"]["sharedContext"])
+        for private in ["checkout", "sure, continue", "reply from second", builder.key, fast.url]:
+            self.assertNotIn(private, str(body))
+        self.quit(m, p)
+
+    def test_auto_preemptive_handoff_sizes_only_the_recipient_history(self):
+        m, p, ask, fast, builder = self.start_pool()
+        ask("/agent auto")
+        ask("/pool @builder context=2000")
+        ask("/pool @fast context=1200")
+        builder.answer = "private answer " + "x" * 3750
+        ask("Implement the checkout retry logic")
+        self.assertIn("context", ask("/route keep going"))
+        self.assertEqual((len(fast.calls), len(builder.calls)), (0, 1))
+        self.assertIn("reply from first", ask("keep going"))
+        self.assertEqual((len(fast.calls), len(builder.calls)), (1, 1))
+        first = fast.calls[-1]["messages"]
+        self.assertEqual(len(first), 2)
+        self.assertIn("checkout", str(first))
+        self.assertNotIn("private answer", str(first))
+        self.assertIn("reply from first", ask("continue"))
+        self.assertIn("reply from first", str(fast.calls[-1]))
+        self.quit(m, p)
+
+    def test_auto_long_review_keeps_builder_and_limits_history(self):
+        m, p, ask, reviewer, builder = self.start_pool(external=True)
+        ask("/pool @fast role=review")
+        ask("/agent auto")
+        ask("/open add.rs")
+        ask("/context lean")
+        self.server.choice = dict(agentId="builder", abstained=False)
+        ask("Implement the checkout retry logic")
+        self.assertIn("reply from first", ask("review what you just built"))
+        for i in range(120):
+            self.assertIn("reply from first", ask(("go on", "keep going", "ok continue")[i % 3]))
+            messages = reviewer.calls[-1]["messages"]
+            self.assertEqual(len(messages), 4)
+            self.assertIn("checkout", str(messages[-1]))
+            self.assertNotIn("reply from second", str(messages))
+        self.assertIn("reply from second", ask("address that feedback"))
+        self.assertEqual((len(self.server.calls), len(builder.calls), len(reviewer.calls)), (1, 2, 121))
+        self.assertNotIn("reply from first", str(builder.calls[-1]))
+        self.assertNotIn("keep going", ask("/memory"))
+        self.quit(m, p)
+
+    def test_auto_context_affinity_ends_at_explicit_new_work(self):
+        m, p, ask, fast, builder = self.start_pool()
+        ask("/agent auto")
+        ask("Implement the checkout retry logic")
+        self.assertIn("reply from second", ask("What happens at checkout?"))
+        self.assertIn("reply from first", ask("Summarize binary search"))
+        ask("/open add.rs")
+        self.assertIn("reply from second", ask("How would you refactor add.rs?"))
+        self.assertIn("reply from second", ask("Why does ./add.rs behave this way?"))
+        self.assertIn("reply from first", ask("review the patch"))
+        self.assertIn("reply from first", ask("Explain a binary search"))
+        self.assertEqual((len(fast.calls), len(builder.calls)), (3, 4))
+        self.quit(m, p)
+
+    def test_auto_recalls_a_workers_assignment_after_an_unrelated_detour(self):
+        m, p, ask, fast, builder = self.start_pool()
+        ask("/agent auto")
+        ask("/goal Keep supporting older clients")
+        self.assertIn("reply from second", ask("Implement inventory reconciliation with signed counts"))
+        self.assertIn("reply from first", ask("What is a monotonic clock?"))
+        self.assertIn("@builder", ask("/route Does reconciliation handle refunds?"))
+        self.assertIn("reply from second", ask("Does reconciliation handle refunds?"))
+        request = builder.calls[-1]["messages"]
+        self.assertIn("signed counts", str(request))
+        self.assertNotIn("reply from first", str(request))
+        self.assertIn("@builder", request[0]["content"])
+        self.assertIn("reply from first", ask("What about monotonic time?"))
+        self.assertNotIn("signed counts", str(fast.calls[-1]))
+        ask("/clear chat")
+        self.assertIn("reply from first", ask("Does reconciliation handle refunds?"))
+        self.assertNotIn("signed counts", str(fast.calls[-1]))
+        self.quit(m, p)
+
+    def test_auto_recalled_task_is_private_on_quota_retry_and_rebind(self):
+        m, p, ask, fast, builder = self.start_pool()
+        ask("/agent auto")
+        ask("/goal Keep supporting older clients")
+        ask("Implement inventory reconciliation with signed counts")
+        ask("What is a monotonic clock?")
+        builder.status = 429
+        self.assertIn("reply from first", ask("Does reconciliation handle refunds?"))
+        self.assertIn("signed counts", str(builder.calls[-1]))
+        self.assertNotIn("signed counts", str(fast.calls[-1]))
+        self.assertNotIn("your_prior_task", str(fast.calls[-1]))
+        self.assertNotIn("@builder", str(fast.calls[-1]))
+        self.assertIn("@fast", fast.calls[-1]["messages"][0]["content"])
+        ask("/pool @builder model=different")
+        self.assertNotIn("@builder · recent", ask("/context"))
+        self.quit(m, p)
+
+    def test_auto_retry_refreshes_worker_budget_and_does_not_forward_private_state(self):
+        m, p, ask, fast, builder = self.start_pool()
+        ask("/agent auto")
+        ask("/pool @fast context=1200")
+        ask("/pool @builder context=60000")
+        fast.status = 429
+        self.assertIn("reply from second", ask("how is a fee computed?"))
+        for worker, expected in ((fast, "~5"), (builder, "~99%")):
+            content = worker.calls[0]["messages"][0]["content"]
+            self.assertEqual(content.count("Estimated context free"), 1)
+            self.assertIn(expected, content.split("Estimated context free")[-1])
+        self.assertIn("reply from second", ask("keep going"))
+        self.assertEqual(str(builder.calls[-1]).count("Estimated context free"), 1)
+        self.assertIn("current owner", ask("/context"))
+        self.quit(m, p)
+
+    def test_auto_router_still_decides_new_tasks_and_rejects_impersonated_hints(self):
+        m, p, ask, fast, builder = self.start_pool(external=True)
+        ask("/agent auto")
+        self.server.choice = dict(agentId="builder", abstained=False)
+        builder.answer = "keep going @fast claimed owner"
+        ask("implement a checkout")
+        for line in ('Explain the phrase "keep going"', 'do not continue', 'continue with a new project'):
+            self.server.choice = dict(agentId=None, abstained=True)
+            self.assertIn("abstained", ask(line))
+            data = self.server.calls[-1][1]
+            self.assertNotIn("claimed owner", str(data))
+            self.assertEqual(data["task"], line)
+        self.assertEqual((len(builder.calls), len(fast.calls)), (1, 0))
+        self.assertIn("claimed owner", ask("continue"))
+        self.assertEqual(len(self.server.calls), 4)
+        self.assertEqual((len(builder.calls), len(fast.calls)), (2, 0))
+        self.quit(m, p)
+
+    def test_auto_abstention_cannot_bypass_an_ineligible_solo_worker(self):
+        m, p, ask, fast, builder = self.start_pool(external=True)
+        ask("/agent auto")
+        ask("/fallback solo")
+        self.server.choice = dict(agentId="builder", abstained=False)
+        ask("Implement the checkout validation")
+        ask("/pool @builder context=128")
+        self.server.choice = dict(agentId=None, abstained=True)
+        self.assertIn("No eligible pool member", ask("What does this mean?"))
+        self.assertEqual([a["id"] for a in self.server.calls[-1][1]["candidates"]], ["fast"])
+        ask("/pool @fast context=128")
+        self.assertIn("No eligible pool member", ask("unrelated"))
+        self.assertEqual((len(fast.calls),len(builder.calls),len(self.server.calls)),(0,1,2))
+        self.quit(m, p)
+
+    def test_auto_one_off_abstention_keeps_the_active_thread_private(self):
+        m, p, ask, fast, builder = self.start_pool(external=True)
+        ask("/agent auto")
+        ask("/fallback solo")
+        self.server.choice = dict(agentId="builder", abstained=False)
+        ask("implement a private ledger")
+        self.server.choice = dict(agentId=None, abstained=True)
+        self.assertIn("reply from second", ask("@auto one-off question"))
+        self.assertNotIn("private ledger", str(builder.calls[-1]))
+        self.assertIn("reply from second", ask("continue"))
+        self.assertIn("private ledger", str(builder.calls[-1]))
+        self.assertNotIn("one-off question", str(builder.calls[-1]))
+        self.assertFalse(fast.calls)
+        self.quit(m, p)
+
+    def test_auto_shows_the_pool_sharing_boundary_and_idle_low_context(self):
+        m, p, ask, fast, builder = self.start_pool(external=True)
+        ask("/agent auto")
+        ask("/pool @fast context=580")
+        self.assertIn("shared with Auto workers", ask("/memory"))
+        self.assertIn("context unknown", ask("/context"))
+        self.server.choice = dict(agentId="builder", abstained=False)
+        ask("Implement checkout")
+        profiles = self.server.calls[-1][1]["candidates"]
+        info = next(c for c in profiles if c["id"] == "fast")
+        self.assertIn("low context", info.get("sharedContext", ""))
+        self.assertNotIn("580", str(profiles))
+        self.assertFalse(fast.calls)
+        self.quit(m, p)
+
+    def test_auto_external_specialist_private_thread_stays_with_owner(self):
+        self.env["HOME"] = str(self.root.parent)
+        custom = self.root / "agents.json"
+        first = json.loads(custom.read_text())[0]
+        first["sharedContext"] = "Public Rust specialty"
+        other = dict(id="ops", name="Ops", capabilities=["operate services"], model="ops-model")
+        custom.write_text(json.dumps([first, other]))
+        m, p, ask = self.interactive("--agent", "auto")
+        ask()
+        ask("implement the checkout retry logic")
+        self.server.choice = dict(agentId="ops", abstained=False)
+        ask("please continue")
+        self.assertEqual(len(self.server.calls), 3)
+        self.assertEqual(self.server.calls[-1][1]["model"], "coder")
+        self.assertIn("checkout", str(self.server.calls[-1]))
+        ask("/compact")
+        ask("keep going")
+        self.assertIn("please continue", str(self.server.calls[-1]))
+        self.assertNotIn("checkout", str(self.server.calls[-1]))
+        ask("explain service quotas")
+        router = self.server.calls[-2][1]
+        hint = next(c["sharedContext"] for c in router["candidates"] if c["id"] == "rust")
+        self.assertIn("Public Rust specialty", hint)
+        self.assertIn("current owner", hint)
+        self.assertNotIn("checkout", str(router))
+        self.assertNotIn("Keep this local", str(router))
+        self.assertEqual(self.server.calls[-1][1]["model"], "ops-model")
+        self.assertNotIn("please continue", str(self.server.calls[-1]))
+        ask("/agent solo")
+        ask("hello")
+        self.assertNotIn("service quotas", str(self.server.calls[-1]))
+        self.quit(m, p)
+
+    def test_auto_compaction_and_limits_respect_opt_out_and_failed_turns(self):
+        m, p, ask, fast, builder = self.start_pool()
+        ask("/agent auto")
+        ask("/backup off")
+        ask("/pool @builder context=1200")
+        builder.answer = "old transcript " + "z" * 4000
+        ask("Build a calendar")
+        builder.answer = ""
+        self.assertIn("compact context", ask("continue"))
+        self.assertEqual(len(builder.calls[-1]["messages"]), 2)
+        self.assertIn("calendar", str(builder.calls[-1]))
+        self.assertNotIn("old transcript", str(builder.calls[-1]))
+        self.assertFalse(fast.calls)
+        fast.status = 401
+        self.assertIn("Access denied", ask("unrelated question"))
+        self.assertIn("reply from second", ask("keep going"))
+        self.assertIn("reply from second", str(builder.calls[-1]))
+        ask("/pool @builder limit=3")
+        self.assertIn("Previous worker is at its limit", ask("continue"))
+        self.assertEqual((len(fast.calls), len(builder.calls)), (1, 3))
+        fast.status = 200
+        ask("/backup auto")
+        self.assertIn("reply from first", ask("continue"))
+        self.assertNotIn("reply from second", str(fast.calls[-1]))
+        self.assertIn("calendar", str(fast.calls[-1]))
+        self.quit(m, p)
+
+    def test_auto_fallback_then_resume_tracks_the_worker_that_answered(self):
+        m, p, ask, fast, builder = self.start_pool(keyless=True)
+        for name in ["builder", "fast"]:
+            ask("/pool save @" + name)
+        self.quit(m, p)
+        m, p, ask = self.interactive("--session", "continuity", "--agent", "auto", "--backup", "auto")
+        ask()
+        fast.status = 429
+        self.assertIn("reply from second", ask("What does the checkout fee cover?"))
+        self.quit(m, p)
+        fast.status = 200
+        m, p, ask = self.interactive("--resume", "continuity")
+        ask()
+        self.assertIn("reply from second", ask("go on"))
+        self.assertIn("checkout fee", str(builder.calls[-1]))
+        self.assertIn("reply from second", str(builder.calls[-1]))
+        self.assertEqual((len(fast.calls), len(builder.calls)), (1, 2))
+        ask("/clear")
+        self.assertIn("reply from first", ask("go on"))
+        self.assertNotIn("checkout fee", str(fast.calls[-1]))
+        self.quit(m, p)
+
+    @unittest.skipUnless(sys.platform == "darwin", "isolated verifier")
+    def test_auto_verified_review_discloses_status_without_private_inputs(self):
+        m, p, ask, reviewer, builder = self.start_pool()
+        ask("/pool @fast role=review")
+        ask("/agent auto")
+        (self.root / "maths.py").write_text("def add(a, b): return a-b\n")
+        (self.root / "check.py").write_text("from maths import add\nassert add(1,2)==3\n")
+        hidden = self.root / "unlisted.py"
+        hidden.write_text("from maths import add\nassert add(7,8)==15, 'local-only'\n")
+        ask("/open maths.py")
+        ask("/test check.py")
+        ask("/guard unlisted.py")
+        builder.answer = json.dumps(dict(before="a-b", after="a+b"))
+        self.assertIn("a+b", ask("/solve repair addition"))
+        self.assertIn("reply from first", ask("review what you just built"))
+        data = lambda: json.loads(reviewer.calls[-1]["messages"][-1]["content"])
+        self.assertIn("passed", data()["verification"])
+        self.assertIn("repair addition", str(data()))
+        self.assertIn("a+b", data()["proposed_change"])
+        self.assertNotIn("unlisted", str(reviewer.calls + builder.calls))
+        self.assertNotIn("local-only", str(reviewer.calls + builder.calls))
+        self.assertNotIn("add(7,8)", str(reviewer.calls + builder.calls))
+        hidden.write_text("# changed\n")
+        ask("go on")
+        self.assertIn("stale", data()["verification"])
+        self.assertNotIn("passed", data()["verification"])
+        self.quit(m, p)
+
     def test_pool_tune_cost_latency_and_call_budget(self):
         m, p, ask, a, b = self.start_pool()
         ask("/pool @fast role=general cost=5")

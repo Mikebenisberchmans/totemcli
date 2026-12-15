@@ -507,6 +507,28 @@ impl Proposal {
         Source::validate_inputs(root, self.files().map(|f| &f.source).chain(&self.checked))
     }
 
+    // Share a verdict only. Test files, paths and captured output stay local.
+    pub fn check_status(&self, root: &Path, applied: bool) -> &'static str {
+        if self.check_failed {
+            return "Checks failed or did not finish.";
+        }
+        if self.checked.is_empty() {
+            return "No checks recorded.";
+        }
+        let current = if applied {
+            self.files()
+                .all(|f| Source::read(root, &f.source.path).is_ok_and(|s| s.text == f.revised))
+                && Source::validate_inputs(root, self.checked.iter()).is_ok()
+        } else {
+            self.validate_base(root).is_ok()
+        };
+        if current {
+            "TotemCLI ran the configured checks on this change in isolation. They passed. Test contents and coverage are not provided."
+        } else {
+            "Inputs changed. Earlier check results are stale."
+        }
+    }
+
     pub fn apply(&self, root: &Path) -> Result<()> {
         ensure!(
             !self.check_failed,

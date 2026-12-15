@@ -213,6 +213,41 @@ impl Member {
         self.left() != Some(0) && self.usage().tokens != Some(0)
     }
 
+    pub fn fits(&self, tokens: usize) -> bool {
+        self.left() != Some(0)
+            && self.spec.context.is_none_or(|n| n >= tokens)
+            && self.usage().tokens.is_none_or(|n| n >= tokens)
+    }
+
+    pub fn free_percent(&self, tokens: usize) -> Option<usize> {
+        self.spec
+            .context
+            .map(|max| ((max.saturating_sub(tokens) as u128 * 100) / max as u128) as usize)
+    }
+
+    pub fn score(&self, work: crate::routing::Work) -> u32 {
+        let fit = if self.spec.role == work.role() {
+            0
+        } else if self.spec.role == "general" {
+            40
+        } else {
+            75
+        };
+        let cost = u32::from(self.spec.cost.unwrap_or(50));
+        let speed = (self.usage().latency_ms.unwrap_or(2000) / 100).min(100) as u32;
+        let scarce = match self.left() {
+            Some(1) => 80,
+            Some(2..=5) => 30,
+            _ => 0,
+        };
+        fit + scarce
+            + if work == crate::routing::Work::Chat {
+                cost + speed
+            } else {
+                cost / 4 + speed / 4
+            }
+    }
+
     pub fn summary(&self) -> String {
         let usage = self.usage();
         let mut row = format!(
@@ -463,76 +498,6 @@ impl Pool {
         m.agent = next.agent();
         m.spec = next;
         Ok(())
-    }
-
-    // Rank locally before an optional external router. Known hard limits
-    // exclude a worker. Preferences break ties between compatible models.
-    pub fn ranked(&self, task: &str, extra_bytes: usize) -> Vec<&Member> {
-        let lower = task.to_ascii_lowercase();
-        let tokens = (task.len() + extra_bytes).div_ceil(3) + 512;
-        let word = |needle: &&str| {
-            lower
-                .split(|c: char| !c.is_alphanumeric() && c != '-')
-                .any(|w| w == *needle)
-        };
-        let review = ["review", "audit", "regression", "critique"]
-            .iter()
-            .any(word);
-        let complex = tokens > 4000
-            || task.len() > 600
-            || [
-                "implement",
-                "build",
-                "design",
-                "refactor",
-                "debug",
-                "repair",
-                "migration",
-                "multi-file",
-                "architecture",
-                "fix",
-            ]
-            .iter()
-            .any(word);
-        let role = if review {
-            "review"
-        } else if complex {
-            "build"
-        } else {
-            "fast"
-        };
-        let mut candidates = self
-            .members
-            .iter()
-            .filter(|m| {
-                m.left() != Some(0)
-                    && m.spec.context.is_none_or(|n| n >= tokens)
-                    && m.usage().tokens.is_none_or(|n| n >= tokens)
-            })
-            .collect::<Vec<_>>();
-        candidates.sort_by_cached_key(|m| {
-            let fit = if m.spec.role == role {
-                0
-            } else if m.spec.role == "general" {
-                40
-            } else {
-                75
-            };
-            let cost = i64::from(m.spec.cost.unwrap_or(50));
-            let speed = (m.usage().latency_ms.unwrap_or(2000) / 100).min(100) as i64;
-            let scarce = match m.left() {
-                Some(1) => 80,
-                Some(2..=5) => 30,
-                _ => 0,
-            };
-            fit + scarce
-                + if complex || review {
-                    cost / 4 + speed / 4
-                } else {
-                    cost + speed
-                }
-        });
-        candidates
     }
 }
 

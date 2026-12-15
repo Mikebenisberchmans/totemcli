@@ -203,10 +203,17 @@ impl State {
             .sum()
     }
     pub fn trim_history(&mut self, window: Window) {
+        Self::trim_pairs(&mut self.history, window);
+        if let Some(last) = self.routes.last_mut() {
+            Self::trim_pairs(&mut last.history, window);
+        }
+    }
+
+    pub(crate) fn trim_pairs(history: &mut Vec<Value>, window: Window) {
         let (pairs, bytes) = window.budget();
         let mut total = 0;
-        let mut first = self.history.len();
-        for exchange in self.history.rchunks_exact(2).take(pairs) {
+        let mut first = history.len();
+        for exchange in history.rchunks_exact(2).take(pairs) {
             total += exchange
                 .iter()
                 .filter_map(|v| v["content"].as_str())
@@ -218,9 +225,9 @@ impl State {
             first -= 2;
         }
         // A long last answer must not evict the question it answers.
-        if first == self.history.len() && first >= 2 {
+        if first == history.len() && first >= 2 {
             first -= 2;
-            let pair = &mut self.history[first..];
+            let pair = &mut history[first..];
             let question = pair[0]["content"].as_str().map_or(0, str::len);
             let answer = pair[1]["content"].as_str().map_or(0, str::len);
             let left = question.min(bytes - answer.min(bytes / 2));
@@ -235,7 +242,7 @@ impl State {
                 }
             }
         }
-        self.history.drain(..first);
+        history.drain(..first);
     }
 }
 
@@ -331,12 +338,47 @@ impl Turn {
         session: &Session,
         model: &str,
         agent: Option<&Agent>,
-        messages: &[Value],
+        messages: &mut [Value],
         output: Output,
         images: &[crate::images::Image],
     ) -> Result<String> {
+        // Compute the estimate at dispatch, including on a retry. Never put a
+        // provider's own budget in the transcript or the next worker's prompt.
+        let used = || {
+            crate::routing::estimate(
+                messages
+                    .iter()
+                    .skip(1)
+                    .filter_map(|m| m["content"].as_str())
+                    .map(str::len)
+                    .sum(),
+            )
+        };
+        let member = model
+            .strip_prefix('@')
+            .and_then(|id| session.provider.pool.get(id));
+        let available = member
+            .filter(|m| m.spec.context.is_some() && images.is_empty())
+            .and_then(|m| m.free_percent(used()));
+        let original_len = if let Some(worker) = member
+            && let Value::String(system) = &mut messages[0]["content"]
+        {
+            let n = system.len();
+            system.push_str(&format!(
+                "\nYou are @{} ({}).",
+                worker.spec.id, worker.spec.role
+            ));
+            if let Some(percent) = available {
+                system.push_str(&format!(
+                    " Estimated context free after this input: ~{percent}%."
+                ));
+            }
+            Some(n)
+        } else {
+            None
+        };
         let request = session.provider.chat(model, messages, output, images);
-        if session.interactive
+        let result = if session.interactive
             && totemcli::styled()
             && (output != Output::Silent || !session.jobs.running())
         {
@@ -346,7 +388,13 @@ impl Turn {
             crate::terminal::reply::run(session, model, id.unwrap_or_default(), request).await
         } else {
             request.await
+        };
+        if let Some(n) = original_len
+            && let Value::String(system) = &mut messages[0]["content"]
+        {
+            system.truncate(n);
         }
+        result
     }
 
     pub fn new(ordinary: bool, target: &str, agent: Option<&Agent>) -> Self {
@@ -399,7 +447,7 @@ impl Turn {
             session,
             self.model(primary),
             agent.filter(|_| self.model(primary) == primary),
-            &messages,
+            &mut messages,
             output,
             &session.images,
         )
@@ -419,17 +467,19 @@ impl Turn {
             .and_then(|v| v["content"].as_str())
             .context("Missing worker request")?;
         let mut data: Value = serde_json::from_str(content)?;
+        if let Some(request) = data.as_object_mut() {
+            request.remove("your_prior_task");
+            if request.remove("review_topics").is_some() {
+                request.remove("handoff");
+            }
+        }
+        session
+            .state
+            .context(&mut data, !self.pooled_auto || self.pooled_context, true);
         let pooled = session.state.settings.auto_backup && primary.starts_with('@');
         let backup = if pooled {
             let task = data["task"].as_str().unwrap_or_default();
-            let size = content.len().saturating_sub(task.len());
-            session
-                .provider
-                .pool
-                .ranked(task, size)
-                .into_iter()
-                .find(|m| m.agent.model != primary)
-                .map(|m| m.agent.model.as_str())
+            session.pool_backup(primary, task, data.to_string().len(), self.pooled_context)
         } else {
             session.backup_target()
         };
@@ -446,9 +496,6 @@ impl Turn {
         validate()?;
         // Preserve the current task, selected files, pending diff and checks.
         // Never forward the conversation transcript or invoke a summarizer.
-        session
-            .state
-            .context(&mut data, !self.pooled_auto || self.pooled_context, true);
         if destination != primary {
             if let Some(original) = plain {
                 messages[0]["content"] = original;
@@ -457,7 +504,7 @@ impl Turn {
                 request.remove("discussion_file");
             }
         }
-        let compact = [
+        let mut compact = [
             messages[0].clone(),
             json!({"role":"user","content":data.to_string()}),
         ];
@@ -476,7 +523,7 @@ impl Turn {
             session,
             destination,
             agent.filter(|_| destination == primary),
-            &compact,
+            &mut compact,
             output,
             &[],
         )
@@ -520,6 +567,7 @@ impl Turn {
 
 impl Session {
     pub fn handoff(&mut self, model: String, agent: String) {
+        self.state.routes.clear();
         if self.state.model != model {
             self.state.trim_history(Window::Lean);
             self.state.model = model;
@@ -623,6 +671,9 @@ impl Session {
                 self.state.settings.backup.clear();
             }
         }
+        if agent != "auto" {
+            self.state.routes.clear();
+        }
         self.state.settings.agent = if agent == "solo" || direct {
             String::new()
         } else {
@@ -652,31 +703,49 @@ impl Session {
         let state = &self.state;
         let window = state.settings.window;
         let (pairs, bytes) = window.budget();
+        let current = state
+            .routes
+            .last()
+            .map(|a| a.history.as_slice())
+            .filter(|v| !v.is_empty())
+            .unwrap_or(&state.history);
         println!(
             "  {} · {}/{} turns · {} / {} bytes of chat",
             window.name(),
-            state.history.len() / 2,
+            current.len() / 2,
             pairs,
-            state.history_bytes(),
+            current
+                .iter()
+                .filter_map(|m| m["content"].as_str())
+                .map(str::len)
+                .sum::<usize>(),
             bytes
         );
-        println!("  lean  1 turn    balanced  6 turns    deep  24 turns");
-        println!(
-            "  {} active decisions · /memory to inspect",
-            state.decisions.len()
-        );
-        println!(
-            "  Goal {} · {} editable · {} checks and helpers · {} private guards",
-            if state.goal.is_empty() {
-                "unset"
-            } else {
-                "retained"
-            },
-            state.file.iter().count() + state.added.len(),
-            state.inputs.len(),
-            state.guards.len()
-        );
-        if let Some(backup) = self.backup_target() {
+        let mut details = Vec::new();
+        if !state.goal.is_empty() {
+            details.push("Goal retained".into());
+        }
+        for (count, label) in [
+            (state.decisions.len(), "decision"),
+            (
+                state.file.iter().count() + state.added.len(),
+                "editable file",
+            ),
+            (state.inputs.len(), "check input"),
+            (state.guards.len(), "private guard"),
+        ] {
+            if count > 0 {
+                let suffix = if count == 1 { "" } else { "s" };
+                details.push(format!("{count} {label}{suffix}"));
+            }
+        }
+        if !details.is_empty() {
+            println!("  {} · /memory", details.join(" · "));
+        }
+        self.routing_status();
+        if state.settings.auto_backup && state.model.starts_with('@') {
+            println!("  Auto backup · checks capacity at handoff · no transcript");
+        } else if let Some(backup) = self.backup_target() {
             println!(
                 "  On a limit → {} · task, goal, decisions and inputs · no transcript",
                 clean(backup)

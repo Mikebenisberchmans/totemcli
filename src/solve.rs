@@ -545,6 +545,12 @@ impl Session {
             named: group.as_ref().is_some_and(|group| !group.names.is_empty()),
         };
         let mut turn = Turn::default();
+        let scope = crate::routing::Scope::repair(
+            &job.files,
+            &job.tests[..self.state.inputs.len()],
+            pin.is_empty(),
+        );
+        let mut routed = None;
         let summoned;
         let pair = if let Some(group) = group {
             let target = if !group.names.is_empty() {
@@ -554,7 +560,7 @@ impl Session {
             } else {
                 &self.state.settings.agent
             };
-            let agent = self.select(target, task).await?;
+            let agent = self.select(target, task, scope).await?.agent;
             if reviewed && !job.named {
                 turn = Turn::new(true, target, agent);
             }
@@ -664,16 +670,33 @@ impl Session {
             } else {
                 pin
             };
-            let worker = self.select(pin, task).await?;
+            let worker = self.select(pin, task, scope).await?.agent;
             turn = Turn::new(ordinary, pin, worker);
             if pin == "@auto" {
                 job.validate()?;
             }
-            job.candidate(worker, &mut turn).await?
+            let patch = job.candidate(worker, &mut turn).await?;
+            if ordinary
+                && pin == "@auto"
+                && let Some(a) = worker
+            {
+                let model = turn.model(a.model(&self.state.model));
+                routed = Some((
+                    model.strip_prefix('@').unwrap_or(&a.id).to_owned(),
+                    model.to_owned(),
+                ));
+            }
+            patch
         };
         best.checked = job.tests;
         best.validate_base(&self.root)?;
         turn.finish(self);
+        if let Some((id, model)) = routed {
+            if model.starts_with('@') {
+                self.accept_worker(model, task, true, false);
+            }
+            self.state.record_route(id, task, true);
+        }
         if conversational {
             self.remember_task(task);
             best.show_review();

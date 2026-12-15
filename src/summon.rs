@@ -368,7 +368,7 @@ fn name<'a>(input: &mut &'a str) -> Option<&'a str> {
     Some(id)
 }
 
-fn intro(mut line: &str) -> &str {
+pub(crate) fn intro(mut line: &str) -> &str {
     for _ in 0..5 {
         if take(
             &mut line,
@@ -935,6 +935,8 @@ impl Session {
             eprintln!("  {stopped} of {count} stopped");
         } else if !edit && conversational {
             replies.sort();
+            // An aggregate answer has no single owner.
+            self.state.routes.clear();
             self.record_chat(task, replies.join("\n\n"));
         }
         Ok(())

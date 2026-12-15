@@ -30,6 +30,8 @@ pub struct State {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub review: Option<crate::solve::SavedReview>,
     pub history: Vec<Value>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub routes: Vec<crate::routing::Activity>,
     #[serde(default)]
     pub goal: String,
     #[serde(default)]
@@ -54,6 +56,7 @@ pub struct State {
 
 impl State {
     pub fn forget(&mut self) {
+        self.routes.clear();
         self.goal.clear();
         self.latest.clear();
         self.turn = 0;
