@@ -476,6 +476,18 @@ class Terminal(Preferences, PoolTests, McpTests, unittest.TestCase):
         self.server.streams = {"personal": 'data: {"choices":[{"delta":{"content":"hello"}}]}\n\ndata: [DONE]'}
         self.assertEqual(self.run_cli("test").strip(), "hello")
 
+    def test_large_stream_preserves_escaped_unicode_and_first_choice(self):
+        values = [f"{i} ✓\n" for i in range(3000)]
+        chunks = [
+            json.dumps({"choices": [{"delta": {"content": value}},
+                                    {"delta": {"content": "other"}}]}, ensure_ascii=False)
+            for value in values
+        ]
+        self.server.streams = {"personal": "".join(
+            f": ping\r\ndata: {chunk}\r\n\r\n" for chunk in chunks
+        ) + "data: [DONE]"}
+        self.assertEqual(self.run_cli("test").rstrip("\n"), "".join(values).rstrip("\n"))
+
     def test_model_router_accepts_one_wrapped_decision(self):
         self.env.pop("TOTEMCODE_ROUTER_URL")
         for reply in ('```json\n{"agentId":"RUST"}\n```', 'Here: {"agentId":"Rust"} (best match)'):
@@ -2292,6 +2304,33 @@ time.sleep(12)
         self.env["TOTEMCODE_BASE_URL"] += "/different"
         self.run_cli("--resume", "memory", "private", success=False)
         self.assertEqual(len(self.server.calls), 3)
+
+    @unittest.skipUnless(sys.platform == "darwin", "macOS verifier")
+    def test_equivalent_failed_edits_are_only_checked_once(self):
+        source = self.root / "maths.py"
+        original = "def add(left,right): return left - right\n"
+        source.write_text(original)
+        (self.root / "constants.py").write_text("ZERO = 0\n")
+        (self.root / "checks.py").write_text(
+            "from maths import add\nassert add(2,3)==5\n"
+        )
+        self.server.edits = [
+            [{"file": 1, "before": "left - right", "after": "left * right"}],
+            [{"file": 1, "before": "-", "after": "*"}],
+        ]
+        result = subprocess.run(
+            [CLI, "--file", "maths.py", "--add", "constants.py", "--test",
+             "checks.py", "--solve", "fix addition"],
+            cwd=self.root, env=self.env, text=True, capture_output=True, timeout=10,
+        )
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(result.stdout, "")
+        self.assertEqual(result.stderr.count("checking proposed changes"), 1)
+        self.assertIn("repeated the failing change", result.stderr)
+        self.assertEqual(source.read_text(), original)
+        self.assertEqual(len(self.server.calls), 2)
+        retry = json.loads(self.server.calls[1][1]["messages"][-1]["content"])["retry"]
+        self.assertIn("different edit", retry["instruction"])
 
     @unittest.skipUnless(sys.platform == "darwin", "macOS verifier")
     def test_retry_pair_and_saved_diff(self):

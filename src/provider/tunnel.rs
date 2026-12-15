@@ -148,9 +148,9 @@ pub async fn serve() -> Result<()> {
     for line in std::io::stdin().lock().lines() {
         let line = line?;
         ensure!(line.len() <= 200_000, "Router request too large");
-        let payload: Value = serde_json::from_str(&line)?;
+        serde_json::from_str::<Value>(&line)?;
         let response = provider
-            .request(url, "TOTEMCLI_ROUTER_KEY", Some(payload))
+            .request(url, "TOTEMCLI_ROUTER_KEY", Some(line.into_bytes()))
             .await?;
         let decision = read_json(response).await?;
         ensure!(decision.get("agentId").is_some(), "Invalid router decision");

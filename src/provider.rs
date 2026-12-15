@@ -106,6 +106,13 @@ pub struct Provider {
     tunnel: Option<tunnel::Tunnel>,
 }
 
+#[derive(Serialize)]
+struct ChatRequest<'a> {
+    model: &'a str,
+    messages: Cow<'a, [Value]>,
+    stream: bool,
+}
+
 // Keep the same in-flight request. A slow response never triggers a new call.
 async fn wait_for<T>(service: &str, request: impl Future<Output = T>) -> T {
     if std::io::stderr().is_terminal() && !reply::active() {
@@ -175,13 +182,16 @@ impl Provider {
         self.tunnel.is_some()
     }
 
-    async fn request(&self, url: &str, key: &str, body: Option<Value>) -> Result<Response> {
+    async fn request(&self, url: &str, key: &str, body: Option<Vec<u8>>) -> Result<Response> {
         let http = self
             .http
             .as_ref()
             .map_err(|err| anyhow::anyhow!("HTTP client unavailable: {err}"))?;
         let mut req = match body {
-            Some(data) => http.post(url).json(&data),
+            Some(data) => http
+                .post(url)
+                .header(reqwest::header::CONTENT_TYPE, "application/json")
+                .body(data),
             None => http.get(url),
         };
         if key == "TOTEMCLI_API_KEY" && self.connected() {
@@ -322,10 +332,15 @@ impl Provider {
             output.print(&answer)?;
             return Ok(answer);
         }
-        let stream = output != Output::Silent;
-        let mut body = json!({"model": model, "messages": messages, "stream": stream});
+        // Serialize history and attached files directly. Only image requests
+        // need to turn the last message into a multipart content array.
+        let mut messages = Cow::Borrowed(messages);
         if !images.is_empty() {
-            let content = &mut body["messages"][messages.len() - 1]["content"];
+            let last = messages
+                .to_mut()
+                .last_mut()
+                .context("Missing image prompt")?;
+            let content = &mut last["content"];
             let mut parts = vec![json!({"type":"text","text":content.take()})];
             parts.extend(images.iter().map(crate::images::Image::url));
             *content = Value::Array(parts);
@@ -334,7 +349,11 @@ impl Provider {
             .request(
                 &format!("{}/chat/completions", self.base),
                 "TOTEMCLI_API_KEY",
-                Some(body),
+                Some(serde_json::to_vec(&ChatRequest {
+                    model,
+                    messages,
+                    stream: output != Output::Silent,
+                })?),
             )
             .await?;
         if let Some(member) = member {
@@ -385,10 +404,8 @@ impl Provider {
             } else {
                 payload
             };
-            ensure!(
-                serde_json::to_vec(&body)?.len() <= 200_000,
-                "Router request too large"
-            );
+            let body = serde_json::to_vec(&body)?;
+            ensure!(body.len() <= 200_000, "Router request too large");
             let r = self.request(url, "TOTEMCLI_ROUTER_KEY", Some(body)).await?;
             let value = read_json(r).await?;
             if chat {
@@ -644,9 +661,11 @@ async fn stream_text(mut response: Response, output: Output) -> Result<String> {
         };
         total += bytes.len();
         ensure!(total <= LIMIT, "Stream too large");
-        for part in bytes.split_inclusive(|&b| b == b'\n') {
-            if part.last() != Some(&b'\n') {
-                pending.extend_from_slice(part);
+        let mut start = 0;
+        for end in memchr::memchr_iter(b'\n', &bytes) {
+            let part = &bytes[start..end];
+            start = end + 1;
+            if part.is_empty() && pending.is_empty() {
                 continue;
             }
             let line = if pending.is_empty() {
@@ -660,6 +679,9 @@ async fn stream_text(mut response: Response, output: Output) -> Result<String> {
             if stopped {
                 break;
             }
+        }
+        if !stopped {
+            pending.extend_from_slice(&bytes[start..]);
         }
         waiting &= text.is_empty();
         if output != Output::Silent
@@ -710,7 +732,8 @@ struct Choice<'a> {
 #[derive(Deserialize)]
 struct Event<'a> {
     #[serde(default, borrow)]
-    choices: Vec<Choice<'a>>,
+    // One choice per delta is by far the common case. Keep it on the stack.
+    choices: smallvec::SmallVec<[Choice<'a>; 1]>,
     error: Option<Box<Value>>,
 }
 

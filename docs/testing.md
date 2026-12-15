@@ -14,6 +14,33 @@ For the slow-response and hard-stop checks, use `TC_BUILD=release TC_SLOW_TESTS=
 
 The latency test measures startup, a saved session's `/status` command and a synthetic stream of 6,000 small events with and without session storage. It also creates a proposed edit to a 120 KiB file and verifies that `--resume --diff` returns an identical patch. Saving includes process startup, a loopback model response, validating the edit and writing the checkpoint. Resuming includes process startup, loading the checkpoint, checking the base and printing the diff. To compare two binaries, give the script both paths. It alternates the order and discards three warm-ups.
 
+## Compare one-shot CLI overhead
+
+Build the release binary first. The optional comparison accepts paths to local
+executables. It never installs a CLI or needs a provider key. Run it on macOS
+or Linux. Omit any optional binary to skip it.
+
+```sh
+python3 tests/harness.py -n 30 --pi-bolt /path/to/pi --dsh /path/to/dsh > /tmp/turns.jsonl
+python3 tests/harness.py -n 100 --baseline /path/to/previous/totemcli > /tmp/revisions.jsonl
+```
+
+Use the native [Pi-Bolt](https://github.com/opensec-git/Pi-Bolt) binary and put
+a supported Node version on PATH for [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness).
+The adapters were tested with Pi-Bolt 1.4.9, DSH 0.3.0-rc.2 and Node 24.24.0.
+Pi runs in offline print mode without session storage. DSH runs its headless
+profile with the title call and tools disabled. It still persists a session.
+Each CLI gets a temporary home and an empty project. The runner rejects extra
+requests, tool schemas, missing prompts, nonzero exits and changed replies.
+
+Each trial starts a fresh process. The runner rotates launch order and skips
+two warmups per stream size. Each JSON line gives cumulative milliseconds from
+launch to receipt of the request body (`request_ms`), the first stdout bytes
+(`first_ms`) and process exit (`wall_ms`). Group by client and event count.
+Subtract request time from wall time per trial to isolate response handling
+and shutdown. These loopback replays measure CLI overhead. Report live model
+latency, correctness and file-edit workflows separately.
+
 ## Multi-provider routing
 
 ```sh
