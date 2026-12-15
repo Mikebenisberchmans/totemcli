@@ -12,6 +12,9 @@ while [ -L "$entry" ]; do
         *) entry=${entry%/*}/$link ;;
     esac
 done
+# macOS preserves .bin/../ in the executable path, hiding local npm installs
+# from /update. Resolve the bin directory without changing the project cwd.
+bin=$(CDPATH='' cd -P "${entry%/*}" && pwd -P)
 case "$(command -p uname -sm)" in
     'Darwin arm64') target=darwin-arm64 ;;
     'Darwin x86_64') target=darwin-x64 ;;
@@ -19,4 +22,4 @@ case "$(command -p uname -sm)" in
     'Linux x86_64') target=linux-x64 ;;
     *) echo 'TotemCLI supports macOS and Linux on arm64 and x64.' >&2; exit 1 ;;
 esac
-exec "${entry%/*}/$target/totemcli" "$@"
+exec "$bin/$target/totemcli" "$@"

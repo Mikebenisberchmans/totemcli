@@ -268,6 +268,16 @@ class Terminal(Preferences, PoolTests, McpTests, unittest.TestCase):
         directory.mkdir(mode=0o700)
         version = self.run_cli("--version").split()[1]
         cache = directory / "release-status"
+        executable = CLI.resolve()
+        hint = "releases/latest"
+        if "_npx" in executable.parts:
+            hint = "npx totemcli@latest"
+        elif any(p.match("lib/node_modules/totemcli") for p in executable.parents):
+            hint = "npm install -g totemcli@latest"
+        elif any(p.match("node_modules/totemcli") for p in executable.parents):
+            hint = "npm install totemcli@latest"
+        elif executable.match(".cargo/bin/totemcli"):
+            hint = "cargo install --locked"
         for columns in (0, 45, 110):
             with self.subTest(columns=columns):
                 if columns:
@@ -281,7 +291,7 @@ class Terminal(Preferences, PoolTests, McpTests, unittest.TestCase):
                     self.assertIn("\x1b[1;92m", intro)
                 if columns != 45:
                     self.assertIn(f"v{version} → v99.10.1", intro)
-                self.assertIn("releases/latest", ask("/update"))
+                self.assertIn(hint, ask("/update"))
                 self.quit(m, p)
         self.env["NO_COLOR"] = "1"
         cache.write_text(json.dumps({"checked": int(time.time()), "installed": "0.1.9", "latest": version}))
