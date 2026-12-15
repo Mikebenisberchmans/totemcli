@@ -457,7 +457,24 @@ impl Session {
                 "That file isn't selected. Use /open to switch files first."
             );
         }
-        if (reviewed || conversational) && self.state.file.is_none() && self.state.inputs.is_empty()
+        if conversational && let Some(path) = crate::summon::new_source(task)? {
+            ensure!(
+                matches!(resolved, std::borrow::Cow::Borrowed(_)),
+                "Name the new file directly in your request."
+            );
+            if self.state.file.is_none() {
+                self.create(path, false)?;
+                self.clear_last_check();
+                self.discussion = None;
+            } else {
+                ensure!(
+                    self.state.created.iter().any(|name| name == path),
+                    "{path} already exists. Refusing to overwrite it."
+                );
+            }
+        } else if (reviewed || conversational)
+            && self.state.file.is_none()
+            && self.state.inputs.is_empty()
         {
             let plan = crate::workspace::plan::discover_target(
                 &self.root,

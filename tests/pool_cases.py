@@ -139,6 +139,39 @@ class PoolTests:
         self.assertFalse(self.server.calls)
         self.quit(m, p)
 
+    def test_new_source_matches_preview_and_never_overwrites(self):
+        m, p, ask, fast, builder = self.start_pool(keyless=True)
+        ask("/agent auto")
+        first = "Implement inventory reconciliation. Keep the threshold at 42."
+        self.assertIn("reply from second", ask(first))
+        task = "create a new file utils.py"
+        self.assertIn("@builder", ask("/route " + task))
+        dest = self.root / "utils.py"
+        dest.write_text("existing content\n")
+        self.assertIn("Refusing to overwrite", ask(task))
+        self.assertEqual(dest.read_text(), "existing content\n")
+        dest.unlink()
+        self.assertIn("one new", ask("create a new file notes.md based on add.rs"))
+        self.assertIn("existing project directory", ask("create a new file missing/utils.py"))
+        self.assertEqual(len(builder.calls), 1)
+        builder.answer = json.dumps(dict(before="", after="threshold = 42\n"))
+        self.assertIn("Untested change", ask(task))
+        self.assertFalse(dest.exists())
+        data = json.loads(builder.calls[-1]["messages"][-1]["content"])
+        self.assertEqual(data["file"], dict(path="utils.py", text="", create=True))
+        self.assertIn(first, str(data))
+        dest.write_text("intervening change\n")
+        self.assertIn("Refusing to overwrite", ask("apply it"))
+        self.assertEqual(dest.read_text(), "intervening change\n")
+        dest.unlink()
+        self.assertIn("Applied", ask("apply it"))
+        self.assertIn("Refusing to overwrite", ask("please add a new file named `./utils.py`"))
+        self.assertIn("isn't selected", ask("create another.py"))
+        self.assertEqual(dest.read_text(), "threshold = 42\n")
+        self.assertEqual(len(builder.calls), 2)
+        self.assertFalse(fast.calls or self.server.calls)
+        self.quit(m, p)
+
     def test_auto_continuation_uses_actual_owner_without_router_or_one_off(self):
         m, p, ask, fast, builder = self.start_pool(external=True)
         self.server.choice = {"agentId": "builder", "abstained": False}

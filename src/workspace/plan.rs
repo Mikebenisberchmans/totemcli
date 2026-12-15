@@ -465,7 +465,10 @@ async fn inventory(root: &Path, guards: &[String]) -> Result<BTreeSet<String>> {
         .stdin(Stdio::null())
         .stderr(Stdio::null())
         .stdout(Stdio::piped())
-        .spawn()?;
+        .spawn()
+        .context(
+            "Git is required for project discovery. Use /open PATH to select a file directly.",
+        )?;
     let mut inventory = Vec::new();
     git.stdout
         .take()

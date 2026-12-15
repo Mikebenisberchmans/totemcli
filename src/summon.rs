@@ -361,6 +361,36 @@ pub fn solo_change(line: &str, focused: bool) -> Option<&str> {
     (path.is_some() || focused && (code || reference)).then_some(task)
 }
 
+// A request for a new file must never turn into a repair of an existing one.
+// Only the direct object can name the destination, not an example later on.
+pub fn new_source(task: &str) -> Result<Option<&str>> {
+    let mut rest = intro(task);
+    let Some(verb) = take(&mut rest, &["create", "add", "build", "implement"]) else {
+        return Ok(None);
+    };
+    take(&mut rest, &["a", "the"]);
+    let new = take(&mut rest, &["new"]).is_some();
+    take(&mut rest, &["python", "rust"]);
+    take(&mut rest, &["source"]);
+    let file = take(&mut rest, &["file", "script", "module"]).is_some();
+    if !file && !new && !verb.eq_ignore_ascii_case("create") {
+        return Ok(None);
+    }
+    if file {
+        take(&mut rest, &["named", "called"]);
+    }
+    let first = rest.split_whitespace().next().unwrap_or_default();
+    let path = crate::workspace::plan::one_source(first);
+    if !file && !first.contains(['.', '/']) {
+        return Ok(None); // e.g. "create a new function in utils.py"
+    }
+    ensure!(
+        path.is_some() && path == crate::workspace::plan::one_source(task),
+        "Name one new Python or Rust source, or use /create PATH first."
+    );
+    Ok(path)
+}
+
 fn declines_reviewed_change(lower: &str) -> bool {
     lower.split_whitespace().any(|w| {
         matches!(
@@ -1117,6 +1147,38 @@ impl Session {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn create_requires_a_single_destination() -> Result<()> {
+        for line in [
+            "create utils.py",
+            "create a new file utils.py with a helper",
+            "please add a Python file named `./utils.py`",
+            "ok build a new module called utils.py.",
+            "implement a new file: utils.py",
+        ] {
+            assert_eq!(new_source(line)?, Some("utils.py"), "{line}");
+        }
+        for line in [
+            "create a new function in utils.py",
+            "add support for utils.py",
+            "implement validation in utils.py",
+        ] {
+            assert_eq!(new_source(line)?, None, "{line}");
+        }
+        for line in [
+            "create a file notes.md using utils.py",
+            "create notes.md using utils.py",
+            "create a new Rust file based on utils.py",
+            "create a file utils.py alongside alpha.py",
+            "create a new file tests/check.py",
+            "create a new file ../utils.py",
+            "create a new file .local/utils.py",
+        ] {
+            assert!(new_source(line).is_err(), "{line}");
+        }
+        Ok(())
+    }
+
     #[test]
     fn direct_verified_repair_requires_explicit_swarm_intent() -> Result<()> {
         let request = swarm("Fix free shipping at $50 using a swarm.", false)?.unwrap();

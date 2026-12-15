@@ -264,7 +264,7 @@ impl Session {
         self.state.created.clear();
     }
 
-    fn create(&mut self, path: &str) -> Result<()> {
+    fn create(&mut self, path: &str, reset: bool) -> Result<()> {
         ensure!(
             self.state.proposal.is_none(),
             "Use /apply or /discard before changing the selection."
@@ -284,8 +284,10 @@ impl Session {
             self.state.file = Some(file.path.clone());
         }
         self.state.created.push(file.path);
-        self.state.routes.clear();
-        self.state.history.clear();
+        if reset {
+            self.state.routes.clear();
+            self.state.history.clear();
+        }
         self.alternatives.clear();
         self.plan = None;
         Ok(())
@@ -665,7 +667,7 @@ impl Session {
             }
             "/fix" => self.fix(arg, true).await?,
             "/create" => {
-                self.create(arg)?;
+                self.create(arg, true)?;
                 self.clear_last_check();
                 self.status();
             }
@@ -1792,7 +1794,7 @@ fn main() -> Result<()> {
         session.add(&extra)?;
     }
     for new_path in created {
-        session.create(&new_path)?;
+        session.create(&new_path, true)?;
     }
     if project {
         eprintln!(

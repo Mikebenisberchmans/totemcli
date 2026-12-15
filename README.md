@@ -391,7 +391,9 @@ Add up to three independent `/guard PATH` or `--guard PATH` checks. Use standalo
 
 ## Change multiple files together
 
-Start with `/open` or `/project`. Use `/add PATH` for an existing file and `/create PATH` for a new file in an existing directory. Select at most eight editable paths. A new path must remain absent through review. All selected sources are sent to the worker on subsequent prompts. Use `/status` to see the selection or `/add clear` to return to the first file. Reopening the same primary file preserves chat, selection, tests and pending work. Opening a different primary source resets the additional selection. Test and helper files stay read-only.
+With no file selected, try `create a new file utils.py with a clamp function`. Naming one new Python or Rust implementation file works even outside Git. Its directory must exist. TotemCLI refuses to overwrite an existing path and checks it again before writing.
+
+For a wider change, start with `/open` or `/project`. Use `/add PATH` for an existing file and `/create PATH` for a new file in an existing directory. Select at most eight editable paths. A new path must remain absent through review. All selected sources are sent to the worker on subsequent prompts. Use `/status` to see the selection or `/add clear` to return to the first file. Reopening the same primary file preserves chat, selection, tests and pending work. Opening a different primary source resets the additional selection. Test and helper files stay read-only.
 
 ```text
 /permissions ask
