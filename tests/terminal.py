@@ -766,10 +766,24 @@ elif "Independently review the proposed change" in turns[0]["content"]:
         print("ERROR: usage_limit_reached", file=sys.stderr)
         sys.exit(1)
     verdict = exe.with_suffix(".verdict")
+    answer = json.dumps(dict(approved=True,reason="Adds both operands.",revise=False))
     if verdict.exists() and not (exe.with_suffix(".accept").exists() and "right + left" in turns[-1]["content"]):
-        print(verdict.read_text())
+        answer = verdict.read_text()
+    if exe.name == "claude":
+        assert sys.argv[sys.argv.index("--output-format") + 1] == "json"
+        assert sys.argv[sys.argv.index("--max-turns") + 1] == "2"
+        schema = json.loads(sys.argv[sys.argv.index("--json-schema") + 1])
+        assert set(schema["required"]) == {"approved", "reason", "revise"}
+        assert schema["additionalProperties"] is False
+        event = exe.with_suffix(".event")
+        if event.exists():
+            print(event.read_text())
+        else:
+            print(json.dumps(dict(type="result",subtype="success",is_error=False,
+                                  result="Ignored extra text.",structured_output=json.loads(answer))))
     else:
-        print(json.dumps(dict(approved=True,reason="Adds both operands.")))
+        assert "--json-schema" not in sys.argv
+        print(answer)
 elif "verification" in json.loads(turns[-1]["content"]):
     print(json.dumps(dict(before="return left + right",after="return left + right\n\ndef multiply(left, right): return left * right")))
 elif "original_failure" in turns[-1]["content"]:
@@ -1209,12 +1223,54 @@ else:
             reply = ask("Fix addition using a swarm.")
             self.assertIn(message, reply)
             self.assertNotIn("Apply this change?", reply)
-            self.assertIn("No pending", ask("/diff"))
             self.assertIn("failed", ask("/jobs 2"))
+            if message == "invalid verdict":
+                self.assertIn("Review required", ask("/diff"))
+                self.assertIn("No pending approval", ask("apply it"))
+                ask("discard it")
+            self.assertIn("No pending", ask("/diff"))
         (self.root / "local.py").write_text("from maths import add\nassert add(3,4)==8\n")
         self.assertIn("failed a local guard", ask("Fix addition using a swarm."))
         self.assertIn("skipped", ask("/jobs 2"))
         self.assertEqual(len((bins / "requests").read_text().splitlines()), 5)
+        self.quit(m, p)
+
+    @unittest.skipUnless(sys.platform == "darwin", "macOS verifier")
+    def test_malformed_review_can_only_retry_the_saved_diff(self):
+        self.env["TOTEMCLI_PERMISSIONS"] = "auto"
+        bins, m, p, ask = self.handoff_fixture("--session", "invalid", "--backup", "auto")
+        event = bins / "claude.event"
+        ok = dict(approved=True, reason="Both operands are added.", revise=False)
+        # A positive answer in the display text cannot replace a structured verdict.
+        envelope = dict(type="result", subtype="success", is_error=False, result=json.dumps(ok))
+        event.write_text(json.dumps(envelope))
+        task = "use a swarm with Codex and Claude to fix addition"
+        self.assertIn("invalid verdict", ask(task))
+        self.assertIn("No pending approval", ask("/apply"))
+        self.quit(m, p)
+        m, p, ask = self.interactive("--resume", "invalid", columns=84)
+        self.assertIn("retry review", ask())
+        self.assertIn("left + right", ask("show the diff"))
+        mode = bins / "claude.mode"
+        mode.write_text("auth")
+        self.assertIn("reviewer unavailable", ask("retry review"))
+        mode.unlink()
+        for change in [dict(is_error=True), dict(subtype="error"), dict(type="assistant"),
+                       dict(structured_output=[True, "yes", False]),
+                       dict(structured_output={**ok, "revise": True})]:
+            event.write_text(json.dumps({**envelope, "structured_output": ok, **change}))
+            self.assertIn("invalid verdict", ask("retry review"))
+            self.assertIn("No pending approval", ask("apply it"))
+        event.unlink()
+        reply = ask("retry review")
+        self.assertIn("Apply this change?", reply)
+        self.assertNotIn("Ignored extra text", reply)
+        self.assertIn("left - right", (self.root / "maths.py").read_text())
+        rows = [json.loads(line) for line in (bins / "requests").read_text().splitlines()]
+        self.assertEqual([name for name, _ in rows], ["codex"] + ["claude"] * 8)
+        self.assertEqual(len({json.loads(msgs[-1]["content"])["proposed_change"] for _, msgs in rows[1:]}), 1)
+        self.assertNotIn("local-only", str(rows))
+        self.assertIn("Applied", ask("yes"))
         self.quit(m, p)
 
     @unittest.skipUnless(sys.platform == "darwin", "macOS verifier")

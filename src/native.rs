@@ -9,6 +9,31 @@ use tokio::{
     process::Command,
 };
 
+// Never infer approval from the text of a Claude result. Read only its
+// structured output. Preserve duplicate fields for the strict verdict parser.
+fn claude_verdict(text: &str) -> Result<String> {
+    use crate::solve::ReviewError::InvalidVerdict;
+    #[derive(serde::Deserialize)]
+    struct Envelope<'a> {
+        r#type: &'a str,
+        subtype: &'a str,
+        is_error: bool,
+        #[serde(borrow)]
+        structured_output: &'a serde_json::value::RawValue,
+    }
+    ensure!(text.trim_start().starts_with('{'), InvalidVerdict);
+    let event: Envelope<'_> = serde_json::from_str(text).map_err(|_| InvalidVerdict)?;
+    let data = event.structured_output.get();
+    ensure!(
+        event.r#type == "result"
+            && event.subtype == "success"
+            && !event.is_error
+            && data.starts_with('{'),
+        InvalidVerdict
+    );
+    Ok(data.to_owned())
+}
+
 pub fn describe(model: &str) -> String {
     let suffix = match Adapter::from_model(model) {
         Some(Adapter::Codex) if model == "codex" => " (CLI default, low effort)",
@@ -321,8 +346,9 @@ impl Adapter {
         directory.permissions(std::os::unix::fs::PermissionsExt::from_mode(0o700));
         let dir = directory.tempdir()?;
         let structured = matches!(self, Self::Claude) && !images.is_empty();
+        let review = matches!(self, Self::Claude) && output == Output::Review;
         let events = matches!(self, Self::Codex)
-            && output != Output::Silent
+            && !output.silent()
             && std::io::stdout().is_terminal()
             && std::io::stdin().is_terminal();
         match self {
@@ -342,13 +368,23 @@ impl Adapter {
                 }
             }
             Self::Claude => {
-                if structured {
+                let format = if review {
+                    ensure!(!structured, "Images stay with one worker.");
+                    cmd.args([
+                        "--max-turns", "2", "--json-schema",
+                        r#"{"type":"object","additionalProperties":false,"required":["approved","reason","revise"],"properties":{"approved":{"type":"boolean"},"reason":{"type":"string"},"revise":{"type":"boolean","description":"True only for a rejected patch with a concrete fixable defect."}}}"#,
+                    ]);
+                    "json"
+                } else if structured {
                     cmd.args(["--input-format", "stream-json", "--verbose"]);
-                }
+                    "stream-json"
+                } else {
+                    "text"
+                };
                 cmd.args([
                     "--print",
                     "--output-format",
-                    if structured { "stream-json" } else { "text" },
+                    format,
                     "--restricted",
                     "--safe-mode",
                     "--tools",
@@ -491,6 +527,9 @@ impl Adapter {
             let help = diagnostic(&stderr).or_else(|| diagnostic(text.as_bytes())).unwrap_or(
                 "No usable reply. Check the installed CLI version, login and model availability.");
             anyhow::bail!("{label} · {} · {status} · {help}", describe(model));
+        }
+        if review {
+            return claude_verdict(&text);
         }
         if structured {
             let reply = text

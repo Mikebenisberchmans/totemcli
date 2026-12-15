@@ -10,7 +10,7 @@ use anyhow::{Result, bail, ensure};
 use serde_json::json;
 mod function;
 mod handoff;
-pub(crate) use handoff::SavedReview;
+pub(crate) use handoff::{ReviewError, SavedReview};
 
 #[derive(PartialEq)]
 pub(crate) enum Mode {

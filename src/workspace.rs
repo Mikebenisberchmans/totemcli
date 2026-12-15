@@ -398,6 +398,22 @@ impl Change {
     }
 }
 
+// Accept a single fenced response. Never extract a fragment from prose or
+// choose among multiple answers. The caller still checks the full JSON value.
+pub(crate) fn json_body(answer: &str) -> &str {
+    let text = answer.trim();
+    if let Some(block) = text.strip_prefix("```").and_then(|s| s.strip_suffix("```"))
+        && let Some(body) = block.strip_prefix("json").or_else(|| {
+            let (language, body) = block.split_once('\n')?;
+            (language.trim().is_empty() || language.trim().eq_ignore_ascii_case("json"))
+                .then_some(body)
+        })
+    {
+        return body.trim();
+    }
+    text
+}
+
 impl Proposal {
     pub fn same_sources(&self, files: &[Source]) -> bool {
         self.files().map(|c| &c.source).eq(files)
@@ -405,12 +421,7 @@ impl Proposal {
 
     pub fn new(files: &[Source], answer: &str) -> Result<Self> {
         ensure!(!files.is_empty(), "Select a source file");
-        let answer = answer.trim();
-        let answer = answer
-            .strip_prefix("```json")
-            .or_else(|| answer.strip_prefix("```\n"))
-            .and_then(|s| s.strip_suffix("```"))
-            .unwrap_or(answer);
+        let answer = json_body(answer);
         let edits = if files.len() == 1 {
             vec![
                 serde_json::from_str::<Edit>(answer)

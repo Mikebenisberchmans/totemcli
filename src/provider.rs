@@ -14,6 +14,7 @@ pub const DEFAULT_BASE: &str = "http://127.0.0.1:11434/v1";
 #[derive(Clone, Copy, PartialEq)]
 pub enum Output {
     Silent,
+    Review,
     Text,
     Greeting,
     WithTools,
@@ -21,9 +22,13 @@ pub enum Output {
 }
 
 impl Output {
+    pub(crate) fn silent(self) -> bool {
+        matches!(self, Self::Silent | Self::Review)
+    }
+
     fn print(self, text: &str) -> Result<()> {
         crate::terminal::before_reply();
-        if self != Self::Silent
+        if !self.silent()
             && !(self == Self::WithTools && Call::parse(text).is_some())
             && !(self == Self::WithMcp && crate::mcp::Call::parse(text).is_some())
         {
@@ -352,7 +357,7 @@ impl Provider {
                 Some(serde_json::to_vec(&ChatRequest {
                     model,
                     messages,
-                    stream: output != Output::Silent,
+                    stream: !output.silent(),
                 })?),
             )
             .await?;
@@ -697,10 +702,7 @@ async fn stream_text(mut response: Response, output: Output) -> Result<String> {
             pending.extend_from_slice(&bytes[start..]);
         }
         waiting &= text.is_empty();
-        if output != Output::Silent
-            && text.len() != printed
-            && (printed != 0 || !output.pending(&text))
-        {
+        if !output.silent() && text.len() != printed && (printed != 0 || !output.pending(&text)) {
             if printed == 0 {
                 crate::terminal::before_reply();
             }

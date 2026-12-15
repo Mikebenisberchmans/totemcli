@@ -373,7 +373,7 @@ impl Turn {
         let request = session.provider.chat(model, messages, output, images);
         let result = if session.interactive
             && totemcli::styled()
-            && (output != Output::Silent || !session.jobs.running())
+            && (!output.silent() || !session.jobs.running())
         {
             let id = agent
                 .map(|a| a.id.as_str())
