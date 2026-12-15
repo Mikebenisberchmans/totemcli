@@ -611,8 +611,9 @@ class Terminal(Preferences, PoolTests, McpTests, unittest.TestCase):
                             transcript += os.read(m, 8192)
                 p.send_signal(sig)
                 p.wait(timeout=3)
+                self.assertGreaterEqual(p.returncode, 0, (sig, working, "unhandled exit signal"))
                 flags = termios.tcgetattr(m)[3]
-                self.assertTrue(flags & termios.ECHO and flags & termios.ICANON)
+                self.assertTrue(flags & termios.ECHO and flags & termios.ICANON and flags & termios.ISIG)
                 if working:
                     pid = int(note.read_text())
                     note.unlink()

@@ -1451,23 +1451,25 @@ fn split(line: &str) -> (&str, &str) {
 }
 
 #[cfg(unix)]
-async fn shutdown() -> Result<()> {
+fn listen_for_shutdown() -> Result<impl Future<Output = Result<()>>> {
     use tokio::signal::unix::{SignalKind, signal};
     let mut term = signal(SignalKind::terminate())?;
     let mut hup = signal(SignalKind::hangup())?;
-    tokio::select! { _ = term.recv() => {}, _ = hup.recv() => {} }
-    Ok(())
+    Ok(async move {
+        tokio::select! { _ = term.recv() => {}, _ = hup.recv() => {} }
+        Ok(())
+    })
 }
 
 #[cfg(not(unix))]
-async fn shutdown() -> Result<()> {
-    std::future::pending().await
+fn listen_for_shutdown() -> Result<impl Future<Output = Result<()>>> {
+    Ok(std::future::pending())
 }
 
 async fn interruptible<T>(task: impl Future<Output = Result<T>>) -> Result<T> {
     tokio::select! {
         biased;
-        signal = shutdown() => {signal?; bail!("Stopped locally.")},
+        signal = listen_for_shutdown()? => {signal?; bail!("Stopped locally.")},
         _ = tokio::signal::ctrl_c() => bail!("Interrupted locally. Remote execution may continue."),
         result = task => result,
     }

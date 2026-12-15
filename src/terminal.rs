@@ -892,14 +892,15 @@ pub async fn run(session: Session, warning: Option<String>) -> Result<()> {
     #[cfg(unix)]
     {
         use nix::sys::termios::{SetArg, tcgetattr, tcsetattr};
-        // Readline waits synchronously. Keep signal delivery live while it owns
-        // the terminal, and let async turns drop their worker and temp guards.
+        // Subscribe before readline can disable echo. A newly spawned watcher
+        // may not run until after the first prompt is already visible.
         let tty = tcgetattr(std::io::stdin())?;
+        let shutdown = crate::listen_for_shutdown()?;
         let (tx, rx) = tokio::sync::oneshot::channel();
         std::thread::Builder::new()
             .name("totem-signals".into())
             .spawn(move || {
-                if crate::run_async(crate::shutdown()).is_ok() && tx.send(()).is_ok() {
+                if crate::run_async(shutdown).is_ok() && tx.send(()).is_ok() {
                     // An active turn unwinds normally. A blocked input prompt cannot
                     // poll the receiver, so restore its original terminal explicitly.
                     std::thread::sleep(Duration::from_millis(200));
