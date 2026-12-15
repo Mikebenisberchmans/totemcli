@@ -43,7 +43,10 @@ pub fn pasted_request(line: &str, auto: bool) -> bool {
         return true;
     }
     let (cmd, arg) = crate::split(line);
-    let task = if matches!(cmd, "/edit" | "/trace" | "/solve" | "/fix" | "/plan") {
+    if matches!(cmd, "/edit" | "/solve" | "/fix" | "/swarm" | "/permissions") {
+        return true;
+    }
+    let task = if matches!(cmd, "/trace" | "/plan") {
         arg
     } else {
         line
@@ -145,14 +148,26 @@ fn edit_verb(text: &str) -> bool {
     )
 }
 
-fn declines_edit(text: &str) -> bool {
+pub(crate) fn declines_edit(text: &str) -> bool {
     let lower = text
         .to_ascii_lowercase()
+        .replace("don’t", "do not")
         .replace("don't", "do not")
         .replace("dont ", "do not ");
     [
         "no code",
         "no edits",
+        "do not apply",
+        "do not save",
+        "do not touch",
+        "do not make changes",
+        "without applying",
+        "without saving",
+        "preview only",
+        "diff only",
+        "show me the diff first",
+        "ask before",
+        "wait for approval",
         "no changes",
         "no implementation",
         "no files",

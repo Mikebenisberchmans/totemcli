@@ -1,6 +1,7 @@
 //! The normal editor yields the terminal to the foreground turn. Between
 //! updates reserve the same four rows for a local, unsent follow-up. No
 //! alternate screen or scroll margins, so long answers stay in scrollback.
+use super::composer::Permissions;
 use crate::jobs::Jobs;
 use rustix::termios::{
     InputModes, LocalModes, OptionalActions, SpecialCodeIndex, Termios, tcgetattr, tcsetattr,
@@ -42,7 +43,7 @@ impl Draft {
 
     // Never dispatch a pasted command. The ordinary editor must see a new
     // Enter before any draft can send a message or approve a file operation.
-    fn key(&mut self, byte: u8, jobs: &Jobs) {
+    fn key(&mut self, byte: u8, jobs: &Jobs, permissions: Option<&Permissions>) {
         if byte == 27 || !self.escape.is_empty() {
             self.escape.push(byte);
             match self.escape.as_slice() {
@@ -59,6 +60,11 @@ impl Draft {
                 }
                 _ if self.paste => {}
                 b"\x1b\x1b" => *self = Self::default(),
+                b"\x1b[Z" => {
+                    if let Some(mode) = permissions {
+                        mode.toggle();
+                    }
+                }
                 b"\x1b[D" => self.cursor = self.previous(),
                 b"\x1b[C" => self.cursor = self.next(),
                 b"\x1b[H" => self.cursor = 0,
@@ -213,7 +219,12 @@ impl Drop for Dock<'_> {
     }
 }
 
-pub(super) async fn during<T>(jobs: &Jobs, model: &str, work: impl Future<Output = T>) -> T {
+pub(super) async fn during<T>(
+    jobs: &Jobs,
+    model: &str,
+    permissions: Option<&Permissions>,
+    work: impl Future<Output = T>,
+) -> T {
     let (cols, rows) = dimensions();
     if cols < 32 || !(16..=300).contains(&rows) {
         return work.await;
@@ -273,7 +284,7 @@ pub(super) async fn during<T>(jobs: &Jobs, model: &str, work: impl Future<Output
                 Ok(Ok(0) | Err(_)) => reading = false,
                 Ok(Ok(n)) => {
                     for &byte in &bytes[..n] {
-                        dock.draft.key(byte, jobs);
+                        dock.draft.key(byte, jobs, permissions);
                     }
                     // Give the worker a turn even during a large paste.
                     if n == bytes.len() {
@@ -303,7 +314,11 @@ pub(super) async fn during<T>(jobs: &Jobs, model: &str, work: impl Future<Output
         } else if let Some(result) = finished.take() {
             return Poll::Ready(result);
         } else if dock.shown.is_none() {
-            dock.show(model);
+            if let Some(mode) = permissions {
+                dock.show(&mode.status(model, dimensions().0));
+            } else {
+                dock.show(model);
+            }
         }
         print!("\x1b[?2026l");
         let _ = io::stdout().flush();

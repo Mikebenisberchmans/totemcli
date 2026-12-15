@@ -108,6 +108,9 @@ class Endpoint(BaseHTTPRequestHandler):
         elif not body["stream"]:
             if hasattr(self.server, "pair") and len(self.server.calls) <= 2:
                 self.server.pair.wait(timeout=3)
+            if getattr(self.server, "hold_edit", False):
+                self.server.waiting.set()
+                self.server.release.wait(6)
             if body["model"] == "stall":
                 self.server.waiting.set()
                 self.server.release.wait(8)
@@ -234,6 +237,7 @@ class Terminal(Preferences, PoolTests, McpTests, unittest.TestCase):
             TERM="xterm-256color",
             NO_COLOR="1",
             TOTEMCLI_NO_UPDATE_CHECK="1",
+            TOTEMCLI_PERMISSIONS="ask",  # exercise the review path unless testing auto edits
             TOTEMCODE_BASE_URL=url + "/v1",
             TOTEMCODE_ROUTER_URL=url,
             TOTEMCODE_MODEL="personal",
@@ -314,6 +318,133 @@ class Terminal(Preferences, PoolTests, McpTests, unittest.TestCase):
         self.assertIn(goal, ask("/replace 2 spaces"))
         self.assertIn(goal, ask("/memory"))
         self.quit(master, proc)
+
+    def test_shift_tab_plain_terminal_and_invalid_permission(self):
+        m, p, ask = self.interactive("--file", "add.rs")
+        self.assertIn("Ask first", ask())
+        self.assertIn("Auto edits", ask("\x1b[Z/status"))
+        self.assertIn("Use /permissions", ask("/permissions bogus"))
+        self.assertIn("Applied", ask("/edit fix addition"))
+        self.assertEqual(len(self.server.calls), 1)
+        self.quit(m, p)
+
+    def test_auto_edits_only_write_new_interactive_proposals(self):
+        del self.env["TOTEMCLI_PERMISSIONS"]
+        self.assertIn("left + right", self.run_cli("--file", "add.rs", "--edit", "fix addition"))
+        self.assertEqual(self.file.read_text(), self.original)
+        m, p, ask = self.interactive("--file", "add.rs")
+        self.assertIn("Auto edits", ask())
+        self.assertIn("Apply this change?", ask("/edit fix addition, preview only"))
+        self.assertEqual(self.file.read_text(), self.original)
+        ask("n")
+        result = ask("/edit fix addition")
+        self.assertIn("Applied", result)
+        self.assertIn("Tests have not run", result)
+        self.assertNotIn("Apply this change?", result)
+        self.assertIn("left + right", self.file.read_text())
+        calls = len(self.server.calls)
+        diff = ask("show the diff")
+        self.assertIn("Last applied change", diff)
+        self.assertIn("left + right", diff)
+        self.assertNotIn("Apply this change?", diff)
+        self.assertIn("No pending edit", ask("/apply"))
+        self.assertEqual(len(self.server.calls), calls)
+        ask("/close")
+        self.assertNotIn("left + right", ask("/diff"))
+        self.quit(m, p)
+
+    def test_shift_tab_preserves_draft_and_never_signs_off_pending_edits(self):
+        del self.env["TOTEMCLI_PERMISSIONS"]
+        self.env.pop("NO_COLOR")
+        self.env.update(TOTEMCLI_MOTION="off", HOME=str(self.root.parent))
+        m, p, ask = self.interactive("--file", "add.rs", "--session", "shift", columns=99)
+        self.assertIn("Auto edits", ask())
+        result = ask("/edit fix\x1b[Z addition")
+        self.assertIn("Ask first", result)
+        self.assertIn("Apply this change?", result)
+        self.assertEqual(json.loads(self.server.calls[-1][1]["messages"][-1]["content"])["task"], "fix addition")
+        self.assertEqual(self.file.read_text(), self.original)
+        self.quit(m, p)
+        m, p, ask = self.interactive("--resume", "shift", columns=99)
+        self.assertIn("Ask first", ask())
+        self.assertIn("Auto edits", ask("\x1b[Z/status"))
+        self.assertIn("Apply this change?", ask("/diff"))
+        self.assertEqual(self.file.read_text(), self.original)
+        ask("n")
+        self.assertIn("Applied", ask("/edit fix addition"))
+        self.assertEqual(len(self.server.calls), 2)
+        self.quit(m, p)
+
+    def test_permission_change_during_edit_and_pasted_toggle(self):
+        del self.env["TOTEMCLI_PERMISSIONS"]
+        self.env.pop("NO_COLOR")
+        self.env["TOTEMCLI_MOTION"] = "off"
+        self.server.hold_edit = True
+        m, p, ask = self.interactive("--file", "add.rs", columns=80)
+        ask()
+        self.wizard(m, b"/edit fix addition\r", "Draft a follow-up")
+        self.assertTrue(self.server.waiting.wait(3))
+        self.wizard(m, b"\x1b[Z", "Ask first")
+        self.wizard(m, b"\x1b[200~\x1b[Z\x1b[201~", "Ask first")
+        self.server.release.set()
+        self.assertIn("Apply this change?", ask(wait_for="Apply this change?"))
+        self.assertEqual(self.file.read_text(), self.original)
+        self.assertIn("Applied", ask("yes"))
+        self.assertIn("left + right", self.file.read_text())
+        self.assertEqual(len(self.server.calls), 1)
+        self.quit(m, p)
+
+    def test_permissions_menu_saved_default_and_pasted_commands(self):
+        del self.env["TOTEMCLI_PERMISSIONS"]
+        self.env.pop("NO_COLOR")
+        self.env.update(TOTEMCLI_MOTION="off", HOME=str(self.root.parent))
+        m, p, ask = self.interactive("--file", "add.rs", columns=88)
+        ask()
+        self.assertIn("Review each diff", ask("/permissions"))
+        self.assertIn("Ask first", ask("2"))
+        self.assertIn("\x1b[7m 2 ", ask("/permissions"))
+        os.write(m, b"\r")
+        self.assertIn("Ask first", ask(wait_for="/default to save"))
+        ask("/default")
+        self.quit(m, p)
+        m, p, ask = self.interactive("--file", "add.rs", columns=88)
+        self.assertIn("Ask first", ask())
+        self.wizard(m, b"\x1b[200~/permissions auto\x1b[201~\r", "Pasted permission change")
+        self.assertIn("Ask first", ask("\x1b\x1b/status", wait_for="Agent · solo"))
+        self.assertIn("Auto edits", ask("/permissions auto"))
+        self.wizard(m, b"\x1b[200~/edit fix addition\x1b[201~\r", "nothing sent")
+        self.assertFalse(self.server.calls)
+        self.assertEqual(self.file.read_text(), self.original)
+        os.write(m, b"\r")
+        self.assertIn("Applied", ask(wait_for="Applied"))
+        self.quit(m, p)
+
+    def test_auto_edits_do_not_bypass_selected_checks_or_stale_inputs(self):
+        del self.env["TOTEMCLI_PERMISSIONS"]
+        check = self.root / "check.py"
+        check.write_text("assert False\n")
+        m, p, ask = self.interactive("--file", "add.rs", "--test", check.name)
+        ask()
+        result = ask("/edit fix addition")
+        self.assertIn("/check pending", result)
+        self.assertIn("Apply this change?", result)
+        self.assertEqual(self.file.read_text(), self.original)
+        self.file.write_text("my newer work\n")
+        self.assertNotIn("Applied", ask("yes"))
+        self.assertEqual(self.file.read_text(), "my newer work\n")
+        self.quit(m, p)
+
+    @unittest.skipUnless(sys.platform == "darwin", "macOS verifier")
+    def test_auto_edits_write_after_successful_swarm_and_guard(self):
+        del self.env["TOTEMCLI_PERMISSIONS"]
+        bins, m, p, ask = self.handoff_fixture()
+        result = ask("Use a swarm with Codex and Claude to fix addition")
+        self.assertIn("Reviewer", result)
+        self.assertIn("Applied", result)
+        self.assertIn("left + right", (self.root / "maths.py").read_text())
+        self.assertNotIn("Apply this change?", result)
+        self.assertEqual(len((bins / "requests").read_text().splitlines()), 2)
+        self.quit(m, p)
 
     def test_unconfigured_check_preserves_pending_edit(self):
         master, proc, ask = self.interactive("--file", "add.rs")
@@ -754,6 +885,7 @@ else:
 
     @unittest.skipUnless(sys.platform == "darwin", "macOS verifier")
     def test_review_pause_is_not_an_approval_even_after_restart(self):
+        del self.env["TOTEMCLI_PERMISSIONS"]
         bins, m, p, ask = self.handoff_fixture("--session", "pause", "--backup", "off")
         limit = bins / "codex.review_limit"
         limit.touch()
@@ -897,6 +1029,7 @@ else:
 
     @unittest.skipUnless(sys.platform == "darwin", "macOS verifier")
     def test_conversational_review_veto_is_bounded_and_private(self):
+        del self.env["TOTEMCLI_PERMISSIONS"]
         bins, m, p, ask = self.handoff_fixture()
         note = json.dumps({"approved": False, "revise": True, "reason": "Private review note."})
         (bins / "codex.verdict").write_text(note)
@@ -975,6 +1108,7 @@ else:
 
     @unittest.skipUnless(sys.platform == "darwin", "macOS verifier")
     def test_plain_language_swarm_blocks_rejected_or_invalid_reviews(self):
+        del self.env["TOTEMCLI_PERMISSIONS"]
         bins, m, p, ask = self.handoff_fixture()
         for response, message in [('{"approved":false,"reason":"Missing case"}', "Missing case"),
                                   ('Looks good', 'invalid verdict')]:
@@ -1250,6 +1384,7 @@ time.sleep(12)
         self.assertTrue(all(body["stream"] for _, body in self.server.calls))
 
     def test_summon_edit_disagreement_requires_pick_and_apply(self):
+        del self.env["TOTEMCLI_PERMISSIONS"]
         self.server.edits = [
             [{"file": 1, "before": "left - right", "after": "left + right"}],
             [{"file": 1, "before": "left - right", "after": "left * right"}],
@@ -1945,6 +2080,7 @@ time.sleep(12)
 
     @unittest.skipUnless(sys.platform == "darwin", "macOS verifier")
     def test_candidate_evidence_guards_and_ambiguous_choices(self):
+        del self.env["TOTEMCLI_PERMISSIONS"]
         self.server.candidates = {
             "early": (0, dict(before="x - y", after="y - x")),
             "later": (0.15, dict(before="x - y", after="abs(x - y)")),
@@ -1980,7 +2116,9 @@ time.sleep(12)
         self.assertIn("No winner", prompt("/solve fix"))
         self.assertIn("No pending edit", prompt("/apply"))
         self.assertIn("abs(x - y)", prompt("/pick later"))
+        self.assertEqual(calc.read_text(), "def gap(x,y): return x - y\n")
         prompt("/discard")
+        prompt("/permissions ask")
         guard = self.root / "holdout.py"
         guard.write_text("from calc import gap\nassert gap(4242,1)==4241\n")
         prompt("/guard holdout.py")
@@ -3377,7 +3515,8 @@ else:
         self.server.code = tokens()
         m, p, ask = self.interactive(columns=92)
         ask()
-        self.wizard(m, b"paced code\r", "first ")
+        # Match an actual response token, never the "Ask first" footer.
+        self.wizard(m, b"paced code\r", "\x1b[0m first ")
         # Wait for the keypress frame to finish. The cursor must stay at
         # the end of this unsent draft between separately delivered words.
         caret = "\x1b[39;15H\x1b[?2026l"

@@ -3,7 +3,7 @@
 [![CI](https://github.com/brandontautuan/totemcli/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/brandontautuan/totemcli/actions/workflows/ci.yml) · [Contribute](CONTRIBUTING.md) · [Report a bug](https://github.com/brandontautuan/totemcli/issues/new?template=bug.yml) · [Request a feature](https://github.com/brandontautuan/totemcli/issues/new?template=feature.yml) · [Security](SECURITY.md)
 
 ```text
-  ✦  TotemCLI  v0.4.2
+  ✦  TotemCLI  v0.5.0
      ~/workspace
 
                                           ⢀⣀
@@ -22,10 +22,10 @@
 
   ❯ What should we build?                      Ctrl+S screenshot   Ctrl+V paste
 
-    Codex CLI  ·  solo  ·  balanced  ·  auto backup → Claude Code     /settings
+    Auto edits ⇧Tab  Codex CLI  ·  solo  ·  balanced  ·  auto backup → Claude Code
 ```
 
-TotemCLI is a Rust coding assistant for one developer. Bring your own model, ask for a feature or fix, and review the diff in your terminal. You decide when to write the change.
+TotemCLI is a Rust coding assistant for one developer. Bring your own model, ask for a feature or fix, and see the diff in your terminal. Starting with v0.5.0, interactive edits write to your workspace by default. Press **Shift+Tab** to review before writing.
 
 [Quick start](#quick-start) · [Personal profiles](#personal-profiles) · [Roadmap and measurements](docs/roadmap.md) · [Contributors](CONTRIBUTORS.md) · [MIT license](LICENSE)
 
@@ -79,9 +79,22 @@ Type your task. TotemCLI uses your configured or saved model. Otherwise it looks
 
 **Automatic backup is on for fresh interactive setups.** With both CLIs installed, the line below the prompt shows which account can take over on a usage limit. Sign in to each CLI you want to use. A handoff shares the task and selected inputs with that provider and can incur charges. Use `/backup off` before your first request to stay on one account, then `/default` to remember that choice.
 
-Open `/settings` to change the model, routing, context budget or backup. Use ↑ and ↓ and Enter, or type the item's number and press Enter. Use `/default` to save your choices. Press `/` to open the command menu immediately. Type to filter, move with ↑ or ↓, then use Tab to fill the draft or Enter to open a menu. Commands that change state need the full command before they run. Use `/help` for the full list or `NO_COLOR=1` for plain output.
+Open `/settings` to change edit permissions, the model, routing, context budget or backup. Use ↑ and ↓ and Enter, or type the item's number and press Enter. Use `/default` to save your choices. Press `/` to open the command menu immediately. Type to filter, move with ↑ or ↓, then use Tab to fill the draft or Enter to open a menu. Commands that change state need the full command before they run. Use `/help` for the full list or `NO_COLOR=1` for plain output.
 
 The new command reads existing `~/.totemcode` preferences and sessions. `TOTEMCLI_*` settings take priority over legacy `TOTEMCODE_*` names. Keep an endpoint and its key under the same prefix. A new endpoint never inherits a key from the old prefix. A legacy router URL combined with only a new router key stops with a configuration error.
+
+### Choose when to write
+
+**Shift+Tab** switches between two modes without sending your draft. The footer shows the active mode. You can also open `/permissions` or type a command directly.
+
+| Mode | What happens after an edit request |
+| --- | --- |
+| **Auto edits** · `/permissions auto` | TotemCLI shows the diff and writes the selected workspace files. An edit with no configured checks can be untested. |
+| **Ask first** · `/permissions ask` | TotemCLI shows the diff and waits. Type `y` to write or `n` to discard. You can ask follow-ups and say “apply it” later. |
+
+Use `/default` to save the mode with your current model setup. To start in review mode across setups, run `TOTEMCLI_PERMISSIONS=ask totem`. In the live follow-up editor you can switch to **Ask first** before a worker finishes. Switching back to Auto only grants permission for new requests. A pending, recovered or manually selected patch still needs approval. Use `/diff` for a pending patch or the last written change in this chat.
+
+Both modes reject stale inputs, failed checks and blocked reviews. If `/edit` skips a selected test or guard, the patch stays pending so you can run `/check pending`. One-shot `--edit` and `--solve` print proposals. The edit switch leaves desktop controls, MCP approvals and the restrictions on native workers unchanged.
 
 ### Connect an API key
 
@@ -241,7 +254,7 @@ When there’s room, the welcome screen centers the Totem mark above the prompt.
 
 In a color terminal on macOS or Linux with at least 32 columns and 16 rows, the input stays at the bottom while the model works. You can type a follow-up as the answer arrives. It stays local until you press **Enter** at the returned prompt. **Esc twice** clears it. Live agent controls still work during parallel runs. At the prompt, type `/` for commands or `@` for agents.
 
-A green dot identifies the responding agent. Chat shows code blocks and inline code in green. In diff blocks, additions are green and deletions are red. A code example is only a suggestion. A proposed file edit has a separate approval prompt. Scroll up for earlier turns. Saved replies, pipes and plain output keep their original formatting.
+A green dot identifies the responding agent. Chat shows code blocks and inline code in green. In diff blocks, additions are green and deletions are red. A code example is only a suggestion. In **Ask first**, file edits have a separate approval prompt. Scroll up for earlier turns. Saved replies, pipes and plain output keep their original formatting.
 
 ### Desktop on macOS
 
@@ -325,6 +338,7 @@ The original file stays unchanged. With redirected output, progress goes to stde
 For interactive review in your own project, start `"$TC" --model codex` in its root. Use your project's relative paths.
 
 ```text
+/permissions ask
 /open maths.py
 /test checks.py
 /solve Fix addition for positive and negative numbers
@@ -360,6 +374,7 @@ Add up to three independent `/guard PATH` or `--guard PATH` checks. Use standalo
 Start with `/open` or `/project`. Use `/add PATH` for an existing file and `/create PATH` for a new file in an existing directory. Select at most eight editable paths. A new path must remain absent through review. All selected sources are sent to the worker on subsequent prompts. Use `/status` to see the selection or `/add clear` to return to the first file. Reopening the same primary file preserves chat, selection, tests and pending work. Opening a different primary source resets the additional selection. Test and helper files stay read-only.
 
 ```text
+/permissions ask
 /open parser.py
 /add formatter.py
 /test checks.py
@@ -376,6 +391,7 @@ For a change that has no failing regression, use `/edit`. You can attach `/test`
 ## Explore and edit
 
 ```text
+/permissions ask
 /find pub fn welcome
 /open src/lib.rs
 Explain how the compact logo is selected.
@@ -434,6 +450,7 @@ Finish and undo stop on conflicting edits. Undo removes a file created by this p
 In a Git checkout on macOS, name one tracked Python or Rust implementation file. A direct request uses one worker by default. Ask for a second opinion to include an independent reviewer.
 
 ```text
+❯ /permissions ask
 ❯ can u add a multiply function to maths.py and have someone else double check it too
 ❯ what did the reviewer say?
 ❯ show me the diff
@@ -466,7 +483,7 @@ You can also start directly with “ok can u fix pickup.py with a swarm”. To c
 3. A separate reviewer sees the task, selected files, visible checks and proposed diff. Same-model roles get the goal, remembered decisions and latest instruction. Explicitly named providers get no prior chat or private guards.
 4. If the reviewer identifies a concrete fixable defect, an unnamed builder with an unused attempt can revise once. The new patch must pass the checks and another review. A repeated change, final rejection or invalid verdict leaves nothing to accept. A reviewed repair uses up to two builder calls and two review calls. Each can incur charges.
 
-Short changes appear in full. For a folded preview, type **show the diff**. Answer **yes** or **no** directly after the diff. You can also ask questions first, then say **apply it** or **discard it**. TotemCLI checks for stale files before writing. A bare yes after other chat stays in chat.
+Short changes appear in full. For a folded preview, type **show the diff**. In **Ask first**, answer **yes** or **no** directly after the diff. You can also ask questions first, then say **apply it** or **discard it**. TotemCLI checks for stale files before writing. A bare yes after other chat stays in chat.
 
 Ask **who's working on what?** during a run or **what did the reviewer say?** afterward. The CLI answers from the most recent group without contacting a model. For simultaneous advice, try “can u have two agents check that in parallel, one on logic and one on edge cases”. A reviewer who needs the tested code waits for the builder.
 
@@ -521,7 +538,7 @@ TotemCLI launches independent workers in parallel using the existing CLI or API 
 
 Naming providers sends your task and selected inputs to each named account. Every worker may incur usage. Each response appears under its worker’s name as it arrives. A failed worker is reported separately. No extra synthesis or backup call runs. Generic same-model chat keeps the answers together as one exchange. Explicitly named workers get fresh chat context and can see pinned goals. Images and desktop control stay with one worker. Text in an attached file, reply, history or piped prompt cannot launch a group.
 
-For `/edit`, matching proposals advance to review. Different results require `/pick NAME`. These proposals are untested until you run `/check pending`. For `/solve`, use exactly two workers with a selected source and test. Both run through the normal verifier with up to two attempts each. Use `/team solo` first if you already have a standing team. Confirm the selected proposal before it is written.
+For `/edit`, matching proposals follow your edit permissions. Different results require `/pick NAME` and explicit approval. Choose **Ask first** to run `/check pending` on an untested proposal before writing. For `/solve`, use exactly two workers with a selected source and test. Both run through the normal verifier with up to two attempts each. Use `/team solo` first if you already have a standing team. Matching successful repairs follow your edit permissions.
 
 ## Personal profiles
 

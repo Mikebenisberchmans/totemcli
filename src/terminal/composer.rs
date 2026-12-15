@@ -11,12 +11,46 @@ use std::{
     fmt::Write,
     sync::{
         Arc, Mutex,
-        atomic::{AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
     },
     time::{Duration, Instant},
 };
 use totemcli::{BAR, DOCK_HINT, DOCK_PROMPT, columns, dimensions, fit, footer};
 use unicode_width::UnicodeWidthStr;
+
+// The prompt and foreground worker read the same local switch. The model
+// never receives this control and cannot set it through its response.
+#[derive(Clone, Default)]
+pub(super) struct Permissions(Arc<AtomicBool>);
+
+impl Permissions {
+    pub fn set(&self, ask: bool) {
+        self.0.store(ask, Ordering::Relaxed);
+    }
+
+    pub fn ask(&self) -> bool {
+        self.0.load(Ordering::Relaxed)
+    }
+
+    pub fn toggle(&self) {
+        self.0.fetch_xor(true, Ordering::Relaxed);
+    }
+
+    pub fn status(&self, model: &str, width: usize) -> String {
+        if model.is_empty() {
+            return String::new();
+        }
+        let shortcut = if width >= 55 { " ⇧Tab" } else { "" };
+        format!("{}{shortcut}  {model}", super::edit_label(self.ask()))
+    }
+}
+
+impl ConditionalEventHandler for Permissions {
+    fn handle(&self, _: &Event, _: RepeatCount, _: bool, _: &EventContext) -> Option<Cmd> {
+        self.toggle();
+        Some(Cmd::Repaint)
+    }
+}
 
 // Stay inside readline on the first press. This preserves the cursor, pasted
 // images and draft, even when both keys arrive in a single terminal read.
@@ -162,6 +196,10 @@ impl Picker {
 
     pub fn cancelled(&self) -> bool {
         self.current() == usize::MAX
+    }
+
+    pub fn select(&self, index: usize) {
+        self.focus.store(index, Ordering::Relaxed);
     }
 
     pub fn current(&self) -> usize {
@@ -369,7 +407,18 @@ impl Hinter for Shortcuts {
     type Hint = Guide;
 
     fn hint(&self, line: &str, pos: usize, _: &Context<'_>) -> Option<Guide> {
-        let notice = if self.exit.notice() {
+        let ask = self.permissions.ask();
+        let switched = self.last_mode.replace(ask) != ask;
+        let notice = if switched {
+            Some(
+                if ask {
+                    "Ask first · review before writing"
+                } else {
+                    "Auto edits · write workspace changes"
+                }
+                .into(),
+            )
+        } else if self.exit.notice() {
             Some("Press Ctrl+C again within 2s to exit".into())
         } else {
             self.draft.notice()
@@ -388,9 +437,10 @@ impl Hinter for Shortcuts {
         }
         let size = dimensions();
         let width = size.0;
+        let status = self.permissions.status(&self.status, width);
         let mut text = String::new();
         if width < 32 {
-            self.logo.refresh(size, line, &self.status, &mut text);
+            self.logo.refresh(size, line, &status, &mut text);
             return notice.map(|message| Guide(format!("\n    {message}")));
         }
         let mut action = if line.is_empty() {
@@ -435,6 +485,7 @@ impl Hinter for Shortcuts {
             for row in [
                 "@       agents          /       commands",
                 "Tab     complete        ↑ ↓     history",
+                "Shift+Tab    toggle edit permissions",
                 capture,
                 "Esc ×2  clear draft     Ctrl+C ×2  exit",
             ] {
@@ -466,7 +517,7 @@ impl Hinter for Shortcuts {
         if let Some(notice) = notice {
             text = format!("\n    {}", fit(&notice, width - 6));
         }
-        let docked = self.logo.refresh(size, line, &self.status, &mut text);
+        let docked = self.logo.refresh(size, line, &status, &mut text);
         if !label.is_empty() {
             let style = if docked { DOCK_HINT } else { "\x1b[2m" };
             text.insert_str(0, &format!("{style}{label}\x1b[0m"));
@@ -483,10 +534,21 @@ impl Hinter for Shortcuts {
             if room < 10 {
                 format!("    {}", fit(&hint, width - 6))
             } else {
-                footer(width, &fit(&self.status, room), &hint)
+                footer(width, &fit(&status, room), &hint)
             }
+        } else if self.just_selected {
+            footer(
+                width,
+                &fit(&status, width.saturating_sub(12 + action.width())),
+                action,
+            )
         } else {
-            footer(width, &self.status, action)
+            let footer = footer(width, &status, action);
+            if action.ends_with("/settings") && !footer.ends_with("/settings") {
+                totemcli::footer(width, &status, "/settings")
+            } else {
+                footer
+            }
         };
         if docked {
             write!(text, "\n{BAR}\x1b[0m\n{status}").unwrap();

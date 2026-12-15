@@ -374,8 +374,13 @@ pub async fn run<T>(
     #[cfg(unix)]
     if session.mcp.is_some() && !session.jobs.running() {
         super::before_reply();
-        return super::live::during(&session.jobs, &session.summary(true), Box::pin(response))
-            .await;
+        return super::live::during(
+            &session.jobs,
+            &session.summary(true),
+            None,
+            Box::pin(response),
+        )
+        .await;
     }
     response.await
 }

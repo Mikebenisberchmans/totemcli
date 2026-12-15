@@ -8,6 +8,7 @@ Use Codex, Claude Code and your own models from one terminal. Review a proposed 
 
 For a permanent install, run `npm install --global totemcli` and start with `totemcli` or `totem`. The package contains the native Rust binaries for macOS and Linux on Apple Silicon, Intel and 64-bit ARM. No Rust installation, postinstall script or model download is required.
 
+- **Control writes.** Interactive edits write workspace files by default, including untested edits when no checks are selected. Press **Shift+Tab** or use `/permissions ask` to review each diff first. Use `/default` to save your choice. Desktop and MCP controls stay separate.
 - **Choose a model.** Run /model, pick Codex or Claude Code and select a version. Or use /model claude sonnet or /model codex followed by an exact ID. Run /default to save your settings.
 - **Bring an API.** Use /connect for the hidden key prompt. /models lists the configured server. The default server address is local. You choose a model before any server chat.
 - **Remember project decisions.** Use /remember followed by a rule. /memory shows project notes. /memory off clears saved notes and turns off persistence for the current project and worker.

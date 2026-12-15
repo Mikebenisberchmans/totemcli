@@ -64,7 +64,9 @@ TotemCLI    totemcli [--model NAME] [--file PATH] [--edit | --solve] [PROMPT]
   /jobs [N]        Inspect the latest parallel run or one worker · /jobs clear
   /agent [NAME]    Select Solo, automatic routing or a profile
   Talk to Claude   Switch this chat · ask Claude to … for one message
-  /settings        Change model, agent, context and automatic backup
+  /settings        Change model, agent, context, permissions and backup
+  /permissions     Auto edits by default · /permissions ask to review · /default saves
+  Shift+Tab        Toggle Auto edits and Ask first without clearing your draft
   /disconnect      Remove active API or /disconnect @NAME for a pooled model
   Ctrl+S           Select a screen area to attach on macOS · Esc cancels
   Ctrl+V           Paste a clipboard image in your draft · /paste also works
@@ -82,7 +84,7 @@ TotemCLI    totemcli [--model NAME] [--file PATH] [--edit | --solve] [PROMPT]
   /fix [TASK]      Repair the previewed scope or discover it for TASK
   /open PATH       Attach a file or use /open #1 after /find
   /add PATH        Add an editable file · /add clear keeps the first
-  /create PATH     Plan a new file in an existing directory · writes only on /apply
+  /create PATH     Select a new file in an existing directory for your next edit
   /close           Detach source and checks, clear chat after pending edits are resolved
   /agents          Show personal profiles
   /stop N          Stop one active worker · Ctrl+C stops the whole run
@@ -96,7 +98,7 @@ TotemCLI    totemcli [--model NAME] [--file PATH] [--edit | --solve] [PROMPT]
   @name TASK       Ask a specific profile
   @auto TASK       Route to one specialist
   /route TASK      Show who would get the task
-  /edit TASK       Propose a combined diff for selected files
+  /edit TASK       Edit selected files · Shift+Tab to ask before writing
   /test PATH       Select a Python script, Rust test root or Cargo.toml
   /pytest PATH     Select a pytest regression file
   /with PATH       Include a supporting file in checks and solves · /with clear
@@ -107,7 +109,7 @@ TotemCLI    totemcli [--model NAME] [--file PATH] [--edit | --solve] [PROMPT]
   /swarm TASK      Build, test and review a fix · or type “Fix … using a swarm”
   /swarm auto      Review complex file fixes automatically this session · off to reset
   /solve TASK      Reproduce, repair and retest in temporary copies
-  /diff            Review the pending change
+  /diff            Show the pending edit or the last change written in this chat
   /pick NAME       Review one proposal after a comparison
   /apply           Write the reviewed changes if all inputs still match
   /recover         Inspect interrupted writes · diff, finish, undo or keep
@@ -136,6 +138,8 @@ struct Session {
     interactive: bool,
     images: Vec<images::Image>,
     alternatives: Vec<(String, Proposal)>,
+    // Local display only. Never sent to a worker or serialized with the journal.
+    last_applied: Option<Proposal>,
     jobs: std::rc::Rc<jobs::Jobs>,
     auto_review: bool,
     discussion: Option<(String, String)>,
@@ -161,8 +165,35 @@ impl Session {
             eprintln!("  Review required · say “retry review” or “discard it”");
             return Ok(());
         }
-        let proposal = self.state.proposal.as_ref().context("No pending edit")?;
-        proposal.show();
+        if let Some(proposal) = &self.state.proposal {
+            proposal.show();
+        } else {
+            let last = self.last_applied.as_ref().context("No pending edit")?;
+            println!("  Last applied change · read only");
+            last.show();
+        }
+        Ok(())
+    }
+
+    fn apply_proposal(&mut self) -> Result<()> {
+        ensure!(
+            !self.state.review_paused(),
+            "No pending approval. Say “retry review” first."
+        );
+        let change = self.state.proposal.as_ref().context("No pending edit")?;
+        change.apply(&self.root)?;
+        change.show_applied();
+        self.state.created.clear();
+        if change.checked.is_empty() {
+            println!(
+                "  {}Tests have not run.",
+                if totemcli::styled() { "" } else { "Applied. " }
+            );
+        } else if !totemcli::styled() {
+            println!("  Applied. Passed {} in isolation.", change.checked[0].path);
+        }
+        self.last_applied = self.state.proposal.take();
+        self.state.history.clear();
         Ok(())
     }
 
@@ -210,6 +241,7 @@ impl Session {
 
     fn clear(&mut self) {
         self.jobs.clear();
+        self.last_applied = None;
         self.state.review = None;
         self.discussion = None;
         self.plan = None;
@@ -998,24 +1030,7 @@ impl Session {
             }
             "/apply" => {
                 ensure!(arg.is_empty(), "Use /apply on its own");
-                ensure!(
-                    !self.state.review_paused(),
-                    "No pending approval. Say “retry review” first."
-                );
-                let change = self.state.proposal.as_ref().context("No pending edit")?;
-                change.apply(&self.root)?;
-                change.show_applied();
-                self.state.created.clear();
-                if change.checked.is_empty() {
-                    println!(
-                        "  {}Tests have not run.",
-                        if totemcli::styled() { "" } else { "Applied. " }
-                    );
-                } else if !totemcli::styled() {
-                    println!("  Applied. Passed {} in isolation.", change.checked[0].path);
-                }
-                self.state.proposal = None;
-                self.state.history.clear();
+                self.apply_proposal()?;
             }
             "/recover" => {
                 workspace::recovery::run(&self.root, arg)?;
@@ -1038,6 +1053,7 @@ impl Session {
                 println!("  No pending changes.");
             }
             "/clear" if arg == "chat" => {
+                self.last_applied = None;
                 self.state.history.clear();
                 self.state.latest.clear();
                 self.discussion = None;
@@ -1740,6 +1756,7 @@ fn main() -> Result<()> {
         interactive: false,
         images: vec![],
         alternatives: Vec::new(),
+        last_applied: None,
         jobs: Default::default(),
         auto_review: false,
         discussion: None,
@@ -1849,6 +1866,7 @@ fn main() -> Result<()> {
             // Repeating a model via the shell must not undo a saved opt-out.
             Ok(Some((model, settings, _))) if session.state.model == model => {
                 session.state.settings.auto_backup = settings.auto_backup;
+                session.state.settings.ask_edits = settings.ask_edits;
                 session.state.settings.backup = settings.backup;
             }
             Ok(_) => {}

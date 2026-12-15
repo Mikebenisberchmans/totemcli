@@ -30,6 +30,8 @@ struct Shortcuts {
     just_selected: bool,
     committing: std::cell::Cell<bool>,
     exit: composer::Exit,
+    permissions: composer::Permissions,
+    last_mode: std::cell::Cell<bool>,
     draft: images::Draft,
     logo: motion::Logo,
 }
@@ -152,6 +154,12 @@ fn editor(
         rustyline::Event::Any,
         EventHandler::Conditional(Box::new(images::AfterEscape(draft.clone()))),
     );
+    let permissions = composer::Permissions::default();
+    permissions.set(session.state.settings.ask_edits);
+    editor.bind_sequence(
+        KeyEvent(KeyCode::BackTab, Modifiers::NONE),
+        EventHandler::Conditional(Box::new(permissions.clone())),
+    );
     let exit = composer::Exit::default();
     editor.bind_sequence(
         KeyEvent::ctrl('C'),
@@ -179,12 +187,26 @@ fn editor(
         just_selected: false,
         committing: std::cell::Cell::new(false),
         exit,
+        permissions,
+        last_mode: std::cell::Cell::new(session.state.settings.ask_edits),
         draft: draft.clone(),
     }));
     Ok(editor)
 }
 
+fn edit_label(ask: bool) -> &'static str {
+    if ask { "Ask first" } else { "Auto edits" }
+}
+
 impl Session {
+    fn sync_permissions(&mut self, mode: &composer::Permissions) -> Result<()> {
+        if self.state.settings.ask_edits != mode.ask() {
+            self.state.settings.ask_edits = mode.ask();
+            self.checkpoint("idle")?;
+        }
+        Ok(())
+    }
+
     // Keep one native selection per provider. A named worker, reviewer or
     // automatic backup must use the same ID shown in the picker.
     pub(crate) fn sync_native(&mut self) {
@@ -404,6 +426,16 @@ impl Session {
                 }
                 menu
             }
+            "/permissions" => {
+                let mut menu = composer::Picker::new("Edit permissions  ·  Shift+Tab");
+                menu.add("Auto edits    Write workspace changes", "/permissions auto");
+                menu.add(
+                    "Ask first     Review each diff before writing",
+                    "/permissions ask",
+                );
+                menu.select(usize::from(self.state.settings.ask_edits));
+                menu
+            }
             "/settings" => {
                 let mut menu = composer::Picker::new("Settings");
                 menu.add(format!("Model    {}", clean(self.model_label())), "/model");
@@ -438,6 +470,13 @@ impl Session {
                 if self.provider.connected() {
                     menu.add("Disconnect API", "/disconnect");
                 }
+                menu.add(
+                    format!(
+                        "Edit permissions  ·  {}",
+                        edit_label(self.state.settings.ask_edits)
+                    ),
+                    "/permissions",
+                );
                 menu
             }
             _ => return None,
@@ -493,7 +532,10 @@ impl Session {
         }
         details.extend(self.selection());
         if !decorated {
-            details.push("  /help  commands    Ctrl+C twice  exit".into());
+            details.push(format!(
+                "  {}  ·  Shift+Tab to change  ·  /help  ·  Ctrl+C twice to exit",
+                edit_label(self.state.settings.ask_edits)
+            ));
         }
         if crate::workspace::recovery::pending(&self.root) {
             details.push(
@@ -544,6 +586,10 @@ impl Session {
             clean(self.state.file.as_deref().unwrap_or("no file attached"))
         );
         println!("  Selected by {}", self.model_source);
+        println!(
+            "  {}  ·  Shift+Tab to change edit permissions",
+            edit_label(self.state.settings.ask_edits)
+        );
         println!(
             "  Agent · {} · {} context",
             self.agent_label(),
@@ -872,6 +918,13 @@ pub async fn run(session: Session, warning: Option<String>) -> Result<()> {
 
 async fn conversation(mut session: Session, warning: Option<String>) -> Result<()> {
     session.interactive = true;
+    if let Some(mode) = env::var_os("TOTEMCLI_PERMISSIONS") {
+        session.state.settings.ask_edits = match mode.to_str() {
+            Some("ask") => true,
+            Some("auto") => false,
+            _ => anyhow::bail!("Set TOTEMCLI_PERMISSIONS to ask or auto."),
+        };
+    }
     session.load_memory();
     let decorated = totemcli::styled() && totemcli::columns() >= 32;
     let updates = update::Updates::start();
@@ -879,6 +932,7 @@ async fn conversation(mut session: Session, warning: Option<String>) -> Result<(
     let draft = images::Draft::default();
     let mut editor = editor(&session, &draft, logo, decorated)?;
     let exit = editor.helper().unwrap().exit.clone();
+    let permissions = editor.helper().unwrap().permissions.clone();
     let arrows = [KeyCode::Up, KeyCode::Down];
     let bind_palette = |editor: &mut Editor<Shortcuts, MemHistory>| {
         let palette = editor.helper().unwrap().palette.clone();
@@ -897,6 +951,7 @@ async fn conversation(mut session: Session, warning: Option<String>) -> Result<(
         let prompt = if decorated {
             let helper = editor.helper_mut().unwrap();
             helper.follow_up = !session.state.history.is_empty()
+                || session.last_applied.is_some()
                 || session.state.proposal.is_some()
                 || session.state.review_paused();
             helper.status = session.summary(helper.follow_up);
@@ -917,6 +972,7 @@ async fn conversation(mut session: Session, warning: Option<String>) -> Result<(
             Err(err) => return Err(err.into()),
         };
         exit.disarm();
+        session.sync_permissions(&permissions)?;
         if let Some(c) = draft.take_prefix() {
             raw.insert(0, c);
         }
@@ -975,6 +1031,7 @@ async fn conversation(mut session: Session, warning: Option<String>) -> Result<(
                     | "/agents"
                     | "/jobs"
                     | "/settings"
+                    | "/permissions"
                     | "/help"
                     | "/tools"
                     | "/summon"
@@ -987,7 +1044,10 @@ async fn conversation(mut session: Session, warning: Option<String>) -> Result<(
             from_menu = true;
         }
         initial.clear();
-        if session.state.proposal.is_some() || session.state.review_paused() {
+        if session.state.proposal.is_some()
+            || session.state.review_paused()
+            || session.last_applied.is_some()
+        {
             let answer = edit_answer(raw.trim(), just_asked);
             if pasted && (answer.is_some() || matches!(raw.trim(), "/apply" | "/discard")) {
                 println!("  Pasted reply · Enter to confirm or Esc Esc to clear");
@@ -1008,8 +1068,10 @@ async fn conversation(mut session: Session, warning: Option<String>) -> Result<(
         };
         if pasted && summon::pasted_request(raw.trim(), session.auto_review) {
             // Keep it in the editor. Only a separate submit can authorize a
-            // pasted instruction that would start additional workers.
-            if crate::summon::discussion_path(raw.trim()).is_some() {
+            // pasted instruction that changes access, edits files or calls workers.
+            if raw.trim().starts_with("/permissions") {
+                println!("  Pasted permission change · Enter to confirm or Esc Esc to clear.");
+            } else if crate::summon::discussion_path(raw.trim()).is_some() {
                 println!("  Include this file? Enter to send or Esc Esc to clear.");
             } else {
                 println!(
@@ -1051,6 +1113,28 @@ async fn conversation(mut session: Session, warning: Option<String>) -> Result<(
                 EventHandler::Conditional(Box::new(picker.cancel())),
             );
             editor.helper_mut().unwrap().picker = Some(picker);
+            continue;
+        }
+        if action == "/permissions" {
+            if !attachments.is_empty() {
+                eprintln!("  Image discarded · change permissions separately.");
+                continue;
+            }
+            match arg {
+                "ask" => permissions.set(true),
+                "auto" => permissions.set(false),
+                "" => {}
+                _ => {
+                    println!("  Use /permissions ask or /permissions auto.");
+                    continue;
+                }
+            }
+            session.sync_permissions(&permissions)?;
+            editor.helper().unwrap().last_mode.set(permissions.ask());
+            println!(
+                "  {}  ·  /permissions auto or ask  ·  /default to save",
+                edit_label(permissions.ask())
+            );
             continue;
         }
         if action == "/update" {
@@ -1311,6 +1395,13 @@ async fn conversation(mut session: Session, warning: Option<String>) -> Result<(
         let departure =
             departure.filter(|_| !action.starts_with('/') || matches!(action, "/edit" | "/summon"));
         let had_proposal = session.state.proposal.is_some();
+        // A newly granted permission is never retroactive. In particular
+        // /diff, /pick, a resumed review and model replies cannot authorize a write.
+        let allow_edit = turn
+            && !had_proposal
+            && !session.state.review_paused()
+            && !permissions.ask()
+            && !pasted;
         let outcome = {
             #[cfg(unix)]
             let dock = (waiting && decorated && session.mcp.is_none()).then(|| {
@@ -1338,7 +1429,7 @@ async fn conversation(mut session: Session, warning: Option<String>) -> Result<(
             #[cfg(unix)]
             let work = async {
                 if let Some((jobs, label)) = dock {
-                    live::during(&jobs, &label, work).await
+                    live::during(&jobs, &label, Some(&permissions), work).await
                 } else {
                     work.await
                 }
@@ -1358,7 +1449,36 @@ async fn conversation(mut session: Session, warning: Option<String>) -> Result<(
             desktop = crate::computer::Desktop::default();
             eprintln!("  Model changed · desktop detached. Use /computer use APP to reconnect.");
         }
+        if session.state.proposal.is_some() || session.state.review_paused() {
+            session.last_applied = None;
+        }
+        let switched = session.state.settings.ask_edits != permissions.ask();
+        session.state.settings.ask_edits = permissions.ask();
+        if allow_edit
+            && !permissions.ask()
+            && matches!(outcome, Some(Ok(None)))
+            && let Some(patch) = &session.state.proposal
+            && !summon::declines_edit(line)
+        {
+            if patch.checked.is_empty()
+                && (!session.state.inputs.is_empty() || !session.state.guards.is_empty())
+            {
+                println!("  Selected checks haven't run · /check pending to test before writing.");
+            } else {
+                if patch.baseline_passed {
+                    println!("  Existing checks passed before this change too.");
+                }
+                session.checkpoint("apply")?;
+                if let Err(err) = session.apply_proposal() {
+                    eprintln!(
+                        "  ! {} · /diff to inspect or /discard",
+                        clean(&format!("{err:#}"))
+                    );
+                }
+            }
+        }
         if turn
+            || switched
             || (action == "/check" && arg == "pending")
             || (settings && matches!(outcome, Some(Ok(_))))
         {
