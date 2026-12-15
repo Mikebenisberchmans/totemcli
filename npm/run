@@ -2,15 +2,17 @@
 # npm creates relative symlinks. Resolve them before dispatching directly
 # to Rust, keeping the terminal and signals attached to the original PID.
 set -eu
+# Resolve system tools even when PATH only lists the user's model CLIs.
+# Keep that PATH intact for TotemCLI and the workers it starts.
 entry=$0
 while [ -L "$entry" ]; do
-    link=$(readlink "$entry")
+    link=$(command -p readlink "$entry")
     case "$link" in
         /*) entry=$link ;;
         *) entry=${entry%/*}/$link ;;
     esac
 done
-case "$(uname -sm)" in
+case "$(command -p uname -sm)" in
     'Darwin arm64') target=darwin-arm64 ;;
     'Darwin x86_64') target=darwin-x64 ;;
     'Linux aarch64'|'Linux arm64') target=linux-arm64 ;;

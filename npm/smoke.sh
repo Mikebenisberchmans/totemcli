@@ -13,11 +13,14 @@ mkdir 'global install'
 npm install --no-audit --no-fund --global --prefix "$work/global install" "$package"
 for exe in totemcli totem; do
     test "$("$work/global install/bin/$exe" --version)" = "totemcli $version"
+    test "$(PATH="$work/global install/bin" "$exe" --version)" = "totemcli $version"
 done
 npm install --no-audit --no-fund "$package"
 test "$(npx --offline totemcli --version)" = "totemcli $version"
 npx --offline totemcli --help | grep -q '/memory'
 # A working --version can still hide a broken terminal or lost interrupts.
 TC_TEST_CLI="$work/global install/bin/totem" python3 -B "$suite" \
+    Terminal.test_no_implicit_server_model_or_qwen \
+    Terminal.test_new_source_matches_preview_and_never_overwrites \
     Terminal.test_ctrl_c_interrupt_then_exit \
     Terminal.test_double_ctrl_c_quits_with_empty_or_nonempty_draft
