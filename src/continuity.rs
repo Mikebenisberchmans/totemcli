@@ -173,7 +173,7 @@ impl State {
             let old = self.decisions.remove(index);
             // Remove the original exchange without touching an independent goal.
             let mut keep = Vec::new();
-            for pair in self.history.chunks_exact(2) {
+            for pair in self.history.as_chunks::<2>().0 {
                 if pair[0]["content"].as_str() != Some(&old.text) {
                     keep.extend_from_slice(pair);
                 }
