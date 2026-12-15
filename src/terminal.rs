@@ -16,7 +16,19 @@ use rustyline::{
     completion::Completer, error::ReadlineError, history::MemHistory, validate::Validator,
 };
 pub(crate) use speaker::Speaker;
-use std::{env, time::Duration};
+use std::{
+    env,
+    sync::atomic::{AtomicBool, Ordering},
+    time::Duration,
+};
+
+// The CLI runs one terminal per process. Background cleanup must also see
+// shutdown while the main thread is blocked in readline.
+static STOPPING: AtomicBool = AtomicBool::new(false);
+
+pub(crate) fn stopping() -> bool {
+    STOPPING.load(Ordering::Relaxed)
+}
 
 struct Shortcuts {
     words: Vec<String>,
@@ -891,30 +903,54 @@ fn edit_answer(line: &str, just_asked: bool) -> Option<&'static str> {
 pub async fn run(session: Session, warning: Option<String>) -> Result<()> {
     #[cfg(unix)]
     {
-        use nix::sys::termios::{SetArg, tcgetattr, tcsetattr};
+        use nix::sys::{
+            pthread::{Pthread, pthread_kill, pthread_self},
+            signal::Signal,
+            termios::{SetArg, tcgetattr, tcsetattr},
+        };
+        use std::sync::mpsc::{self, RecvTimeoutError::Timeout};
         // Subscribe before readline can disable echo. A newly spawned watcher
         // may not run until after the first prompt is already visible.
         let tty = tcgetattr(std::io::stdin())?;
         let shutdown = crate::listen_for_shutdown()?;
+        // Readline temporarily handles SIGINT itself. Keep an interrupt
+        // listener installed across the gaps between prompts.
+        let _interrupt = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())?;
+        let main_thread = pthread_self() as usize;
         let (tx, rx) = tokio::sync::oneshot::channel();
+        let (finished, exit) = mpsc::channel::<()>();
         std::thread::Builder::new()
             .name("totem-signals".into())
             .spawn(move || {
-                if crate::run_async(shutdown).is_ok() && tx.send(()).is_ok() {
-                    // An active turn unwinds normally. A blocked input prompt cannot
-                    // poll the receiver, so restore its original terminal explicitly.
-                    std::thread::sleep(Duration::from_millis(200));
+                if crate::run_async(shutdown).is_ok() {
+                    STOPPING.store(true, Ordering::Relaxed);
+                    if tx.send(()).is_err()
+                        || exit.recv_timeout(Duration::from_millis(25)) != Err(Timeout)
+                    {
+                        return;
+                    }
+                    // Wake this process's input thread so the session drops its
+                    // worker guards. Never signal the shell's process group.
+                    let _ = pthread_kill(main_thread as Pthread, Signal::SIGINT);
+                    if exit.recv_timeout(Duration::from_secs(1)) != Err(Timeout) {
+                        return;
+                    }
+                    // A blocked device or a non-readline input may not wake.
                     let _ = tcsetattr(std::io::stdin(), SetArg::TCSANOW, &tty);
                     let _ =
                         rustix::io::write(std::io::stdout(), b"\x1b[?2004l\x1b[?2026l\x1b[?25h");
                     std::process::exit(1);
                 }
             })?;
-        tokio::select! {
+        let result = tokio::select! {
             biased;
             _ = rx => Ok(()),
             result = Box::pin(conversation(session, warning)) => result,
-        }
+        };
+        drop(finished);
+        // A normal /quit still gives a completed worker its cleanup grace.
+        ensure!(!stopping(), "Stopped locally.");
+        result
     }
     #[cfg(not(unix))]
     conversation(session, warning).await

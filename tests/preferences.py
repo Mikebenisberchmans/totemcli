@@ -1,6 +1,7 @@
 """Exercise model selection and project memory through the real terminal."""
 import json
 import os
+import signal
 import subprocess
 
 
@@ -321,7 +322,7 @@ if task == "malformed":
     print("private garbage")
     sys.exit()
 if task == "slow":
-    (root / "pending").touch()
+    (root / "pending").write_text(str(os.getpid()))
 emit("turn.completed", usage=dict(input_tokens=123))
 if task == "slow":
     for _ in range(600):
@@ -352,6 +353,21 @@ if task == "slow":
         self.assertNotIn("private", str(history))
         self.quit(m, p)
         self.assertFalse((bins / "pending").exists())
+
+    def test_completed_native_worker_is_reaped_on_terminal_shutdown(self):
+        bins = self.event_worker()
+        for sig in (signal.SIGHUP, signal.SIGTERM):
+            _, proc, ask = self.interactive("--model", "codex", columns=106)
+            ask()
+            self.assertIn("response from model", ask("slow"))
+            pending = bins / "pending"
+            pid = int(pending.read_text())
+            os.kill(pid, 0)
+            proc.send_signal(sig)
+            self.assertEqual(proc.wait(timeout=3), 1)
+            with self.assertRaises(ProcessLookupError):
+                os.kill(pid, 0)
+            pending.unlink(missing_ok=True)
 
     def test_codex_chat_events_fail_closed_and_only_retry_fresh_quota(self):
         bins = self.event_worker()

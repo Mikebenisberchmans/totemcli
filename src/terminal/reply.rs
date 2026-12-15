@@ -158,6 +158,24 @@ impl Body {
         Ok(())
     }
 
+    // Return the text to display, its style and the unconsumed input. Only
+    // style closed spans. A marker can straddle two provider chunks.
+    fn inline(line: &str, complete: bool) -> Option<(&str, &'static str, &str)> {
+        let end = line.find([' ', '\t', '`', '*']).unwrap_or(line.len());
+        if end == 0 {
+            let marker = if line.starts_with('`') { "`" } else { "**" };
+            if let Some((word, rest)) = line.strip_prefix(marker).and_then(|s| s.split_once(marker))
+            {
+                return Some((word, if marker == "`" { GREEN } else { "\x1b[1m" }, rest));
+            }
+            if !complete && line.len() < 256 && (line.starts_with(marker) || line == "*") {
+                return None;
+            }
+        }
+        let (word, rest) = line.split_at(end.max(1));
+        Some((word, "", rest))
+    }
+
     fn prose(
         &mut self,
         mut line: &str,
@@ -167,36 +185,34 @@ impl Body {
     ) -> io::Result<()> {
         let columns = width;
         let width = columns.saturating_sub(6).clamp(1, 100);
-        while !line.is_empty() {
-            // Only style closed spans. A literal backtick or multiplication
-            // operator must never change the colour of the next prompt.
-            let mut paint = "";
-            let mut skip = 0;
-            let mut end = line.find([' ', '\t', '`', '*']).unwrap_or(line.len());
-            if self.literal {
-                end = line.len();
-            } else if end == 0 {
-                let marker = if line.starts_with('`') { "`" } else { "**" };
-                if line.starts_with(marker) || line == "*" {
-                    if let Some(close) = line.get(marker.len()..).and_then(|s| s.find(marker)) {
-                        skip = marker.len();
-                        end = close + 2 * skip;
-                        paint = if skip == 1 { GREEN } else { "\x1b[1m" };
-                    } else if !complete && line.len() < 256 {
-                        self.pending.push_str(line);
-                        break;
-                    }
-                }
-                end = end.max(1);
-            }
-            let word = &line[skip..end - skip];
+        'fragments: while !line.is_empty() {
+            let (word, paint, rest) = if self.literal {
+                (line, "", "")
+            } else if let Some(span) = Self::inline(line, complete) {
+                span
+            } else {
+                self.pending.push_str(line);
+                break;
+            };
             let space = word == " " || word == "\t";
             if !self.literal && !self.in_word && !space && self.column > 0 {
-                if end == line.len() && !complete && line.len() < 128 && self.column + 24 >= width {
+                // A word can cross style boundaries, e.g. `src`/`main.rs`.
+                // Wrap before its first span, keeping trailing punctuation with it.
+                let mut cells = self.column + word.width();
+                let mut ahead = rest;
+                while cells <= width && !ahead.is_empty() && !ahead.starts_with([' ', '\t']) {
+                    let Some((next, _, tail)) = Self::inline(ahead, complete) else {
+                        self.pending.push_str(line);
+                        break 'fragments;
+                    };
+                    cells += next.width();
+                    ahead = tail;
+                }
+                if ahead.is_empty() && !complete && line.len() < 128 && self.column + 24 >= width {
                     self.pending.push_str(line);
                     break;
                 }
-                if self.column + word.width() > width {
+                if cells > width {
                     writeln!(out)?;
                     self.column = 0;
                 }
@@ -210,7 +226,7 @@ impl Body {
             }
             self.span(word, paint, columns, out)?;
             self.in_word = !space;
-            line = &line[end..];
+            line = rest;
         }
         Ok(())
     }
@@ -409,6 +425,35 @@ mod tests {
             String::from_utf8(out).unwrap(),
             "  \x1b[2m│\x1b[0m Wide 界 \n  \x1b[2m│\x1b[0m words\n  \x1b[2m╭─\x1b[0m \x1b[38;5;114mrs\x1b[0m\n  \x1b[2m│\x1b[0m \x1b[38;5;114mlet n = 1;\x1b[0m\n  \x1b[2m╰─\x1b[0m\n  \x1b[2m│\x1b[0m end\n"
         );
+    }
+
+    #[test]
+    fn adjacent_inline_spans_wrap_as_one_word_across_deltas() {
+        for (columns, count) in [(32, 16), (106, 90)] {
+            let start = "a".repeat(count);
+            for (raw, styled) in [
+                (
+                    "`599`/`350`-cent",
+                    format!("{GREEN}599{RESET}/{GREEN}350{RESET}-cent"),
+                ),
+                (
+                    "**界面**-`api.rs`.",
+                    format!("\x1b[1m界面{RESET}-{GREEN}api.rs{RESET}."),
+                ),
+            ] {
+                let input = format!("{start} {raw} fee paths.");
+                let expected = format!("{RAIL}{start} \n{RAIL}{styled} fee paths.\n");
+                for split in input.char_indices().map(|(i, _)| i).chain([input.len()]) {
+                    let mut body = Body::default();
+                    let mut out = Vec::new();
+                    for text in [&input[..split], &input[split..]] {
+                        body.render(text, columns, false, &mut out).unwrap();
+                    }
+                    body.render("", columns, true, &mut out).unwrap();
+                    assert_eq!(String::from_utf8(out).unwrap(), expected, "split {split}");
+                }
+            }
+        }
     }
 
     #[test]

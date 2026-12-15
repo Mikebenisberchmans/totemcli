@@ -172,12 +172,22 @@ impl Drop for Worker {
     fn drop(&mut self) {
         use rustix::process::{Pid, Signal, kill_process_group};
         if let Some(id) = self.0.id().and_then(|id| Pid::from_raw(id as i32)) {
-            let _ = kill_process_group(id, Signal::KILL);
+            if kill_process_group(id, Signal::KILL).is_err() {
+                let _ = self.0.start_kill();
+            }
             // The current-thread runtime stops polling while readline waits.
             // Reap now, allowing Tokio to take over if the OS is slow.
-            let deadline = std::time::Instant::now() + std::time::Duration::from_millis(20);
-            while matches!(self.0.try_wait(), Ok(None)) && std::time::Instant::now() < deadline {
-                std::thread::sleep(std::time::Duration::from_micros(250));
+            let deadline = std::time::Instant::now() + Duration::from_millis(500);
+            loop {
+                match self.0.try_wait() {
+                    Ok(None) => {}
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+                    _ => break,
+                }
+                if std::time::Instant::now() >= deadline {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(1));
             }
         }
     }
@@ -555,7 +565,7 @@ fn finish_codex(mut worker: Worker, dir: tempfile::TempDir) {
     tokio::task::spawn_blocking(move || {
         let deadline = std::time::Instant::now() + Duration::from_secs(2);
         let mut delay = Duration::from_millis(10);
-        while std::time::Instant::now() < deadline {
+        while !crate::terminal::stopping() && std::time::Instant::now() < deadline {
             if !matches!(worker.0.try_wait(), Ok(None)) {
                 break;
             }
