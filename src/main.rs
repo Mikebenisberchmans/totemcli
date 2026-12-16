@@ -1506,11 +1506,13 @@ fn print_sessions(interactive: bool) -> Result<()> {
                     "  NAME        WORKING DIRECTORY              MODEL               AGE        PENDING  LOCKED"
                 );
                 for s in &sessions {
+                    // Cap display widths with fit() so a long root/model
+                    // cannot push the remaining columns off-screen.
                     println!(
                         "  {:<11} {:<30} {:<19} {:<10} {:<8} {}",
-                        clean(&s.name),
-                        clean(&s.root),
-                        clean(&s.model),
+                        totemcli::fit(&clean(&s.name), 11),
+                        totemcli::fit(&clean(&s.root).replace(['\t', '\n', '\r'], " "), 30),
+                        totemcli::fit(&clean(&s.model).replace(['\t', '\n', '\r'], " "), 19),
                         journal::age_text(s.modified, now),
                         if s.pending { "yes" } else { "no" },
                         if s.locked { "yes" } else { "no" },
@@ -1560,9 +1562,17 @@ fn main() -> Result<()> {
     }
     let mut aws = args.next_if(|arg| arg == "--aws").is_some();
     if args.next_if(|arg| arg == "--sessions").is_some() {
-        ensure!(args.next().is_none(), "Use --sessions on its own.");
+        ensure!(!aws && args.next().is_none(), "Use --sessions on its own.");
         return print_sessions(false);
     }
+    // Any other combo (--model x --sessions) still mentioning --sessions
+    // fails here with the one clear message instead of "Unknown option".
+    let args: Vec<String> = args.collect();
+    ensure!(
+        !args.iter().any(|arg| arg == "--sessions"),
+        "Use --sessions on its own."
+    );
+    let mut args = args.into_iter().peekable();
     if args.next_if(|arg| arg == "--recover").is_some() {
         let action = args.next().unwrap_or_default();
         ensure!(

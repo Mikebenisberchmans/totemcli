@@ -1,6 +1,7 @@
 """Use only Python's standard library and loopback HTTP. Set TC_BUILD=release to test optimized code."""
 
 import base64
+import fcntl
 import hashlib
 import json
 import os
@@ -599,6 +600,14 @@ class Terminal(Preferences, PoolTests, McpTests, unittest.TestCase):
         self.run_cli("--session", "beta", "--file", "add.rs", "--edit", "fix addition")
         folder = self.root.parent / ".totemcode"
         (folder / "broken.json").write_text("not json")
+        # Snapshot bytes+mtimes: listing must not modify, resume or delete.
+        def snap():
+            return {
+                p.name: (hashlib.sha256(p.read_bytes()).hexdigest(), p.stat().st_mtime_ns)
+                for p in sorted(folder.iterdir())
+                if p.is_file() and not p.is_symlink()
+            }
+        before = snap()
         out = self.run_cli("--sessions")
         lines = out.splitlines()
         self.assertEqual([line.split("\t")[0] for line in lines], ["beta", "alpha"])
@@ -607,10 +616,52 @@ class Terminal(Preferences, PoolTests, McpTests, unittest.TestCase):
         self.assertEqual(fields[1], str(self.root.resolve()))
         self.assertEqual(fields[2], "personal")
         self.assertEqual(fields[4], "yes")
-        self.assertEqual(fields[5], "yes(active)" if fields[5].startswith("yes") else "no")
+        # No live holder: a stale .lock file alone must read exactly "no".
+        self.assertEqual(fields[5], "no")
         self.assertNotIn("Skipped", out)
-        self.run_cli("--sessions", "prompt", success=False)
-        self.run_cli("--session", "gamma", "--sessions", success=False)
+        self.assertEqual(snap(), before)
+        self.assertFalse((folder / "gamma.json").exists())
+        # Real lock: hold flock on beta.lock in this process -> yes(active).
+        lock_fd = os.open(folder / "beta.lock", os.O_RDWR | os.O_CREAT, 0o600)
+        try:
+            fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            held = self.run_cli("--sessions")
+            held_fields = held.splitlines()[0].split("\t")
+            self.assertEqual(held_fields[0], "beta")
+            self.assertEqual(held_fields[5], "yes(active)")
+        finally:
+            fcntl.flock(lock_fd, fcntl.LOCK_UN)
+            os.close(lock_fd)
+        # Released -> exactly "no" again (the lock file stays, harmless).
+        released = {l.split("\t")[0]: l.split("\t") for l in self.run_cli("--sessions").splitlines()}
+        self.assertEqual(released["beta"][5], "no")
+        # Crafted tab/newline root+model must not split the TSV line.
+        (folder / "tabbed.json").write_text(json.dumps({
+            "root": "/tmp/a\tb\nFAKE\tx\ty\tz\tw",
+            "state": {"model": "mo\tdel", "proposal": None},
+        }))
+        tabbed_out = self.run_cli("--sessions")
+        tabbed_lines = tabbed_out.splitlines()
+        self.assertEqual(len(tabbed_lines), 3)
+        for line in tabbed_lines:
+            self.assertEqual(len(line.split("\t")), 6, repr(line))
+        self.assertNotIn("FAKE\tx", tabbed_out)
+        # FIFO lockfile must not hang the listing (run_cli times out at 5s).
+        os.mkfifo(folder / "beta.lock.fifo")
+        os.remove(folder / "beta.lock.fifo")
+        os.mkfifo(folder / "alpha.lock") if not (folder / "alpha.lock").exists() else None
+        fifo_out_lines = self.run_cli("--sessions").splitlines()
+        for line in fifo_out_lines:
+            self.assertEqual(len(line.split("\t")), 6, repr(line))
+        # --sessions combos: every non-alone use fails with one clear message.
+        for combo in [("--sessions", "prompt"), ("--sessions", "--aws"), ("--aws", "--sessions"),
+                      ("--model", "x", "--sessions"), ("--sessions", "--help"),
+                      ("--session", "gamma", "--sessions")]:
+            proc = subprocess.run([CLI, *combo], cwd=self.root, env=self.env,
+                                  capture_output=True, text=True, timeout=5)
+            self.assertNotEqual(proc.returncode, 0, combo)
+            self.assertIn("Use --sessions on its own.", proc.stderr, combo)
+        self.assertFalse((folder / "gamma.json").exists())
         master, proc, ask = self.interactive()
         ask()
         table = ask("/sessions")
@@ -624,7 +675,6 @@ class Terminal(Preferences, PoolTests, McpTests, unittest.TestCase):
         self.assertEqual(proc2.returncode, 0, proc2.stderr)
         self.assertIn("Skipped unreadable session broken", proc2.stderr)
         self.assertIn("beta", proc2.stdout)
-        self.assertFalse((folder / "gamma.json").exists())
 
     def test_local_session_restores_with_a_saved_api(self):
         self.env["HOME"] = str(self.root.parent)

@@ -386,14 +386,97 @@ pub fn age_text(modified: SystemTime, now: SystemTime) -> String {
     }
 }
 
+fn safe_field(value: &str) -> String {
+    // Root/model come from checkpoint JSON: a tab or newline in them would
+    // split the TSV line (or break the table). Show control chars as spaces
+    // instead of skipping a session over cosmetics.
+    value
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect()
+}
+
 fn locked(path: &Path) -> bool {
-    // Opening read-only and probing the flock never creates or alters the lock.
-    // A busy lock held by a live process fails try_lock(); a stale lock file
-    // left by a dead process is free. Filesystems without flock report unlocked.
+    // symlink_metadata first: opening a FIFO read-only blocks forever, and a
+    // symlinked lockfile must not be followed (Journal::open rejects it too).
+    // ponytail: small TOCTOU window between this check and the open; close it
+    // with O_NOFOLLOW|O_NONBLOCK only if local symlink swaps become a concern.
+    let Ok(meta) = fs::symlink_metadata(path) else {
+        return false;
+    };
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return false;
+    }
     let Ok(file) = File::options().read(true).open(path) else {
         return false;
     };
-    file.try_lock().is_err()
+    // ponytail: probing a free lock takes it briefly, so a concurrent
+    // Journal::open can get a spurious "Session already active" for
+    // microseconds. Accepted: listing is rare and retryable.
+    // Only WouldBlock means a live holder; other errors (no flock support,
+    // EIO) report unlocked instead of a false "yes(active)". A stale lock
+    // file left by a dead process is free, so it also reports unlocked.
+    matches!(file.try_lock(), Err(fs::TryLockError::WouldBlock))
+}
+
+#[test]
+fn list_sessions_sanitizes_fields_and_notes_skips() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700))?;
+    }
+    let root = dir.path();
+    // Tab/newline in JSON-controlled root+model must not split the TSV line.
+    fs::write(
+        root.join("tabbed.json"),
+        serde_json::json!({
+            "root": "/tmp/a\tb\nc",
+            "state": {"model": "mo\tdel\nx", "proposal": null}
+        })
+        .to_string(),
+    )?;
+    // A symlink, a directory and a bad name are skipped -- each with a note.
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(root.join("tabbed.json"), root.join("linked.json"))?;
+    fs::create_dir(root.join("dir.json"))?;
+    fs::write(root.join("bad name.json"), "{}")?;
+    let (sessions, skipped) = list_sessions(root)?;
+    assert_eq!(sessions.len(), 1, "{skipped:?}");
+    assert_eq!(sessions[0].root, "/tmp/a b c");
+    assert_eq!(sessions[0].model, "mo del x");
+    assert!(!sessions[0].root.contains(['\t', '\n', '\r']));
+    assert!(skipped.iter().any(|n| n.contains("linked")), "{skipped:?}");
+    assert!(skipped.iter().any(|n| n.contains("dir")), "{skipped:?}");
+    assert_eq!(skipped.len(), 3, "{skipped:?}");
+    Ok(())
+}
+
+#[test]
+#[cfg(unix)]
+fn list_sessions_fifo_lock_does_not_hang() -> Result<()> {
+    // A FIFO named *.lock used to block `--sessions` forever on open-read.
+    let dir = tempfile::tempdir()?;
+    use std::os::unix::fs::PermissionsExt;
+    fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700))?;
+    let root = dir.path();
+    fs::write(
+        root.join("fifo.json"),
+        serde_json::json!({"state": {"model": "m"}}).to_string(),
+    )?;
+    let fifo = root.join("fifo.lock");
+    // No libc/mkfifo dep: the system tool is enough for the test fixture.
+    assert!(
+        std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()?
+            .success()
+    );
+    let (sessions, _) = list_sessions(root)?;
+    assert_eq!(sessions.len(), 1);
+    assert!(!sessions[0].locked, "a FIFO lockfile is not a live holder");
+    Ok(())
 }
 
 #[test]
@@ -420,28 +503,55 @@ pub fn list_sessions(dir: &Path) -> Result<(Vec<SessionSummary>, Vec<String>)> {
     let mut sessions = Vec::new();
     let mut skipped = Vec::new();
     for entry in fs::read_dir(dir)? {
-        let entry = entry?;
+        // One bad entry must not abort the whole listing; `?` stays reserved
+        // for read_dir itself above.
+        let entry = match entry {
+            Ok(entry) => entry,
+            Err(_) => {
+                skipped.push(format!(
+                    "Skipped unreadable session entry in {}",
+                    dir.display()
+                ));
+                continue;
+            }
+        };
+        let path = entry.path();
         let name = entry.file_name();
-        let Some(name) = name.to_str() else { continue };
+        let Some(name) = name.to_str() else {
+            // Only .json-looking entries are worth a note; other files are noise.
+            if name.to_string_lossy().ends_with(".json") {
+                skipped.push(format!(
+                    "Skipped unreadable session {}: {}",
+                    name.to_string_lossy(),
+                    path.display()
+                ));
+            }
+            continue;
+        };
         let Some(stem) = name.strip_suffix(".json") else {
             continue;
         };
-        if !valid_name(stem) {
-            continue;
-        }
-        let path = entry.path();
-        let meta = match entry.metadata() {
-            Ok(m) if m.is_file() => m,
-            _ => continue,
-        };
-        let modified = meta.modified().unwrap_or(SystemTime::UNIX_EPOCH);
         let note = |skipped: &mut Vec<String>| {
             skipped.push(format!(
                 "Skipped unreadable session {stem}: {}",
                 path.display()
             ));
         };
-        if path.is_symlink() || meta.len() > 12_000_000 {
+        if !valid_name(stem) {
+            note(&mut skipped);
+            continue;
+        }
+        // symlink_metadata (not entry.metadata): symlinks, directories and
+        // other non-regular *.json entries get a note instead of silence.
+        let meta = match fs::symlink_metadata(&path) {
+            Ok(m) if m.file_type().is_file() => m,
+            _ => {
+                note(&mut skipped);
+                continue;
+            }
+        };
+        let modified = meta.modified().unwrap_or(SystemTime::UNIX_EPOCH);
+        if meta.len() > 12_000_000 {
             note(&mut skipped);
             continue;
         }
@@ -458,12 +568,12 @@ pub fn list_sessions(dir: &Path) -> Result<(Vec<SessionSummary>, Vec<String>)> {
             root: if record.root.as_os_str().is_empty() {
                 "-".into()
             } else {
-                record.root.display().to_string()
+                safe_field(&record.root.display().to_string())
             },
             model: if record.state.model.is_empty() {
                 "-".into()
             } else {
-                record.state.model
+                safe_field(&record.state.model)
             },
             modified,
             pending: record.state.proposal.is_some(),
