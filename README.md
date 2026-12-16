@@ -46,6 +46,10 @@ A green **↑ Update available** notice shows your installed and available versi
 
 Interactive startup checks public npm version metadata in the background, at most daily after a successful check. It caches the versions and check time in `~/.totemcode/release-status`. Failed checks retry on a later startup after an hour. The request carries no project files, chat, credentials or model settings. Nothing installs automatically. Set `TOTEMCLI_NO_UPDATE_CHECK=1` or `NO_UPDATE_NOTIFIER=1` to opt out. Scripts and CI skip the check.
 
+### Check your setup
+
+Run `totemcli doctor` to check saved settings, the private state directory and the versions of Codex and Claude Code on your PATH. It runs local version commands without making a model request. The report shows configuration variable names and omits their values, including endpoint URLs. On macOS it also checks `sandbox-exec`, Clang, Python and the optional pytest package. A failed required check returns exit code 1.
+
 ### Install with Rust
 
 With [stable Rust](https://rustup.rs/), you can build the current version from GitHub.
