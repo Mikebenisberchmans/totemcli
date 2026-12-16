@@ -52,6 +52,7 @@ TotemCLI    totemcli [--model NAME] [--file PATH] [--edit | --solve] [PROMPT]
   --goal TEXT      Pin a requirement for this session's workers
   --session NAME   Create a private checkpoint for this run
   --resume NAME    Reopen a session. Add --diff to print a saved proposal
+  --sessions       List saved sessions, newest first (read-only)
   --recover        Inspect an interrupted multi-file apply in this directory
 
   /help            Show all commands and keyboard shortcuts
@@ -114,6 +115,7 @@ TotemCLI    totemcli [--model NAME] [--file PATH] [--edit | --solve] [PROMPT]
   /pick NAME       Review one proposal after a comparison
   /apply           Write the reviewed changes if all inputs still match
   /recover         Inspect interrupted writes · diff, finish, undo or keep
+  /sessions        List saved sessions
   /discard         Drop the proposal
   /clear chat      Clear chat only, retaining notes, files and pending edits
   /clear           Reset chat, attachments, checks and team to solo
@@ -957,6 +959,10 @@ impl Session {
                 ensure!(arg.is_empty(), "Use /apply on its own");
                 self.apply_proposal()?;
             }
+            "/sessions" => {
+                ensure!(arg.is_empty(), "Use /sessions on its own.");
+                print_sessions(true)?;
+            }
             "/recover" => {
                 workspace::recovery::run(&self.root, arg)?;
                 if arg == "finish"
@@ -1485,6 +1491,56 @@ fn run_async<T>(task: impl Future<Output = Result<T>>) -> Result<T> {
         .block_on(task)
 }
 
+fn print_sessions(interactive: bool) -> Result<()> {
+    let dir = journal::private_dir()?;
+    let (sessions, skipped) = journal::list_sessions(&dir)?;
+    let now = std::time::SystemTime::now();
+    match interactive {
+        true => {
+            if sessions.is_empty() && skipped.is_empty() {
+                println!("  No saved sessions.");
+            } else {
+                println!(
+                    "  NAME        WORKING DIRECTORY              MODEL               AGE        PENDING  LOCKED"
+                );
+                for s in &sessions {
+                    // Cap display widths with fit() so a long root/model
+                    // cannot push the remaining columns off-screen.
+                    println!(
+                        "  {:<11} {:<30} {:<19} {:<10} {:<8} {}",
+                        totemcli::fit(&s.name, 11),
+                        totemcli::fit(&s.root, 30),
+                        totemcli::fit(&s.model, 19),
+                        journal::age_text(s.modified, now),
+                        if s.pending { "yes" } else { "no" },
+                        if s.locked { "yes" } else { "no" },
+                    );
+                }
+            }
+            for note in &skipped {
+                println!("  {note}");
+            }
+        }
+        false => {
+            for s in &sessions {
+                output_line(format!(
+                    "{}\t{}\t{}\t{}\t{}\t{}",
+                    s.name,
+                    s.root,
+                    s.model,
+                    journal::age_text(s.modified, now),
+                    if s.pending { "yes" } else { "no" },
+                    if s.locked { "yes(active)" } else { "no" },
+                ))?;
+            }
+            for note in &skipped {
+                eprintln!("{note}");
+            }
+        }
+    }
+    Ok(())
+}
+
 // A downstream reader may close early. Limit this exception to stdout:
 // a broken worker, tool or verifier pipe must still fail the request.
 fn output_line(value: impl std::fmt::Display) -> io::Result<()> {
@@ -1505,6 +1561,10 @@ fn main() -> Result<()> {
         return run_async(provider::serve());
     }
     let mut aws = args.next_if(|arg| arg == "--aws").is_some();
+    if args.next_if(|arg| arg == "--sessions").is_some() {
+        ensure!(!aws && args.next().is_none(), "Use --sessions on its own.");
+        return print_sessions(false);
+    }
     if args.next_if(|arg| arg == "--recover").is_some() {
         let action = args.next().unwrap_or_default();
         ensure!(
@@ -1584,6 +1644,7 @@ fn main() -> Result<()> {
             "--route" => route = true,
             "--aws" => aws = true,
             "--diff" => diff = true,
+            "--sessions" => bail!("Use --sessions on its own."),
             "--session" | "--resume" => {
                 ensure!(named.is_none(), "Choose one session");
                 named = Some((

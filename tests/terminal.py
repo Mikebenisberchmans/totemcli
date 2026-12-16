@@ -1,6 +1,7 @@
 """Use only Python's standard library and loopback HTTP. Set TC_BUILD=release to test optimized code."""
 
 import base64
+import fcntl
 import hashlib
 import json
 import os
@@ -591,6 +592,140 @@ class Terminal(Preferences, PoolTests, McpTests, unittest.TestCase):
         self.env["TOTEMCLI_ROUTER_KEY"] = "test-only"
         self.run_cli("--route", "test", success=False)
         self.assertFalse(self.server.calls)
+
+    def test_sessions_respects_literal_arguments_and_invalid_home(self):
+        self.run_cli("--", "explain", "--sessions")
+        task = json.loads(self.server.calls[-1][1]["messages"][-1]["content"])["task"]
+        self.assertEqual(task, "explain --sessions")
+        self.env["HOME"] = str(self.file)
+        self.run_cli("--sessions", success=False)
+        self.env["HOME"] = str(self.root.parent)
+        (self.root.parent / ".totemcode").symlink_to(self.root / "absent")
+        self.run_cli("--sessions", success=False)
+        self.assertEqual(len(self.server.calls), 1)
+
+    def test_sessions_list_is_read_only_and_tolerates_damage(self):
+        self.env["HOME"] = str(self.root.parent)
+        self.assertEqual(self.run_cli("--sessions"), "")
+        self.run_cli("--session", "alpha", "--file", "add.rs", "--edit", "fix addition")
+        self.run_cli("--session", "beta", "--file", "add.rs", "--edit", "fix addition")
+        folder = self.root.parent / ".totemcode"
+        (folder / "broken.json").write_text("not json")
+        # Snapshot bytes+mtimes: listing must not modify, resume or delete.
+        def snap():
+            return {
+                p.name: (hashlib.sha256(p.read_bytes()).hexdigest(), p.stat().st_mtime_ns)
+                for p in sorted(folder.iterdir())
+                if p.is_file() and not p.is_symlink()
+            }
+        before = snap()
+        out = self.run_cli("--sessions")
+        lines = out.splitlines()
+        self.assertEqual([line.split("\t")[0] for line in lines], ["beta", "alpha"])
+        fields = lines[0].split("\t")
+        self.assertEqual(len(fields), 6)
+        self.assertEqual(fields[1], str(self.root.resolve()))
+        self.assertEqual(fields[2], "personal")
+        self.assertEqual(fields[4], "yes")
+        # No live holder: a stale .lock file alone must read exactly "no".
+        self.assertEqual(fields[5], "no")
+        self.assertNotIn("Skipped", out)
+        self.assertEqual(snap(), before)
+        self.assertFalse((folder / "gamma.json").exists())
+        # Real lock: hold flock on beta.lock in this process -> yes(active).
+        lock_fd = os.open(folder / "beta.lock", os.O_RDWR | os.O_CREAT, 0o600)
+        try:
+            fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            held = self.run_cli("--sessions")
+            held_fields = held.splitlines()[0].split("\t")
+            self.assertEqual(held_fields[0], "beta")
+            self.assertEqual(held_fields[5], "yes(active)")
+        finally:
+            fcntl.flock(lock_fd, fcntl.LOCK_UN)
+            os.close(lock_fd)
+        # Released -> exactly "no" again (the lock file stays, harmless).
+        released = {l.split("\t")[0]: l.split("\t") for l in self.run_cli("--sessions").splitlines()}
+        self.assertEqual(released["beta"][5], "no")
+        # Crafted tab/newline root+model must not split the TSV line.
+        (folder / "tabbed.json").write_text(json.dumps({
+            "root": "/tmp/a\tb\nFAKE\tx\ty\tz\tw",
+            "state": {"model": "mo\tdel", "proposal": None},
+        }))
+        tabbed_out = self.run_cli("--sessions")
+        tabbed_lines = tabbed_out.splitlines()
+        self.assertEqual(len(tabbed_lines), 3)
+        for line in tabbed_lines:
+            self.assertEqual(len(line.split("\t")), 6, repr(line))
+        self.assertNotIn("FAKE\tx", tabbed_out)
+        # FIFO lockfile must not hang the listing (run_cli times out at 5s).
+        (folder / "alpha.lock").unlink()
+        os.mkfifo(folder / "alpha.lock")
+        fifo_out_lines = self.run_cli("--sessions").splitlines()
+        for line in fifo_out_lines:
+            self.assertEqual(len(line.split("\t")), 6, repr(line))
+        # --sessions combos: every non-alone use fails with one clear message.
+        for combo in [("--sessions", "prompt"), ("--sessions", "--aws"), ("--aws", "--sessions"),
+                      ("--model", "x", "--sessions"), ("--sessions", "--help"),
+                      ("--session", "gamma", "--sessions")]:
+            proc = subprocess.run([CLI, *combo], cwd=self.root, env=self.env,
+                                  capture_output=True, text=True, timeout=5)
+            self.assertNotEqual(proc.returncode, 0, combo)
+            self.assertIn("Use --sessions on its own.", proc.stderr, combo)
+        self.assertFalse((folder / "gamma.json").exists())
+        master, proc, ask = self.interactive()
+        ask()
+        table = ask("/sessions")
+        self.assertIn("beta", table)
+        self.assertIn("alpha", table)
+        self.assertIn("Skipped unreadable session broken", table)
+        self.assertIn("Use /sessions on its own", ask("/sessions extra"))
+        self.quit(master, proc)
+        time.sleep(0.05)
+        proc2 = subprocess.run([CLI, "--sessions"], cwd=self.root, env=self.env, capture_output=True, text=True, timeout=5)
+        self.assertEqual(proc2.returncode, 0, proc2.stderr)
+        self.assertIn("Skipped unreadable session broken", proc2.stderr)
+        self.assertIn("beta", proc2.stdout)
+        # Crafted filenames must not inject raw controls into skip-notes.
+        for crafted in ("evil\ninj.json", "evil2\tinj.json", "evil\x1b[31mRED\x1b[0m.json", "evil2\rCR.json"):
+            (folder / crafted).write_text("{}")
+        crafted_proc = subprocess.run([CLI, "--sessions"], cwd=self.root, env=self.env, capture_output=True, timeout=5)
+        self.assertEqual(crafted_proc.returncode, 0, crafted_proc.stderr)
+        self.assertNotIn(b"\x1b", crafted_proc.stderr)
+        self.assertNotIn(b"\r", crafted_proc.stderr)
+        stderr_lines = crafted_proc.stderr.decode().splitlines()
+        self.assertTrue(any("evil inj" in line for line in stderr_lines), stderr_lines)
+        self.assertTrue(any("evil2 inj" in line for line in stderr_lines), stderr_lines)
+        self.assertTrue(any("evil [31mRED [0m" in line for line in stderr_lines), stderr_lines)
+        self.assertTrue(any("evil2 CR" in line for line in stderr_lines), stderr_lines)
+        # Unicode separators / bidi controls in root+model must not split
+        # the TSV line (Python splitlines sees 2028/2029/0085/000B as breaks)
+        # or smuggle raw bidi into TSV/interactive output.
+        (folder / "uni.json").write_text(json.dumps({
+            "root": "/a\u2028FAKE\u2029b\u0085c\u000bd\u202ee\u2066f\u200eg\u200fh\u061ci\u202aj",
+            "state": {"model": "uni\u2028mod\u202eel\u2066x", "proposal": None},
+        }))
+        uni_proc = subprocess.run([CLI, "--sessions"], cwd=self.root, env=self.env, capture_output=True, timeout=5)
+        self.assertEqual(uni_proc.returncode, 0, uni_proc.stderr)
+        uni_out = uni_proc.stdout.decode()
+        uni_lines = uni_out.splitlines()
+        self.assertEqual(len(uni_lines), 4, repr(uni_out))  # beta, alpha, tabbed, uni
+        for line in uni_lines:
+            self.assertEqual(len(line.split("\t")), 6, repr(line))
+        uni_fields = [line.split("\t") for line in uni_lines if line.startswith("uni\t")]
+        self.assertEqual(len(uni_fields), 1, repr(uni_out))
+        self.assertEqual(uni_fields[0][1], "/a FAKE b c d e f g h i j")
+        self.assertEqual(uni_fields[0][2], "uni mod el x")
+        for raw in ("\u2028", "\u2029", "\u202e", "\u2066", "\u200e", "\u200f", "\u061c", "\u202a", "\x1b", "\r"):
+            self.assertNotIn(raw, uni_out)
+            self.assertNotIn(raw.encode(), uni_proc.stderr)
+        master2, proc3, ask2 = self.interactive()
+        ask2()
+        uni_table = ask2("/sessions")
+        self.assertIn("uni", uni_table)
+        self.assertIn("/a FAKE b c d e f g h i j", uni_table)
+        for raw in ("\u2028", "\u2029", "\u202e", "\u2066", "\x1b[31m"):
+            self.assertNotIn(raw, uni_table)
+        self.quit(master2, proc3)
 
     def test_local_session_restores_with_a_saved_api(self):
         self.env["HOME"] = str(self.root.parent)
