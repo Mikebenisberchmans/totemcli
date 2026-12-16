@@ -593,6 +593,17 @@ class Terminal(Preferences, PoolTests, McpTests, unittest.TestCase):
         self.run_cli("--route", "test", success=False)
         self.assertFalse(self.server.calls)
 
+    def test_sessions_respects_literal_arguments_and_invalid_home(self):
+        self.run_cli("--", "explain", "--sessions")
+        task = json.loads(self.server.calls[-1][1]["messages"][-1]["content"])["task"]
+        self.assertEqual(task, "explain --sessions")
+        self.env["HOME"] = str(self.file)
+        self.run_cli("--sessions", success=False)
+        self.env["HOME"] = str(self.root.parent)
+        (self.root.parent / ".totemcode").symlink_to(self.root / "absent")
+        self.run_cli("--sessions", success=False)
+        self.assertEqual(len(self.server.calls), 1)
+
     def test_sessions_list_is_read_only_and_tolerates_damage(self):
         self.env["HOME"] = str(self.root.parent)
         self.assertEqual(self.run_cli("--sessions"), "")
@@ -647,9 +658,8 @@ class Terminal(Preferences, PoolTests, McpTests, unittest.TestCase):
             self.assertEqual(len(line.split("\t")), 6, repr(line))
         self.assertNotIn("FAKE\tx", tabbed_out)
         # FIFO lockfile must not hang the listing (run_cli times out at 5s).
-        os.mkfifo(folder / "beta.lock.fifo")
-        os.remove(folder / "beta.lock.fifo")
-        os.mkfifo(folder / "alpha.lock") if not (folder / "alpha.lock").exists() else None
+        (folder / "alpha.lock").unlink()
+        os.mkfifo(folder / "alpha.lock")
         fifo_out_lines = self.run_cli("--sessions").splitlines()
         for line in fifo_out_lines:
             self.assertEqual(len(line.split("\t")), 6, repr(line))

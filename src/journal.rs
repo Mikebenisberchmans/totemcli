@@ -149,11 +149,7 @@ impl Journal {
         state: &mut State,
     ) -> Result<Self> {
         ensure!(
-            !name.is_empty()
-                && name.len() <= 64
-                && name
-                    .bytes()
-                    .all(|c| c.is_ascii_alphanumeric() || b"_-".contains(&c)),
+            valid_name(name),
             "Session names accept up to 64 letters, digits, hyphens or underscores"
         );
         let dir = private_dir()?;
@@ -352,10 +348,8 @@ pub struct SessionSummary {
 // Light listing fields only; never deserialize the whole State on scan.
 #[derive(Deserialize)]
 struct SummaryState {
-    #[serde(default)]
     model: String,
-    #[serde(default)]
-    proposal: Option<serde_json::Value>,
+    proposal: Option<serde::de::IgnoredAny>,
 }
 
 #[derive(Deserialize)]
@@ -417,26 +411,21 @@ fn safe_field(value: &str) -> String {
 }
 
 fn locked(path: &Path) -> bool {
-    // symlink_metadata first: opening a FIFO read-only blocks forever, and a
-    // symlinked lockfile must not be followed (Journal::open rejects it too).
-    // ponytail: small TOCTOU window between this check and the open; close it
-    // with O_NOFOLLOW|O_NONBLOCK only if local symlink swaps become a concern.
-    let Ok(meta) = fs::symlink_metadata(path) else {
-        return false;
-    };
-    if meta.file_type().is_symlink() || !meta.is_file() {
+    if !path.symlink_metadata().is_ok_and(|meta| meta.is_file()) {
         return false;
     }
-    let Ok(file) = File::options().read(true).open(path) else {
+    let mut options = File::options();
+    #[cfg(unix)]
+    {
+        // A lock may be replaced between the metadata check and open.
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_NONBLOCK);
+    }
+    let Ok(file) = options.read(true).open(path) else {
         return false;
     };
-    // ponytail: probing a free lock takes it briefly, so a concurrent
-    // Journal::open can get a spurious "Session already active" for
-    // microseconds. Accepted: listing is rare and retryable.
-    // Only WouldBlock means a live holder; other errors (no flock support,
-    // EIO) report unlocked instead of a false "yes(active)". A stale lock
-    // file left by a dead process is free, so it also reports unlocked.
-    matches!(file.try_lock(), Err(fs::TryLockError::WouldBlock))
+    // Shared probes can coexist. Only a live exclusive lock blocks them.
+    matches!(file.try_lock_shared(), Err(fs::TryLockError::WouldBlock))
 }
 
 #[test]
@@ -575,7 +564,10 @@ fn list_sessions_empty_directory() -> Result<()> {
 }
 
 pub fn list_sessions(dir: &Path) -> Result<(Vec<SessionSummary>, Vec<String>)> {
-    if !dir.exists() {
+    if let Err(error) = dir.symlink_metadata() {
+        if error.kind() != std::io::ErrorKind::NotFound {
+            return Err(error.into());
+        }
         return Ok((vec![], vec![]));
     }
     ensure_private(dir, false)?;

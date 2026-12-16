@@ -1491,8 +1491,6 @@ fn run_async<T>(task: impl Future<Output = Result<T>>) -> Result<T> {
         .block_on(task)
 }
 
-// A downstream reader may close early. Limit this exception to stdout:
-// a broken worker, tool or verifier pipe must still fail the request.
 fn print_sessions(interactive: bool) -> Result<()> {
     let dir = journal::private_dir()?;
     let (sessions, skipped) = journal::list_sessions(&dir)?;
@@ -1510,9 +1508,9 @@ fn print_sessions(interactive: bool) -> Result<()> {
                     // cannot push the remaining columns off-screen.
                     println!(
                         "  {:<11} {:<30} {:<19} {:<10} {:<8} {}",
-                        totemcli::fit(&clean(&s.name), 11),
-                        totemcli::fit(&clean(&s.root).replace(['\t', '\n', '\r'], " "), 30),
-                        totemcli::fit(&clean(&s.model).replace(['\t', '\n', '\r'], " "), 19),
+                        totemcli::fit(&s.name, 11),
+                        totemcli::fit(&s.root, 30),
+                        totemcli::fit(&s.model, 19),
                         journal::age_text(s.modified, now),
                         if s.pending { "yes" } else { "no" },
                         if s.locked { "yes" } else { "no" },
@@ -1543,6 +1541,8 @@ fn print_sessions(interactive: bool) -> Result<()> {
     Ok(())
 }
 
+// A downstream reader may close early. Limit this exception to stdout:
+// a broken worker, tool or verifier pipe must still fail the request.
 fn output_line(value: impl std::fmt::Display) -> io::Result<()> {
     use std::io::Write;
     match writeln!(io::stdout(), "{value}") {
@@ -1565,14 +1565,6 @@ fn main() -> Result<()> {
         ensure!(!aws && args.next().is_none(), "Use --sessions on its own.");
         return print_sessions(false);
     }
-    // Any other combo (--model x --sessions) still mentioning --sessions
-    // fails here with the one clear message instead of "Unknown option".
-    let args: Vec<String> = args.collect();
-    ensure!(
-        !args.iter().any(|arg| arg == "--sessions"),
-        "Use --sessions on its own."
-    );
-    let mut args = args.into_iter().peekable();
     if args.next_if(|arg| arg == "--recover").is_some() {
         let action = args.next().unwrap_or_default();
         ensure!(
@@ -1652,6 +1644,7 @@ fn main() -> Result<()> {
             "--route" => route = true,
             "--aws" => aws = true,
             "--diff" => diff = true,
+            "--sessions" => bail!("Use --sessions on its own."),
             "--session" | "--resume" => {
                 ensure!(named.is_none(), "Choose one session");
                 named = Some((
