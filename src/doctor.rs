@@ -102,7 +102,12 @@ fn run_capture(
         std::thread::spawn(move || {
             let mut buf = Vec::new();
             if let Some(pipe) = pipe {
-                let _ = pipe.take(65_537_u64).read_to_end(&mut buf);
+                // Retain only the cap, but keep draining (discarding) past it
+                // so a verbose child does not die on EPIPE/SIGPIPE.
+                let mut limited = pipe.take(65_537_u64);
+                let _ = limited.read_to_end(&mut buf);
+                let mut rest = limited.into_inner();
+                let _ = std::io::copy(&mut rest, &mut std::io::sink());
             }
             let _ = tx.send((is_stdout, buf));
         });
@@ -269,8 +274,13 @@ fn home_dir() -> Result<PathBuf, &'static str> {
     if !home.is_absolute() {
         return Err("HOME is not an absolute path");
     }
-    home.canonicalize()
-        .map_err(|_| "HOME does not exist or cannot be resolved")
+    let home = home
+        .canonicalize()
+        .map_err(|_| "HOME does not exist or cannot be resolved")?;
+    if !home.is_dir() {
+        return Err("HOME is not a directory");
+    }
+    Ok(home)
 }
 
 pub fn run() -> bool {
@@ -572,6 +582,18 @@ mod tests {
         let _ = result;
         let _ = Path::new("");
         let _ = VERSION_TIMEOUT;
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn verbose_child_output_is_drained_past_the_cap() {
+        let (_dir, program) = fake_program(
+            "#!/bin/sh\nprintf 'codex-fake 1.0\\n'\nhead -c 512000 /dev/zero | tr '\\0' 'x'\nprintf '\\n'\n",
+        );
+        let (ok, out) = run_capture(&program, &[], Duration::from_secs(5), &[]).unwrap();
+        assert!(ok, "exit status must survive >128KB of output");
+        assert!(out.len() <= 65_537, "retained output capped: {}", out.len());
+        assert_eq!(first_line(&out), Some("codex-fake 1.0".to_owned()));
     }
 
     #[test]

@@ -702,6 +702,31 @@ class Terminal(Preferences, PoolTests, McpTests, unittest.TestCase):
         self.assertIn("[FAIL]", proc.stdout)
         self.assertIn("unreadable saved pool", proc.stdout)
 
+    def test_doctor_drains_verbose_codex_output(self):
+        env = dict(self.env)
+        bindir = Path(tempfile.mkdtemp(dir=self.root.parent))
+        codex = bindir / "codex"
+        codex.write_text(
+            "#!/bin/sh\necho 'codex-fake 1.0'\nhead -c 512000 /dev/zero | tr '\\0' 'x'\necho\n"
+        )
+        codex.chmod(0o755)
+        env["PATH"] = f"{bindir}:{env['PATH']}"
+        env["HOME"] = tempfile.mkdtemp(dir=self.root.parent)
+        proc = self.run_doctor(env)
+        self.assertEqual(proc.returncode, 0, proc.stdout)
+        self.assertIn("codex-fake 1.0", proc.stdout)
+        self.assertNotIn("--version failed or timed out", proc.stdout)
+
+    def test_doctor_fails_when_home_is_a_file(self):
+        env = dict(self.env)
+        home = Path(tempfile.mkdtemp(dir=self.root.parent)) / "home-file"
+        home.write_text("not a directory")
+        env["HOME"] = str(home)
+        proc = self.run_doctor(env)
+        self.assertEqual(proc.returncode, 1, proc.stdout)
+        self.assertIn("HOME is not a directory", proc.stdout)
+        self.assertIn("Result      FAIL", proc.stdout)
+
     def test_closed_pipe_never_panics(self):
         for args in [("--help",), ("--route", "fix it"), ("/summon two agents to review",)]:
             reader, writer = os.pipe()
