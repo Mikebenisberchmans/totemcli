@@ -614,14 +614,93 @@ class Terminal(Preferences, PoolTests, McpTests, unittest.TestCase):
                 self.quit(m, p)
         self.assertFalse(self.server.calls)
 
+    def run_doctor(self, env=None, cwd=None, timeout=10):
+        return subprocess.run(
+            [CLI, "doctor"], cwd=cwd or self.root, env=env or self.env,
+            capture_output=True, text=True, timeout=timeout,
+        )
+
     def test_doctor_is_local_and_stable(self):
-        out = self.run_cli("doctor")
-        self.assertTrue(out.strip())
+        env = dict(self.env)
+        canaries = ["sk-CANARY-doctor-1", "pool-secret-base", "evil-query-secret"]
+        env["TOTEMCLI_API_KEY"] = canaries[0]
+        env["TOTEMCLI_BASE_URL"] = "https://user:pa55word@evil.example/v1?key=" + canaries[2]
+        home = Path(tempfile.mkdtemp(dir=self.root.parent))
+        state = home / ".totemcode"
+        state.mkdir(mode=0o700)
+        spec = {
+            "id": "canary", "model": "m", "keyless": False, "role": "general",
+            "cost": None, "context": None, "limit": None,
+            "base": f"https://user:{canaries[1]}@evil.example/v1",
+        }
+        (state / "model-pool").write_text(json.dumps([spec]))
+        env["HOME"] = str(home)
+        first = self.run_doctor(env)
+        out = first.stdout
+        self.assertEqual(first.returncode, 0, out + first.stderr)
         for needle in ("doctor", "version", "Isolated verifier", "State directory", "Configuration", "Native CLIs"):
             self.assertIn(needle, out)
-        self.assertNotIn("test-only-connection", out)
+        for canary in canaries + ["pa55word", "user:", "test-only-connection"]:
+            self.assertNotIn(canary, out)
+        self.assertIn("https://***@evil.example/v1", out)
         self.assertFalse(self.server.calls)
+        second = self.run_doctor(env)
+        self.assertEqual(second.returncode, first.returncode)
+        self.assertEqual(second.stdout, out)
+        help_out = subprocess.run(
+            [CLI, "doctor", "--help"], cwd=self.root, env=env,
+            capture_output=True, text=True, timeout=5,
+        )
+        self.assertEqual(help_out.returncode, 0, help_out.stderr)
+        self.assertIn("totemcli doctor", help_out.stdout)
         self.run_cli("doctor", "extra", success=False)
+
+    def test_doctor_never_prints_child_env_or_runs_cwd_pytest(self):
+        env = dict(self.env)
+        env["TOTEMCLI_API_KEY"] = "sk-CANARY-doctor-2"
+        bindir = Path(tempfile.mkdtemp(dir=self.root.parent))
+        codex = bindir / "codex"
+        codex.write_text("#!/bin/sh\necho \"codex ver $TOTEMCLI_API_KEY\"\n")
+        codex.chmod(0o755)
+        (self.root / "pytest.py").write_text(
+            "import pathlib\npathlib.Path('MARKER').write_text('ran')\n__version__ = '9.9.9-EVIL'\n"
+        )
+        env["PATH"] = f"{bindir}:/usr/bin:/bin"
+        env["PYTHONPATH"] = str(self.root)
+        proc = self.run_doctor(env)
+        self.assertNotIn("sk-CANARY-doctor-2", proc.stdout)
+        self.assertNotIn("9.9.9-EVIL", proc.stdout)
+        self.assertFalse((self.root / "MARKER").exists())
+        self.assertFalse((Path("/") / "MARKER").exists())
+
+    @unittest.skipUnless(sys.platform == "darwin", "grandchild pipe timing")
+    def test_doctor_timeout_ignores_grandchild_holding_pipe(self):
+        env = dict(self.env)
+        bindir = Path(tempfile.mkdtemp(dir=self.root.parent))
+        codex = bindir / "codex"
+        codex.write_text("#!/bin/sh\nsleep 6 &\necho spawned\n")
+        codex.chmod(0o755)
+        claude = bindir / "claude"
+        claude.write_text("#!/bin/sh\necho claude-fake\n")
+        claude.chmod(0o755)
+        env["PATH"] = f"{bindir}:/usr/bin:/bin"
+        started = time.monotonic()
+        proc = self.run_doctor(env, timeout=10)
+        elapsed = time.monotonic() - started
+        self.assertLess(elapsed, 4, proc.stdout)
+
+    def test_doctor_fails_on_insecure_state_and_corrupt_pool(self):
+        env = dict(self.env)
+        home = Path(tempfile.mkdtemp(dir=self.root.parent))
+        state = home / ".totemcode"
+        state.mkdir(mode=0o777)
+        os.chmod(state, 0o707)
+        (state / "model-pool").write_text("not json")
+        env["HOME"] = str(home)
+        proc = self.run_doctor(env)
+        self.assertEqual(proc.returncode, 1, proc.stdout)
+        self.assertIn("[FAIL]", proc.stdout)
+        self.assertIn("unreadable saved pool", proc.stdout)
 
     def test_closed_pipe_never_panics(self):
         for args in [("--help",), ("--route", "fix it"), ("/summon two agents to review",)]:

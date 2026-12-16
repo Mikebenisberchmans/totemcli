@@ -1500,9 +1500,17 @@ fn output_line(value: impl std::fmt::Display) -> io::Result<()> {
 fn main() -> Result<()> {
     let mut args = env::args().skip(1).peekable();
     if args.next_if(|arg| arg == "doctor").is_some() {
-        ensure!(args.next().is_none(), "Use doctor on its own.");
-        if !doctor::run() {
-            std::process::exit(1);
+        match args.next().as_deref() {
+            None => {
+                if !doctor::run() {
+                    std::process::exit(1);
+                }
+            }
+            Some("-h" | "--help") => {
+                ensure!(args.next().is_none(), "Use `doctor --help` on its own.");
+                println!("{}", doctor::HELP);
+            }
+            Some(_) => bail!("Use doctor on its own."),
         }
         return Ok(());
     }
