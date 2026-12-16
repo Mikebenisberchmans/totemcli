@@ -675,6 +675,47 @@ class Terminal(Preferences, PoolTests, McpTests, unittest.TestCase):
         self.assertEqual(proc2.returncode, 0, proc2.stderr)
         self.assertIn("Skipped unreadable session broken", proc2.stderr)
         self.assertIn("beta", proc2.stdout)
+        # Crafted filenames must not inject raw controls into skip-notes.
+        for crafted in ("evil\ninj.json", "evil2\tinj.json", "evil\x1b[31mRED\x1b[0m.json", "evil2\rCR.json"):
+            (folder / crafted).write_text("{}")
+        crafted_proc = subprocess.run([CLI, "--sessions"], cwd=self.root, env=self.env, capture_output=True, timeout=5)
+        self.assertEqual(crafted_proc.returncode, 0, crafted_proc.stderr)
+        self.assertNotIn(b"\x1b", crafted_proc.stderr)
+        self.assertNotIn(b"\r", crafted_proc.stderr)
+        stderr_lines = crafted_proc.stderr.decode().splitlines()
+        self.assertTrue(any("evil inj" in line for line in stderr_lines), stderr_lines)
+        self.assertTrue(any("evil2 inj" in line for line in stderr_lines), stderr_lines)
+        self.assertTrue(any("evil [31mRED [0m" in line for line in stderr_lines), stderr_lines)
+        self.assertTrue(any("evil2 CR" in line for line in stderr_lines), stderr_lines)
+        # Unicode separators / bidi controls in root+model must not split
+        # the TSV line (Python splitlines sees 2028/2029/0085/000B as breaks)
+        # or smuggle raw bidi into TSV/interactive output.
+        (folder / "uni.json").write_text(json.dumps({
+            "root": "/a\u2028FAKE\u2029b\u0085c\u000bd\u202ee\u2066f\u200eg\u200fh\u061ci\u202aj",
+            "state": {"model": "uni\u2028mod\u202eel\u2066x", "proposal": None},
+        }))
+        uni_proc = subprocess.run([CLI, "--sessions"], cwd=self.root, env=self.env, capture_output=True, timeout=5)
+        self.assertEqual(uni_proc.returncode, 0, uni_proc.stderr)
+        uni_out = uni_proc.stdout.decode()
+        uni_lines = uni_out.splitlines()
+        self.assertEqual(len(uni_lines), 4, repr(uni_out))  # beta, alpha, tabbed, uni
+        for line in uni_lines:
+            self.assertEqual(len(line.split("\t")), 6, repr(line))
+        uni_fields = [line.split("\t") for line in uni_lines if line.startswith("uni\t")]
+        self.assertEqual(len(uni_fields), 1, repr(uni_out))
+        self.assertEqual(uni_fields[0][1], "/a FAKE b c d e f g h i j")
+        self.assertEqual(uni_fields[0][2], "uni mod el x")
+        for raw in ("\u2028", "\u2029", "\u202e", "\u2066", "\u200e", "\u200f", "\u061c", "\u202a", "\x1b", "\r"):
+            self.assertNotIn(raw, uni_out)
+            self.assertNotIn(raw.encode(), uni_proc.stderr)
+        master2, proc3, ask2 = self.interactive()
+        ask2()
+        uni_table = ask2("/sessions")
+        self.assertIn("uni", uni_table)
+        self.assertIn("/a FAKE b c d e f g h i j", uni_table)
+        for raw in ("\u2028", "\u2029", "\u202e", "\u2066", "\x1b[31m"):
+            self.assertNotIn(raw, uni_table)
+        self.quit(master2, proc3)
 
     def test_local_session_restores_with_a_saved_api(self):
         self.env["HOME"] = str(self.root.parent)

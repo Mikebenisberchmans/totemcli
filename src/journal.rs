@@ -389,10 +389,30 @@ pub fn age_text(modified: SystemTime, now: SystemTime) -> String {
 fn safe_field(value: &str) -> String {
     // Root/model come from checkpoint JSON: a tab or newline in them would
     // split the TSV line (or break the table). Show control chars as spaces
-    // instead of skipping a session over cosmetics.
+    // instead of skipping a session over cosmetics. `is_control()` is
+    // category Cc only, so also catch the Zl/Zp line/paragraph separators
+    // (which Python's splitlines() treats as breaks) and the bidi/format
+    // controls that re-order displayed text.
     value
         .chars()
-        .map(|c| if c.is_control() { ' ' } else { c })
+        .map(|c| {
+            if c.is_control()
+                || matches!(
+                    c,
+                    '\u{200e}'
+                        | '\u{200f}'
+                        | '\u{61c}'
+                        | '\u{2028}'
+                        | '\u{2029}'
+                        | '\u{202a}'..='\u{202e}'
+                        | '\u{2066}'..='\u{2069}'
+                )
+            {
+                ' '
+            } else {
+                c
+            }
+        })
         .collect()
 }
 
@@ -455,6 +475,65 @@ fn list_sessions_sanitizes_fields_and_notes_skips() -> Result<()> {
 
 #[test]
 #[cfg(unix)]
+fn list_sessions_sanitizes_crafted_names_and_unicode_fields() -> Result<()> {
+    // Filenames are untrusted too: a crafted name must not inject raw
+    // newline/tab/CR/ESC (or unicode separators/bidi) into skip-notes.
+    for c in ['\u{2028}', '\u{2029}', '\u{61c}', '\u{200e}', '\u{200f}'] {
+        assert_eq!(safe_field(&c.to_string()), " ", "{c:?}");
+    }
+    for c in ('\u{202a}'..='\u{202e}').chain('\u{2066}'..='\u{2069}') {
+        assert_eq!(safe_field(&c.to_string()), " ", "{c:?}");
+    }
+    let dir = tempfile::tempdir()?;
+    use std::os::unix::fs::PermissionsExt;
+    fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700))?;
+    let root = dir.path();
+    fs::write(
+        root.join("uni.json"),
+        serde_json::json!({
+            "root": "/a\u{2028}FAKE\u{2029}b\u{85}c\u{b}d\u{202e}e\u{2066}f\u{200e}g\u{200f}h\u{61c}i\u{202a}j",
+            "state": {"model": "uni\u{2028}mod\u{202e}el\u{2066}x", "proposal": null}
+        })
+        .to_string(),
+    )?;
+    for name in [
+        "evil\ninj.json",
+        "evil2\tinj.json",
+        "evil\u{1b}[31mRED\u{1b}[0m.json",
+        "evil2\rCR.json",
+        "uni\u{2028}inj.json",
+        "bidi\u{202e}inj.json",
+    ] {
+        fs::write(root.join(name), "{}")?;
+    }
+    let (sessions, skipped) = list_sessions(root)?;
+    assert_eq!(sessions.len(), 1, "{skipped:?}");
+    assert_eq!(sessions[0].root, "/a FAKE b c d e f g h i j");
+    assert_eq!(sessions[0].model, "uni mod el x");
+    assert_eq!(skipped.len(), 6, "{skipped:?}");
+    for note in &skipped {
+        assert!(
+            !note.chars().any(|c| {
+                c.is_control()
+                    || matches!(
+                        c,
+                        '\u{2028}'
+                            | '\u{2029}'
+                            | '\u{61c}'
+                            | '\u{200e}'
+                            | '\u{200f}'
+                            | '\u{202a}'..='\u{202e}'
+                            | '\u{2066}'..='\u{2069}'
+                    )
+            }),
+            "{note:?}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+#[cfg(unix)]
 fn list_sessions_fifo_lock_does_not_hang() -> Result<()> {
     // A FIFO named *.lock used to block `--sessions` forever on open-read.
     let dir = tempfile::tempdir()?;
@@ -508,10 +587,10 @@ pub fn list_sessions(dir: &Path) -> Result<(Vec<SessionSummary>, Vec<String>)> {
         let entry = match entry {
             Ok(entry) => entry,
             Err(_) => {
-                skipped.push(format!(
+                skipped.push(safe_field(&format!(
                     "Skipped unreadable session entry in {}",
                     dir.display()
-                ));
+                )));
                 continue;
             }
         };
@@ -520,11 +599,11 @@ pub fn list_sessions(dir: &Path) -> Result<(Vec<SessionSummary>, Vec<String>)> {
         let Some(name) = name.to_str() else {
             // Only .json-looking entries are worth a note; other files are noise.
             if name.to_string_lossy().ends_with(".json") {
-                skipped.push(format!(
+                skipped.push(safe_field(&format!(
                     "Skipped unreadable session {}: {}",
                     name.to_string_lossy(),
                     path.display()
-                ));
+                )));
             }
             continue;
         };
@@ -532,10 +611,12 @@ pub fn list_sessions(dir: &Path) -> Result<(Vec<SessionSummary>, Vec<String>)> {
             continue;
         };
         let note = |skipped: &mut Vec<String>| {
-            skipped.push(format!(
+            // Filenames are untrusted: sanitize the whole note so a crafted
+            // name/path cannot inject raw controls into stderr or /sessions.
+            skipped.push(safe_field(&format!(
                 "Skipped unreadable session {stem}: {}",
                 path.display()
-            ));
+            )));
         };
         if !valid_name(stem) {
             note(&mut skipped);
