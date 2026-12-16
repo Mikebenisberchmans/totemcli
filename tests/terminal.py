@@ -614,6 +614,15 @@ class Terminal(Preferences, PoolTests, McpTests, unittest.TestCase):
                 self.quit(m, p)
         self.assertFalse(self.server.calls)
 
+    def test_doctor_is_local_and_stable(self):
+        out = self.run_cli("doctor")
+        self.assertTrue(out.strip())
+        for needle in ("doctor", "version", "Isolated verifier", "State directory", "Configuration", "Native CLIs"):
+            self.assertIn(needle, out)
+        self.assertNotIn("test-only-connection", out)
+        self.assertFalse(self.server.calls)
+        self.run_cli("doctor", "extra", success=False)
+
     def test_closed_pipe_never_panics(self):
         for args in [("--help",), ("--route", "fix it"), ("/summon two agents to review",)]:
             reader, writer = os.pipe()

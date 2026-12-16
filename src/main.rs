@@ -1,5 +1,6 @@
 mod computer;
 mod continuity;
+mod doctor;
 mod images;
 use continuity::{Turn, Window};
 mod jobs;
@@ -53,6 +54,7 @@ TotemCLI    totemcli [--model NAME] [--file PATH] [--edit | --solve] [PROMPT]
   --session NAME   Create a private checkpoint for this run
   --resume NAME    Reopen a session. Add --diff to print a saved proposal
   --recover        Inspect an interrupted multi-file apply in this directory
+  doctor           Print a local health and environment report · no model call
 
   /help            Show all commands and keyboard shortcuts
   /mcp             Connect tools from Codex or Claude Code
@@ -1497,6 +1499,13 @@ fn output_line(value: impl std::fmt::Display) -> io::Result<()> {
 
 fn main() -> Result<()> {
     let mut args = env::args().skip(1).peekable();
+    if args.next_if(|arg| arg == "doctor").is_some() {
+        ensure!(args.next().is_none(), "Use doctor on its own.");
+        if !doctor::run() {
+            std::process::exit(1);
+        }
+        return Ok(());
+    }
     if args.next_if(|arg| arg == "--computer").is_some() {
         return computer::cli(args.collect());
     }
