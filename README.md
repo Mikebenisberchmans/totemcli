@@ -27,7 +27,9 @@
 
 TotemCLI is a Rust coding assistant for one developer. Bring your own model, ask for a feature or fix, and see the diff in your terminal. Starting with v0.5.0, interactive edits write to your workspace by default. Press **Shift+Tab** to review before writing.
 
-[Quick start](#quick-start) · [Personal profiles](#personal-profiles) · [Roadmap and measurements](docs/roadmap.md) · [Contributors](CONTRIBUTORS.md) · [MIT license](LICENSE)
+[Quick start](#quick-start) · [Personal profiles](#personal-profiles) · [Roadmap and measurements](docs/roadmap.md) · [MIT license](LICENSE)
+
+[Contributors](CONTRIBUTORS.md) · [@brandontautuan](https://github.com/brandontautuan) · [@gauravch-code](https://github.com/gauravch-code) · [@deva670](https://github.com/deva670)
 
 ## Quick start
 
