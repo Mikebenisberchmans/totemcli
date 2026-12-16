@@ -12,6 +12,7 @@ use std::{
     fs::{self, File},
     io::{BufWriter, Read, Write},
     path::{Path, PathBuf},
+    time::SystemTime,
 };
 
 #[derive(Default, Serialize, Deserialize)]
@@ -121,12 +122,20 @@ impl State {
 struct Record<T> {
     binding: String,
     operation: String,
+    // Older checkpoints have no saved root; --sessions shows "-" for them.
+    #[serde(default, skip_serializing_if = "path_is_empty")]
+    root: PathBuf,
     state: T,
+}
+
+fn path_is_empty(path: &Path) -> bool {
+    path.as_os_str().is_empty()
 }
 
 pub struct Journal {
     path: PathBuf,
     binding: String,
+    root: PathBuf,
     _lock: File,
 }
 
@@ -245,6 +254,7 @@ impl Journal {
         let journal = Self {
             path,
             binding,
+            root: root.to_owned(),
             _lock: lock,
         };
         if needs_save {
@@ -259,6 +269,7 @@ impl Journal {
             &Record {
                 binding: state.bound_to(&self.binding),
                 operation: operation.into(),
+                root: self.root.clone(),
                 state,
             },
         )
@@ -327,6 +338,145 @@ pub(crate) fn read_bounded(path: &Path, limit: u64) -> Result<Vec<u8>> {
         "Settings file exceeds size limit"
     );
     Ok(data)
+}
+
+pub struct SessionSummary {
+    pub name: String,
+    pub root: String,
+    pub model: String,
+    pub modified: SystemTime,
+    pub pending: bool,
+    pub locked: bool,
+}
+
+// Light listing fields only; never deserialize the whole State on scan.
+#[derive(Deserialize)]
+struct SummaryState {
+    #[serde(default)]
+    model: String,
+    #[serde(default)]
+    proposal: Option<serde_json::Value>,
+}
+
+#[derive(Deserialize)]
+struct SummaryRecord {
+    #[serde(default)]
+    root: PathBuf,
+    state: SummaryState,
+}
+
+fn valid_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 64
+        && name
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || b"_-".contains(&c))
+}
+
+pub fn age_text(modified: SystemTime, now: SystemTime) -> String {
+    let secs = now.duration_since(modified).unwrap_or_default().as_secs();
+    if secs < 60 {
+        "just now".into()
+    } else if secs < 3600 {
+        format!("{}m ago", secs / 60)
+    } else if secs < 86400 {
+        format!("{}h ago", secs / 3600)
+    } else {
+        format!("{}d ago", secs / 86400)
+    }
+}
+
+fn locked(path: &Path) -> bool {
+    // Opening read-only and probing the flock never creates or alters the lock.
+    // A busy lock held by a live process fails try_lock(); a stale lock file
+    // left by a dead process is free. Filesystems without flock report unlocked.
+    let Ok(file) = File::options().read(true).open(path) else {
+        return false;
+    };
+    file.try_lock().is_err()
+}
+
+#[test]
+fn list_sessions_empty_directory() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700))?;
+    }
+    let (sessions, skipped) = list_sessions(dir.path())?;
+    assert!(sessions.is_empty() && skipped.is_empty());
+    let missing = dir.path().join("absent");
+    let (sessions, skipped) = list_sessions(&missing)?;
+    assert!(sessions.is_empty() && skipped.is_empty());
+    Ok(())
+}
+
+pub fn list_sessions(dir: &Path) -> Result<(Vec<SessionSummary>, Vec<String>)> {
+    if !dir.exists() {
+        return Ok((vec![], vec![]));
+    }
+    ensure_private(dir, false)?;
+    let mut sessions = Vec::new();
+    let mut skipped = Vec::new();
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else { continue };
+        let Some(stem) = name.strip_suffix(".json") else {
+            continue;
+        };
+        if !valid_name(stem) {
+            continue;
+        }
+        let path = entry.path();
+        let meta = match entry.metadata() {
+            Ok(m) if m.is_file() => m,
+            _ => continue,
+        };
+        let modified = meta.modified().unwrap_or(SystemTime::UNIX_EPOCH);
+        let note = |skipped: &mut Vec<String>| {
+            skipped.push(format!(
+                "Skipped unreadable session {stem}: {}",
+                path.display()
+            ));
+        };
+        if path.is_symlink() || meta.len() > 12_000_000 {
+            note(&mut skipped);
+            continue;
+        }
+        let Ok(data) = read_bounded(&path, 12_000_000) else {
+            note(&mut skipped);
+            continue;
+        };
+        let Ok(record) = serde_json::from_slice::<SummaryRecord>(&data) else {
+            note(&mut skipped);
+            continue;
+        };
+        sessions.push(SessionSummary {
+            name: stem.to_owned(),
+            root: if record.root.as_os_str().is_empty() {
+                "-".into()
+            } else {
+                record.root.display().to_string()
+            },
+            model: if record.state.model.is_empty() {
+                "-".into()
+            } else {
+                record.state.model
+            },
+            modified,
+            pending: record.state.proposal.is_some(),
+            locked: locked(&path.with_extension("lock")),
+        });
+    }
+    sessions.sort_by(|a, b| {
+        b.modified
+            .cmp(&a.modified)
+            .then_with(|| a.name.cmp(&b.name))
+    });
+    skipped.sort();
+    Ok((sessions, skipped))
 }
 
 pub(crate) fn write_private(path: &Path, value: &impl Serialize) -> Result<()> {
