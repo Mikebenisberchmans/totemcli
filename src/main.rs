@@ -1508,7 +1508,7 @@ fn main() -> Result<()> {
             }
             Some("-h" | "--help") => {
                 ensure!(args.next().is_none(), "Use `doctor --help` on its own.");
-                println!("{}", doctor::HELP);
+                output_line(doctor::HELP)?;
             }
             Some(_) => bail!("Use doctor on its own."),
         }

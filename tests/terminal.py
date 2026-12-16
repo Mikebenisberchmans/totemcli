@@ -622,16 +622,17 @@ class Terminal(Preferences, PoolTests, McpTests, unittest.TestCase):
 
     def test_doctor_is_local_and_stable(self):
         env = dict(self.env)
-        canaries = ["sk-CANARY-doctor-1", "pool-secret-base", "evil-query-secret"]
+        canaries = ["fixture-doctor-key", "pool-private-path", "base-private-path"]
         env["TOTEMCLI_API_KEY"] = canaries[0]
-        env["TOTEMCLI_BASE_URL"] = "https://user:pa55word@evil.example/v1?key=" + canaries[2]
+        env["TOTEMCLI_BASE_URL"] = f"https://example.invalid/{canaries[2]}/v1"
+        env["TOTEMCLI_BAD\nNAME"] = "test"
         home = Path(tempfile.mkdtemp(dir=self.root.parent))
         state = home / ".totemcode"
         state.mkdir(mode=0o700)
         spec = {
             "id": "canary", "model": "m", "keyless": False, "role": "general",
             "cost": None, "context": None, "limit": None,
-            "base": f"https://user:{canaries[1]}@evil.example/v1",
+            "base": f"https://example.invalid/{canaries[1]}/v1",
         }
         (state / "model-pool").write_text(json.dumps([spec]))
         env["HOME"] = str(home)
@@ -640,13 +641,19 @@ class Terminal(Preferences, PoolTests, McpTests, unittest.TestCase):
         self.assertEqual(first.returncode, 0, out + first.stderr)
         for needle in ("doctor", "version", "Isolated verifier", "State directory", "Configuration", "Native CLIs"):
             self.assertIn(needle, out)
-        for canary in canaries + ["pa55word", "user:", "test-only-connection"]:
+        for canary in canaries + ["example.invalid", "TOTEMCLI_BAD", "test-only-connection"]:
             self.assertNotIn(canary, out)
-        self.assertIn("https://***@evil.example/v1", out)
+        self.assertIn("TOTEMCLI_API_KEY", out)
+        self.assertIn("1 saved member(s)", out)
         self.assertFalse(self.server.calls)
         second = self.run_doctor(env)
         self.assertEqual(second.returncode, first.returncode)
         self.assertEqual(second.stdout, out)
+        (state / "model-pool").write_text(json.dumps([spec, spec]))
+        duplicate = self.run_doctor(env)
+        self.assertEqual(duplicate.returncode, 1)
+        self.assertIn("unreadable saved pool", duplicate.stdout)
+        self.assertNotIn(canaries[1], duplicate.stdout)
         help_out = subprocess.run(
             [CLI, "doctor", "--help"], cwd=self.root, env=env,
             capture_output=True, text=True, timeout=5,
@@ -655,12 +662,26 @@ class Terminal(Preferences, PoolTests, McpTests, unittest.TestCase):
         self.assertIn("totemcli doctor", help_out.stdout)
         self.run_cli("doctor", "extra", success=False)
 
+    def test_doctor_hides_invalid_endpoints_and_connections(self):
+        env = dict(self.env, HOME=str(self.root.parent))
+        state = self.root.parent / ".totemcode"
+        state.mkdir(mode=0o700)
+        (state / "connections").write_text("invalid-private-config")
+        env["TOTEMCLI_BASE_URL"] = "https://example.invalid/v1?key=private-query"
+        proc = self.run_doctor(env)
+        self.assertEqual(proc.returncode, 1)
+        self.assertIn("[FAIL] connections", proc.stdout)
+        self.assertIn("[FAIL] Check the base URL", proc.stdout)
+        for value in ("private-query", "example.invalid", "invalid-private-config"):
+            self.assertNotIn(value, proc.stdout + proc.stderr)
+        self.assertFalse(self.server.calls)
+
     def test_doctor_never_prints_child_env_or_runs_cwd_pytest(self):
         env = dict(self.env)
         env["TOTEMCLI_API_KEY"] = "sk-CANARY-doctor-2"
         bindir = Path(tempfile.mkdtemp(dir=self.root.parent))
         codex = bindir / "codex"
-        codex.write_text("#!/bin/sh\necho \"codex ver $TOTEMCLI_API_KEY\"\n")
+        codex.write_text("#!/bin/sh\ntest -z \"$TOTEMCLI_API_KEY\" || exit 1\necho 'codex 1.2.3 private-banner'\n")
         codex.chmod(0o755)
         (self.root / "pytest.py").write_text(
             "import pathlib\npathlib.Path('MARKER').write_text('ran')\n__version__ = '9.9.9-EVIL'\n"
@@ -668,6 +689,8 @@ class Terminal(Preferences, PoolTests, McpTests, unittest.TestCase):
         env["PATH"] = f"{bindir}:/usr/bin:/bin"
         env["PYTHONPATH"] = str(self.root)
         proc = self.run_doctor(env)
+        self.assertIn("installed · 1.2.3", proc.stdout)
+        self.assertNotIn("private-banner", proc.stdout)
         self.assertNotIn("sk-CANARY-doctor-2", proc.stdout)
         self.assertNotIn("9.9.9-EVIL", proc.stdout)
         self.assertFalse((self.root / "MARKER").exists())
@@ -689,6 +712,21 @@ class Terminal(Preferences, PoolTests, McpTests, unittest.TestCase):
         elapsed = time.monotonic() - started
         self.assertLess(elapsed, 4, proc.stdout)
 
+    def test_doctor_missing_optional_pytest_is_not_a_failure(self):
+        home = self.root.parent
+        python = home / "python3"
+        python.write_text("#!/bin/sh\ncase \"$*\" in *--version) echo 'Python 3.13.1' ;; *) exit 1 ;; esac\n")
+        python.chmod(0o755)
+        env = dict(self.env, HOME=str(home), PATH=f"{home}:/usr/bin:/bin")
+        proc = self.run_doctor(env)
+        self.assertEqual(proc.returncode, 0, proc.stdout)
+        if sys.platform == "darwin":
+            self.assertIn("[info] pytest", proc.stdout)
+        else:
+            self.assertIn("only on macOS", proc.stdout)
+        self.assertFalse((home / ".totemcode").exists())
+        self.assertFalse(self.server.calls)
+
     def test_doctor_fails_on_insecure_state_and_corrupt_pool(self):
         env = dict(self.env)
         home = Path(tempfile.mkdtemp(dir=self.root.parent))
@@ -699,7 +737,11 @@ class Terminal(Preferences, PoolTests, McpTests, unittest.TestCase):
         env["HOME"] = str(home)
         proc = self.run_doctor(env)
         self.assertEqual(proc.returncode, 1, proc.stdout)
-        self.assertIn("[FAIL]", proc.stdout)
+        self.assertIn("Settings skipped", proc.stdout)
+        self.assertNotIn("unreadable saved pool", proc.stdout)
+        os.chmod(state, 0o700)
+        proc = self.run_doctor(env)
+        self.assertEqual(proc.returncode, 1, proc.stdout)
         self.assertIn("unreadable saved pool", proc.stdout)
 
     def test_doctor_drains_verbose_codex_output(self):
@@ -714,8 +756,8 @@ class Terminal(Preferences, PoolTests, McpTests, unittest.TestCase):
         env["HOME"] = tempfile.mkdtemp(dir=self.root.parent)
         proc = self.run_doctor(env)
         self.assertEqual(proc.returncode, 0, proc.stdout)
-        self.assertIn("codex-fake 1.0", proc.stdout)
-        self.assertNotIn("--version failed or timed out", proc.stdout)
+        self.assertIn("installed · 1.0", proc.stdout)
+        self.assertNotIn("codex-fake", proc.stdout)
 
     def test_doctor_fails_when_home_is_a_file(self):
         env = dict(self.env)

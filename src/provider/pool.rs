@@ -319,7 +319,7 @@ pub struct Pool {
     pub members: Vec<Member>,
 }
 
-fn stored() -> Result<Vec<Spec>> {
+pub(crate) fn stored() -> Result<Vec<Spec>> {
     let dir = journal::private_dir()?;
     let path = dir.join("model-pool");
     if !path.try_exists()? {

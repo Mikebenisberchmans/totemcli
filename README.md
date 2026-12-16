@@ -48,7 +48,7 @@ Interactive startup checks public npm version metadata in the background, at mos
 
 ### Check your setup
 
-Run `totemcli doctor` for a local health report — no model call, no network, and no secret values printed. It covers the version and platform, isolated-verifier readiness (`sandbox-exec`, `xcrun`/Clang, `python3` and `pytest` on macOS), the `~/.totemcode` state directory, which `TOTEMCLI_*` variables are set, and the `codex`/`claude` CLIs on your PATH. Exit code is 0 when no required check fails and 1 otherwise.
+Run `totemcli doctor` to check saved settings, the private state directory and the versions of Codex and Claude Code on your PATH. It runs local version commands without making a model request. The report shows configuration variable names and omits their values, including endpoint URLs. On macOS it also checks `sandbox-exec`, Clang, Python and the optional pytest package. A failed required check returns exit code 1.
 
 ### Install with Rust
 

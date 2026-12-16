@@ -1,6 +1,5 @@
-//! Local health report for `totemcli doctor`. Read-only: no model call, no
-//! network, and no secret values are ever printed.
-
+//! Local health report. Never display endpoint values or raw subprocess output.
+use crate::{native::Adapter, provider};
 use std::{
     env,
     io::{Read, Write},
@@ -11,14 +10,14 @@ use std::{
 
 const VERSION_TIMEOUT: Duration = Duration::from_secs(2);
 const PROBE_TIMEOUT: Duration = Duration::from_secs(3);
-const HIDDEN_URL: &str = "(value hidden · not a valid http(s) URL)";
 const CHILD_ENV: &[&str] = &["PATH", "HOME", "TERM", "LANG", "LC_ALL", "TMPDIR"];
 
 pub const HELP: &str = "\
-totemcli doctor · local health report · no model call, no network
+totemcli doctor · local health report · no model call
 Usage: totemcli doctor [--help]
 Prints system, isolated-verifier, state-directory, configuration and native-CLI checks.
-Secret values are never printed. Exit code is 1 when a required check fails.";
+Runs local version checks. Omits endpoint and environment values.
+Exit code is 1 when a required check fails.";
 
 fn is_executable(path: &Path) -> bool {
     let Ok(meta) = std::fs::metadata(path) else {
@@ -39,9 +38,6 @@ fn is_executable(path: &Path) -> bool {
 }
 
 fn find_on_path(name: &str) -> Option<PathBuf> {
-    if Path::new(name).is_absolute() {
-        return Path::new(name).is_file().then(|| PathBuf::from(name));
-    }
     env::split_paths(&env::var_os("PATH").unwrap_or_default())
         .filter(|p| p.is_absolute())
         .map(|p| p.join(name))
@@ -185,53 +181,17 @@ fn probe(
         .and_then(|(ok, out)| ok.then(|| first_line(&out)).flatten())
 }
 
-fn display_path(path: &Path) -> String {
-    if let Some(home) = env::var_os("HOME") {
-        let home = PathBuf::from(home);
-        if home.is_absolute()
-            && let Ok(rest) = path.strip_prefix(&home)
-        {
-            return if rest.as_os_str().is_empty() {
-                "~".to_owned()
-            } else {
-                format!("~/{}", rest.display())
-            };
-        }
-    }
-    path.display().to_string()
-}
-
-fn redact_url(url: &str) -> String {
-    let text = crate::provider::clean(url.trim());
-    let Ok(mut parsed) = reqwest::Url::parse(&text) else {
-        return HIDDEN_URL.to_owned();
-    };
-    if !matches!(parsed.scheme(), "http" | "https") || parsed.host().is_none() {
-        return HIDDEN_URL.to_owned();
-    }
-    // Fail closed on '@' outside the authority: malformed passwords containing
-    // '/' or '?' push the real '@' into the path or query, and the parser
-    // would otherwise publish a password fragment as the host.
-    let valid_shape = text.find("://").is_some_and(|start| {
-        let rest = &text[start + 3..];
-        let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
-        let (authority, tail) = rest.split_at(end);
-        authority.matches('@').count() <= 1 && !tail.contains('@')
-    });
-    if !valid_shape {
-        return HIDDEN_URL.to_owned();
-    }
-    let had_credentials = !parsed.username().is_empty() || parsed.password().is_some();
-    let _ = parsed.set_username("");
-    let _ = parsed.set_password(None);
-    parsed.set_query(None);
-    parsed.set_fragment(None);
-    let text = parsed.to_string();
-    if had_credentials {
-        text.replacen("://", "://***@", 1)
-    } else {
-        text
-    }
+// Only a numeric version belongs in the report. A wrapper can print
+// arbitrary diagnostics, including private configuration, on either pipe.
+fn version(text: &str) -> Option<&str> {
+    text.split_whitespace().take(2).find_map(|part| {
+        let value = part.strip_prefix('v').unwrap_or(part);
+        let numeric = (2..=3).contains(&value.split('.').count())
+            && value
+                .split('.')
+                .all(|p| !p.is_empty() && p.len() <= 6 && p.bytes().all(|b| b.is_ascii_digit()));
+        numeric.then_some(value)
+    })
 }
 
 fn platform() -> String {
@@ -247,23 +207,11 @@ fn env_names() -> Vec<String> {
     let mut names: Vec<String> = env::vars_os()
         .filter_map(|(key, _)| key.into_string().ok())
         .filter(|key| key.starts_with("TOTEMCLI_") || key.starts_with("TOTEMCODE_"))
+        .filter(|key| key.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_'))
         .collect();
     names.sort();
     names.dedup();
     names
-}
-
-fn pool_count(dir: &Path) -> Option<String> {
-    let path = dir.join("model-pool");
-    if !path.try_exists().unwrap_or(false) {
-        return Some("0 saved member(s)".to_owned());
-    }
-    let data = crate::journal::read_bounded(&path, 128 * 1024).ok()?;
-    let members: Vec<crate::provider::pool::Spec> = serde_json::from_slice(&data).ok()?;
-    members
-        .iter()
-        .all(|spec| !spec.id.is_empty() && !spec.model.is_empty())
-        .then(|| format!("{} saved member(s)", members.len()))
 }
 
 fn home_dir() -> Result<PathBuf, &'static str> {
@@ -312,9 +260,7 @@ pub fn run() -> bool {
         }
         match find_on_path("xcrun") {
             Some(xcrun) => match probe(&xcrun, &["--find", "clang"], PROBE_TIMEOUT, &[]) {
-                Some(path) => {
-                    lines.push(format!("  [PASS] clang     · xcrun --find clang · {path}"))
-                }
+                Some(_) => lines.push("  [PASS] clang     · available through xcrun".to_owned()),
                 None => {
                     failures += 1;
                     lines.push("  [FAIL] clang     · xcrun --find clang failed".to_owned());
@@ -325,52 +271,36 @@ pub fn run() -> bool {
                 lines.push("  [FAIL] clang     · xcrun not found on PATH".to_owned());
             }
         }
-    } else {
-        lines.push(
-            "  [info] sandbox-exec · n/a on this platform · isolated verifier is macOS-only"
-                .to_owned(),
-        );
-        lines.push("  [info] clang     · n/a on this platform · xcrun is macOS-only".to_owned());
-        lines.push(
-            "  [info] isolator  · python3/pytest remain required on every platform; only sandbox-exec and xcrun are macOS-only"
-                .to_owned(),
-        );
-    }
-    match find_on_path("python3") {
-        Some(python) => {
-            match probe(&python, &["--version"], PROBE_TIMEOUT, &[]) {
-                Some(version) => lines.push(format!(
-                    "  [PASS] python3   · {} · {version}",
-                    display_path(&python)
-                )),
-                None => {
-                    failures += 1;
-                    lines.push(format!(
-                        "  [FAIL] python3   · {} · --version failed",
-                        display_path(&python)
-                    ));
-                }
-            }
-            // Isolated mode drops the caller's cwd, PYTHONPATH and user site;
-            // plugin autoload stays off so entry points cannot run code here.
-            match probe(
-                &python,
-                &["-I", "-c", "import pytest; print(pytest.__version__)"],
+        let python = find_on_path("python3");
+        let detected = python
+            .as_deref()
+            .and_then(|path| probe(path, &["-I", "-S", "--version"], PROBE_TIMEOUT, &[]));
+        if let Some(v) = detected.as_deref().and_then(version) {
+            lines.push(format!("  [PASS] python3   · {v}"));
+        } else {
+            failures += 1;
+            lines.push("  [FAIL] python3   · missing or version check failed".to_owned());
+        }
+        // Match the verifier's isolated import path. Skip .pth files and plugins.
+        let pytest = python.as_deref().and_then(|path| {
+            let script = "import sys, sysconfig\nsys.path.append(sysconfig.get_path('purelib'))\nimport pytest\nprint(pytest.__version__)";
+            probe(
+                path,
+                &["-I", "-S", "-B", "-c", script],
                 PROBE_TIMEOUT,
                 &[("PYTEST_DISABLE_PLUGIN_AUTOLOAD", "1")],
-            ) {
-                Some(version) => lines.push(format!("  [PASS] pytest    · importable · {version}")),
-                None => {
-                    failures += 1;
-                    lines.push("  [FAIL] pytest    · not importable for this python3".to_owned())
-                }
-            }
+            )
+        });
+        if let Some(v) = pytest.as_deref().and_then(version) {
+            lines.push(format!("  [PASS] pytest    · {v}"));
+        } else {
+            lines.push(
+                "  [info] pytest    · unavailable for this python3, needed only for --pytest"
+                    .to_owned(),
+            );
         }
-        None => {
-            failures += 1;
-            lines.push("  [FAIL] python3   · not found on PATH".to_owned());
-            lines.push("  [FAIL] pytest    · not checked · python3 missing".to_owned());
-        }
+    } else {
+        lines.push("  [info] Isolated test execution is available only on macOS.".to_owned());
     }
 
     lines.push(String::new());
@@ -379,49 +309,53 @@ pub fn run() -> bool {
         Ok(home) => {
             let dir = home.join(".totemcode");
             lines.push("  path        ~/.totemcode".to_owned());
-            if dir.try_exists().unwrap_or(false) {
-                #[cfg(unix)]
-                let mode = dir.symlink_metadata().ok().map(|meta| {
-                    use std::os::unix::fs::PermissionsExt;
-                    format!("0{:03o}", meta.permissions().mode() & 0o777)
-                });
-                #[cfg(not(unix))]
-                let mode: Option<String> = None;
-                match crate::journal::ensure_private(&dir, false) {
-                    Ok(()) => {
-                        let suffix = mode
-                            .as_deref()
-                            .map_or(String::new(), |mode| format!(" · mode {mode}"));
-                        lines.push(format!("  [PASS] exists  yes{suffix}"));
-                    }
-                    Err(error) => {
-                        failures += 1;
-                        let suffix = mode
-                            .as_deref()
-                            .map_or(String::new(), |mode| format!(" · mode {mode}"));
+            match dir.symlink_metadata() {
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    lines.push(
+                        "  exists      no · created on first connection or session".to_owned(),
+                    );
+                }
+                Ok(meta) if crate::journal::ensure_private(&dir, false).is_ok() => {
+                    #[cfg(unix)]
+                    {
+                        use std::os::unix::fs::PermissionsExt;
                         lines.push(format!(
-                            "  [FAIL] exists  yes{suffix} · {} (expected a private 0700 directory)",
-                            crate::provider::clean(&error.to_string())
+                            "  [PASS] exists  yes · mode 0{:03o}",
+                            meta.permissions().mode() & 0o777
                         ));
                     }
-                }
-                let connections = if dir.join("connections").is_file() {
-                    "present"
-                } else {
-                    "missing"
-                };
-                lines.push(format!("  connections {connections}"));
-                match pool_count(&dir) {
-                    Some(pool) => lines.push(format!("  pool        {pool}")),
-                    None => {
-                        failures += 1;
-                        lines.push("  [FAIL] pool        unreadable saved pool".to_owned());
+                    #[cfg(not(unix))]
+                    lines.push("  [PASS] exists  yes".to_owned());
+
+                    // Use the same metadata checks as startup. Neither loader reads keys.
+                    match provider::connection::Saved::load() {
+                        Ok(saved) => lines.push(format!(
+                            "  connections {} saved server(s)",
+                            saved.servers.len()
+                        )),
+                        Err(_) => {
+                            failures += 1;
+                            lines.push(
+                                "  [FAIL] connections · invalid or unreadable settings".to_owned(),
+                            );
+                        }
+                    }
+                    match provider::pool::stored() {
+                        Ok(pool) => {
+                            lines.push(format!("  pool        {} saved member(s)", pool.len()))
+                        }
+                        Err(_) => {
+                            failures += 1;
+                            lines.push("  [FAIL] pool        unreadable saved pool".to_owned());
+                        }
                     }
                 }
-            } else {
-                lines.push("  exists      no · created on first connection or session".to_owned());
-                lines.push("  connections missing".to_owned());
-                lines.push("  pool        0 saved member(s)".to_owned());
+                _ => {
+                    failures += 1;
+                    lines.push(
+                        "  [FAIL] Expected a private 0700 directory. Settings skipped.".to_owned(),
+                    );
+                }
             }
         }
         Err(reason) => {
@@ -441,45 +375,38 @@ pub fn run() -> bool {
             names.join(", ")
         }
     ));
-    match crate::provider::config("TOTEMCLI_BASE_URL") {
-        Some(url) => lines.push(format!("  base URL    {}", redact_url(&url))),
-        None => lines.push(format!(
-            "  base URL    not set · default {}",
-            crate::provider::DEFAULT_BASE
-        )),
-    }
-    lines.push(format!(
-        "  router URL  {}",
-        if crate::provider::config("TOTEMCLI_ROUTER_URL").is_some() {
+    // A valid base URL can still carry a private identifier in its path.
+    for (label, key) in [
+        ("base URL", "TOTEMCLI_BASE_URL"),
+        ("router URL", "TOTEMCLI_ROUTER_URL"),
+        ("agents", "TOTEMCLI_AGENTS"),
+    ] {
+        let status = if provider::setting(key).is_some() {
             "set"
         } else {
             "not set"
-        }
-    ));
-    lines.push(format!(
-        "  agents      {}",
-        if crate::provider::config("TOTEMCLI_AGENTS").is_some() {
-            "set (TOTEMCLI_AGENTS)"
-        } else {
-            "not set"
-        }
-    ));
+        };
+        lines.push(format!("  {label:<12}{status}"));
+    }
+    if provider::Provider::new().is_err() {
+        failures += 1;
+        lines.push("  [FAIL] Check the base URL and router environment settings.".to_owned());
+    }
 
     lines.push(String::new());
     lines.push("Native CLIs".to_owned());
-    for name in ["codex", "claude"] {
-        match find_on_path(name) {
-            Some(path) => match probe(&path, &["--version"], VERSION_TIMEOUT, &[]) {
-                Some(version) => {
-                    lines.push(format!("  {name:<12}{} · {version}", display_path(&path)))
-                }
-                None => lines.push(format!(
-                    "  {name:<12}{} · --version failed or timed out",
-                    display_path(&path)
-                )),
-            },
-            None => lines.push(format!("  {name:<12}not found on PATH")),
-        }
+    for adapter in Adapter::ALL {
+        let name = adapter.program();
+        let Some(path) = adapter.executable() else {
+            lines.push(format!("  {name:<12}not found on PATH"));
+            continue;
+        };
+        let output = probe(&path, &["--version"], VERSION_TIMEOUT, &[]);
+        let shown = output
+            .as_deref()
+            .and_then(version)
+            .unwrap_or("version unavailable");
+        lines.push(format!("  {name:<12}installed · {shown}"));
     }
 
     lines.push(String::new());
@@ -502,48 +429,22 @@ pub fn run() -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{HIDDEN_URL, VERSION_TIMEOUT, first_line, redact_url, run_capture};
-    use std::{
-        path::Path,
-        time::{Duration, Instant},
-    };
+    use super::{first_line, run_capture, version};
+    use std::time::{Duration, Instant};
 
     #[test]
-    fn redacts_url_credentials_and_query() {
-        assert_eq!(
-            redact_url("https://user:secret@example.com/v1?key=1"),
-            "https://***@example.com/v1"
-        );
-        assert_eq!(
-            redact_url("http://127.0.0.1:11434/v1"),
-            "http://127.0.0.1:11434/v1"
-        );
-        assert_eq!(
-            redact_url("https://[::1]:8080/v1#frag"),
-            "https://[::1]:8080/v1"
-        );
-    }
-
-    #[test]
-    fn malformed_url_shapes_never_leak() {
-        // Every shape proven to leak verbatim under the old hand-rolled parser.
-        for leaked in [
-            "user:SECRET@host/v1",
-            "https://user:pa/ss@host/v1",
-            r"https:\\user:SECRET@host",
-            "//user:SECRET@host/v1",
-            "https:user:SECRET@host/v1",
-            "https://user:pa?ss@host/v1",
+    fn only_numeric_versions_reach_the_report() {
+        assert_eq!(version("codex-cli 1.24.0 extra"), Some("1.24.0"));
+        assert_eq!(version("2.1.4 (Claude Code)"), Some("2.1.4"));
+        assert_eq!(version("Python 3.13.2"), Some("3.13.2"));
+        for diagnostic in [
+            "private-output",
+            "token=1.2.3",
+            "https://example.invalid/1.2.3",
+            "v3.14.0-private",
         ] {
-            let shown = redact_url(leaked);
-            assert_eq!(shown, HIDDEN_URL, "{leaked}");
-            assert!(
-                !shown.contains("SECRET") && !shown.contains("pa"),
-                "{leaked}"
-            );
+            assert_eq!(version(diagnostic), None);
         }
-        assert_eq!(redact_url("not a url"), HIDDEN_URL);
-        assert_eq!(redact_url("ftp://user:secret@host/v1"), HIDDEN_URL);
     }
 
     #[cfg(unix)]
@@ -558,30 +459,15 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn child_env_is_cleared() {
-        let (_dir, program) = fake_program("#!/bin/sh\necho \"canary=$DOCTOR_TEST_CANARY\"\n");
-        // SAFETY: only this test uses this variable name.
-        unsafe { std::env::set_var("DOCTOR_TEST_CANARY", "sk-CANARY-12345") };
-        let (_, out) = run_capture(&program, &[], Duration::from_secs(2), &[]).unwrap();
-        assert!(!out.contains("sk-CANARY-12345"), "{out}");
-        unsafe { std::env::remove_var("DOCTOR_TEST_CANARY") };
-    }
-
-    #[cfg(unix)]
-    #[test]
     fn grandchild_holding_pipe_cannot_block_past_timeout() {
         let (_dir, program) = fake_program("#!/bin/sh\nsleep 5 &\necho done\n");
         let started = Instant::now();
-        let result = run_capture(&program, &[], Duration::from_millis(300), &[]);
+        let _ = run_capture(&program, &[], Duration::from_millis(300), &[]);
         assert!(
             started.elapsed() < Duration::from_secs(2),
             "{:?}",
             started.elapsed()
         );
-        // Either the pipe drains before EOF or the deadline wins; never 5s.
-        let _ = result;
-        let _ = Path::new("");
-        let _ = VERSION_TIMEOUT;
     }
 
     #[cfg(unix)]
