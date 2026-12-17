@@ -2,6 +2,7 @@
 name = "totemcli"
 version = "0.5.1"
 edition = "2024"
+rust-version = "1.95"
 description = "A terminal coding assistant for personal models, reviewable edits and isolated regression checks"
 readme = "README.md"
 license = "MIT"

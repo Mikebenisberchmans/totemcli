@@ -10,7 +10,7 @@ A bug report with a small, reproducible project is a great first contribution. D
 
 ## Get started
 
-[Fork TotemCLI](https://github.com/brandontautuan/totemcli/fork) into your account. On macOS or Linux, install [stable Rust](https://rustup.rs/), Git, Make and Python 3.10 or newer. Replace `YOUR-USERNAME` with your GitHub username, then run these commands.
+[Fork TotemCLI](https://github.com/brandontautuan/totemcli/fork) into your account. On macOS or Linux, install [stable Rust](https://rustup.rs/) 1.95 or newer, Git, Make and Python 3.10 or newer. Replace `YOUR-USERNAME` with your GitHub username, then run these commands.
 
 ```sh
 git clone https://github.com/YOUR-USERNAME/totemcli.git
