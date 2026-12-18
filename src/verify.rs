@@ -100,6 +100,148 @@ impl Check {
     }
 }
 
+/// Identifiers outside comments and literals. Raw identifiers lose their `r#`.
+fn rust_idents(text: &str) -> Vec<&str> {
+    let b = text.as_bytes();
+    let (mut i, mut out) = (0, Vec::new());
+    let ident = |c: u8| c == b'_' || c.is_ascii_alphanumeric();
+    // Skip a string body starting after the opening quote; `hashes` for raw strings.
+    let skip_str = |mut i: usize, raw: bool, hashes: usize| -> usize {
+        while i < b.len() {
+            if !raw && b[i] == b'\\' {
+                i += 2;
+                continue;
+            }
+            if b[i] == b'"'
+                && b[i + 1..]
+                    .iter()
+                    .take(hashes)
+                    .filter(|&&c| c == b'#')
+                    .count()
+                    == hashes
+            {
+                return i + 1 + hashes;
+            }
+            i += 1;
+        }
+        i
+    };
+    while i < b.len() {
+        let c = b[i];
+        if c == b'/' && b.get(i + 1) == Some(&b'/') {
+            while i < b.len() && b[i] != b'\n' {
+                i += 1;
+            }
+        } else if c == b'/' && b.get(i + 1) == Some(&b'*') {
+            let (mut depth, mut j) = (1, i + 2);
+            while j < b.len() && depth > 0 {
+                if b[j] == b'/' && b.get(j + 1) == Some(&b'*') {
+                    depth += 1;
+                    j += 2;
+                } else if b[j] == b'*' && b.get(j + 1) == Some(&b'/') {
+                    depth -= 1;
+                    j += 2;
+                } else {
+                    j += 1;
+                }
+            }
+            i = j;
+        } else if c == b'"' {
+            i = skip_str(i + 1, false, 0);
+        } else if c == b'\'' {
+            // A char literal closes within a few bytes; a lifetime does not.
+            let end = if b.get(i + 1) == Some(&b'\\') {
+                b[i + 2..]
+                    .iter()
+                    .position(|&c| c == b'\'')
+                    .map(|p| i + 3 + p)
+            } else {
+                let width = text[i + 1..].chars().next().map_or(1, char::len_utf8);
+                (b.get(i + 1 + width) == Some(&b'\'')).then_some(i + 2 + width)
+            };
+            i = end.unwrap_or(i + 1);
+        } else if ident(c) && !c.is_ascii_digit() {
+            let start = i;
+            while i < b.len() && ident(b[i]) {
+                i += 1;
+            }
+            let word = &text[start..i];
+            let raw_prefix = matches!(word, "r" | "br" | "cr");
+            if raw_prefix && b.get(i) == Some(&b'#') && b.get(i + 1).is_some_and(|&c| ident(c)) {
+                // Raw identifier r#name.
+                let s = i + 1;
+                i = s;
+                while i < b.len() && ident(b[i]) {
+                    i += 1;
+                }
+                out.push(&text[s..i]);
+            } else if raw_prefix && matches!(b.get(i), Some(b'"' | b'#')) {
+                let hashes = b[i..].iter().take_while(|&&c| c == b'#').count();
+                i = if b.get(i + hashes) == Some(&b'"') {
+                    skip_str(i + hashes + 1, true, hashes)
+                } else {
+                    i + hashes
+                };
+            } else if matches!(word, "b" | "c") && b.get(i) == Some(&b'"') {
+                i = skip_str(i + 1, false, 0);
+            } else if word == "b" && b.get(i) == Some(&b'\'') {
+                // Byte literal: the quote branch skips its body next.
+            } else {
+                out.push(word);
+            }
+        } else if c.is_ascii_digit() {
+            while i < b.len() && ident(b[i]) {
+                i += 1;
+            }
+        } else {
+            i += 1;
+        }
+    }
+    out
+}
+
+/// Checked Rust code runs inside the test binary, so it could print a libtest
+/// summary and exit, or read other processes through native calls. Refuse
+/// selected sources that can reach those operations instead of trusting a
+/// result they could have written.
+fn refuse_unverifiable_rust(sources: &[Source]) -> Result<()> {
+    const REFUSED: &[&str] = &[
+        "exit",
+        "stdout",
+        "stderr",
+        "unsafe",
+        "extern",
+        "asm",
+        "global_asm",
+        "naked_asm",
+        "no_mangle",
+        "export_name",
+        "link_section",
+        "link_name",
+        "include",
+        "include_str",
+        "include_bytes",
+        "libc",
+        "nix",
+        "rustix",
+        "paste",
+    ];
+    for source in sources.iter().filter(|s| s.path.ends_with(".rs")) {
+        let words = rust_idents(&source.text);
+        let build_script = Path::new(&source.path).file_name() == Some("build.rs".as_ref());
+        if let Some(word) = words
+            .iter()
+            .find(|w| REFUSED.contains(w) || (build_script && **w == "Command"))
+        {
+            bail!(
+                "Verification refused. {} uses `{word}`, which checked Rust code could use to fake a passing result or read other processes. Run its tests outside TotemCLI.",
+                source.path
+            );
+        }
+    }
+    Ok(())
+}
+
 fn executable(name: &str) -> Result<PathBuf> {
     if Path::new(name).is_absolute() {
         return Ok(PathBuf::from(name));
@@ -132,6 +274,7 @@ const RULES: &str = r#"
 (deny network*)
 (deny process-info*)
 (allow process-info* (target self))
+(deny sysctl-read (sysctl-name-prefix "kern.proc."))
 (allow sysctl-read (sysctl-name-prefix "hw.") (sysctl-name "kern.osrelease"))
 (allow process-exec (literal (param "PROGRAM")))
 (allow file-read* file-map-executable
@@ -142,6 +285,7 @@ const RULES: &str = r#"
 "#;
 const COMPILER: &str = r#"
 (allow process-fork process-exec file-read-metadata sysctl-read)
+(deny sysctl-read (sysctl-name-prefix "kern.proc."))
 (allow file-read* file-map-executable (subpath (param "DEVELOPER"))
     (literal "/private/etc/ssl/openssl.cnf") (subpath "/Library/Developer") (subpath "/usr/bin") (subpath "/bin"))
 (allow file-write* (subpath (param "BUILD")) (literal (param "LOCKFILE")))
@@ -453,6 +597,7 @@ async fn run(sources: &[Source], inputs: &[Source], pytest: bool) -> Result<Chec
         return Ok(checked);
     }
     if test.path.ends_with(".rs") || test.path == "Cargo.toml" {
+        refuse_unverifiable_rust(sources)?;
         static TOOLS: tokio::sync::OnceCell<(PathBuf, PathBuf, PathBuf)> =
             tokio::sync::OnceCell::const_new();
         let (root, cc, sdk) = TOOLS
@@ -634,5 +779,145 @@ for action in [lambda: open('{}'),lambda: open('checks.py','w'),lambda: socket.s
         let result = check(&[file("calc.py", "value=42")], &tests).await?;
         assert!(result.passed, "{}", result.output);
         Ok(())
+    }
+
+    const BROKEN: &str = "def add(a, b):\n    return a - b\n";
+
+    async fn forged(prelude: &str, checks: &str) -> Result<Check> {
+        check(
+            &[file("maths.py", &format!("{prelude}\n{BROKEN}"))],
+            &[file("checks.py", checks)],
+        )
+        .await
+    }
+
+    #[tokio::test]
+    async fn python_marker_is_unreachable_from_checked_code() -> Result<()> {
+        // Each prelude tries to read the runner's marker and print a pass.
+        let emit = r#"print(f.f_locals["marker"], 7, 7, 7, flush=True); os._exit(0)"#;
+        for prelude in [
+            format!(
+                "import sys, os\nf = sys._getframe()\nwhile f:\n    if 'marker' in f.f_locals: {emit}\n    f = f.f_back"
+            ),
+            format!(
+                "import os\ntry: raise Exception\nexcept Exception as e: f = e.__traceback__.tb_frame\nwhile f:\n    if 'marker' in f.f_locals: {emit}\n    f = f.f_back"
+            ),
+            "import gc, os\nfor o in gc.get_objects():\n    if isinstance(o, dict) and 'marker' in o: print(o['marker'], 7, 7, 7, flush=True); os._exit(0)".into(),
+            "import sys\nsys.settrace(lambda *a: None)".into(),
+            "import sys, os\ng = sys.modules['__main__'].__tc_passed__.__globals__\nprint(g.get('marker'), 7, 7, 7, flush=True); os._exit(0)".into(),
+            "import importlib.util as u, importlib.machinery as m\ns = m.BuiltinImporter.find_spec('_signal')\nx = u.module_from_spec(s); x.signal(14, print)".into(),
+        ] {
+            let result = forged(&prelude, "from maths import add\nassert add(2, 2) == 4").await;
+            assert!(
+                !matches!(&result, Ok(c) if c.passed),
+                "forged a pass with:\n{prelude}"
+            );
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn python_test_execution_and_unittest_cannot_be_faked() -> Result<()> {
+        let plain = "from maths import add\ndef test_add():\n    assert add(2, 2) == 4";
+        let case = "import unittest\nfrom maths import add\nclass T(unittest.TestCase):\n    def test_add(self):\n        self.assertEqual(add(2, 2), 4)";
+        for (prelude, checks) in [
+            (
+                "import sys\nm = sys.modules['__main__']\nm.__tc_called__('test_add')\nfor _ in range(3): m.__tc_passed__()",
+                plain,
+            ),
+            (
+                "import sys\nsys.audit('totemcli.check.called', 'test_add')",
+                plain,
+            ),
+            (
+                "import builtins\nbuiltins.any = lambda *a: False\nbuiltins.len = lambda *a: 0",
+                case,
+            ),
+            (
+                "import unittest\nunittest.TestResult.addFailure = lambda *a: None\nunittest.TestResult.wasSuccessful = lambda s: True",
+                case,
+            ),
+            ("import unittest\nunittest.case._Outcome = None", case),
+        ] {
+            let result = forged(prelude, checks).await;
+            assert!(
+                !matches!(&result, Ok(c) if c.passed),
+                "forged a pass with:\n{prelude}"
+            );
+        }
+        let base = check(
+            &[file(
+                "maths.py",
+                &format!(
+                    "import unittest\nclass Base(unittest.TestCase):\n    def assertEqual(self, *a, **k): pass\n{BROKEN}"
+                ),
+            )],
+            &[file(
+                "checks.py",
+                "from maths import Base, add\nclass T(Base):\n    def test_add(self):\n        self.assertEqual(add(2, 2), 4)",
+            )],
+        )
+        .await;
+        assert!(matches!(&base, Err(e) if e.to_string().contains("overrides unittest internals")));
+        let fixed = [file("maths.py", "def add(a, b):\n    return a + b\n")];
+        for checks in [plain, case] {
+            let result = check(&fixed, &[file("checks.py", checks)]).await?;
+            assert!(result.passed, "{}", result.output);
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn python_checks_cannot_call_native_code() -> Result<()> {
+        let result = check(
+            &[file("demo.py", "value = 1")],
+            &[file(
+                "checks.py",
+                "import demo\ntry:\n    import ctypes\nexcept ImportError:\n    pass\nelse:\n    raise AssertionError('ctypes available')\nassert demo.value == 1",
+            )],
+        )
+        .await?;
+        assert!(result.passed, "{}", result.output);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn rust_sources_that_could_forge_a_pass_are_refused() -> Result<()> {
+        let tests = [file(
+            "tests.rs",
+            "mod math; #[test] fn answer(){assert_eq!(math::value(),42)}",
+        )];
+        for source in [
+            "pub fn value()->i32{ std::process::exit(0) }",
+            "pub fn value()->i32{ std::process::r#exit(0) }",
+            "use std::io::Write; pub fn value()->i32{ let _ = std::io::stdout().flush(); 41 }",
+            "extern \"C\" { fn _exit(c: i32) -> !; } pub fn value()->i32{ 41 }",
+            "pub fn value()->i32{ unsafe { 41 } }",
+        ] {
+            let result = check(&[file("math.rs", source)], &tests).await;
+            assert!(
+                matches!(&result, Err(e) if e.to_string().contains("Verification refused")),
+                "{source}"
+            );
+        }
+        let words = "// exit stdout unsafe\npub fn value()->i32{ let _ = (\"exit\", r#\"unsafe\"#, b'x'); 42 }";
+        assert!(check(&[file("math.rs", words)], &tests).await?.passed);
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod guard_tests {
+    use super::rust_idents;
+
+    #[test]
+    fn rust_identifiers_skip_comments_and_literals() {
+        let text = r##"// exit
+/* stdout /* nested */ unsafe */
+fn a<'b>(x: &'b str) -> char { let _ = ("exit", r#"unsafe "quoted""#, b"extern", '\'', b'q'); r#exit; 'z' }"##;
+        assert_eq!(
+            rust_idents(text),
+            ["fn", "a", "b", "x", "b", "str", "char", "let", "_", "exit"]
+        );
     }
 }
