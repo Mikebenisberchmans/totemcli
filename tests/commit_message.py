@@ -16,9 +16,13 @@ sys.modules["check_commit_message"] = checker
 spec.loader.exec_module(checker)
 
 
+# CI sets GITHUB_ACTIONS=true, which switches the script to workflow annotations. Tests opt in explicitly.
+PLAIN_ENV = {key: value for key, value in os.environ.items() if key != "GITHUB_ACTIONS"}
+
+
 def run(*args, stdin=None, env=None):
     return subprocess.run(
-        [sys.executable, "-I", str(SCRIPT), *args], input=stdin, capture_output=True, text=True, env=env
+        [sys.executable, "-I", str(SCRIPT), *args], input=stdin, capture_output=True, text=True, env=env or PLAIN_ENV
     )
 
 
@@ -108,7 +112,7 @@ class CommandLine(unittest.TestCase):
         self.assertEqual(run("--title", "update stuff", "--warn-only").returncode, 0)
 
     def test_github_annotations_cannot_be_injected(self):
-        env = {**os.environ, "GITHUB_ACTIONS": "true"}
+        env = {**PLAIN_ENV, "GITHUB_ACTIONS": "true"}
         done = run("--title", "wip\n::error::forged", env=env)
         self.assertEqual(done.returncode, 1)
         for line in done.stdout.splitlines():
@@ -121,7 +125,7 @@ class Range(unittest.TestCase):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
         self.env = {
-            **os.environ,
+            **PLAIN_ENV,
             "HOME": self.tmp.name,
             "GIT_CONFIG_NOSYSTEM": "1",
             "GIT_AUTHOR_NAME": "A Person",
