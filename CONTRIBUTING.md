@@ -26,6 +26,7 @@ The first build downloads locked dependencies. Tests use temporary files, loopba
 | --- | --- |
 | Run one terminal test | `cargo build --locked && python3 tests/terminal.py -v -k same_file_reopen` |
 | Run Rust tests | `cargo test --locked --all-targets` |
+| Check a commit message | `python3 scripts/check-commit-message.py --title "Add terminal resize handling"` |
 | Check formatting, Clippy and script syntax | `make lint` |
 | Exercise optimized builds, interruptions and recovery | `make check-release` |
 | Measure the local CLI without inference | `python3 tests/latency.py -n 30 target/release/totemcli` |
@@ -39,6 +40,18 @@ Linux covers portable behavior. Isolated verification requires macOS with the Xc
 - [Provider](src/provider.rs) and [native adapters](src/native.rs) handle dispatch. Keep extra workers and sharing across accounts under user control.
 - [Repair](src/solve.rs), [verification](src/verify.rs) and [workspace](src/workspace.rs) enforce the review boundary. Models propose changes. Only the operator can authorize writes.
 - [Terminal tests](tests/terminal.py) exercise the CLI through a real pseudo-terminal. Use small synthetic fixtures and add a regression for the behavior you change.
+
+## Commit messages
+
+Write the subject so a reader of `git log` can tell what changed. A pull request is squashed into one commit, so its title is what lands on `main`. The title is what CI enforces. Commits inside your branch only get a warning.
+
+- Start with a capital letter (`Add terminal resize handling`) or a type prefix (`fix: handle empty input`, `feat(cli): add --quiet`). The types are feat, fix, docs, style, refactor, perf, test, build, ci, chore and revert.
+- Use at least three words that say what changed. `wip`, `fix` and `update stuff` are rejected.
+- Leave off a trailing `.`, `,`, `;`, `:`, `!` or `?`.
+- Put a blank line between the subject and any body.
+- Fold `fixup!`, `squash!` and `amend!` commits into their targets with `git rebase -i --autosquash` before you open the pull request.
+
+There are no line-length limits. Merge commits and Dependabot commits are skipped. Check a message yourself with `python3 scripts/check-commit-message.py FILE`, or a whole branch with `python3 scripts/check-commit-message.py --range origin/main..HEAD`.
 
 ## Submit a pull request
 

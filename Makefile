@@ -6,10 +6,11 @@ check: lint test
 lint:
 	cargo fmt --all --check
 	cargo clippy --locked --all-targets -- -D warnings
-	python3 -m compileall -q src tests
+	python3 -m compileall -q src tests scripts
 	bash -n examples/totemcli-aws
 
 test:
+	python3 tests/commit_message.py
 	cargo test --locked --all-targets
 	cargo build --locked
 	TC_BUILD=debug python3 tests/terminal.py -v
