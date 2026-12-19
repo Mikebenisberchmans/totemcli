@@ -51,6 +51,10 @@ class Subjects(unittest.TestCase):
             with self.subTest(subject=subject):
                 self.assertIn("autosquash", checker.check_subject(subject)[0])
 
+    def test_allow_fixup_accepts_autosquash_commits(self):
+        self.assertEqual(checker.check_subject("fixup! Add the thing now", allow_fixup=True), [])
+        self.assertTrue(checker.check_subject("wip", allow_fixup=True), "other rules still apply")
+
     def test_requires_capital_or_type_prefix(self):
         self.assertTrue(checker.check_subject("add terminal resize handling"))
         self.assertEqual(checker.check_subject("docs: add terminal resize notes"), [])
@@ -104,6 +108,8 @@ class CommandLine(unittest.TestCase):
             self.assertIn("CONTRIBUTING.md#commit-messages", done.stdout)
             self.assertEqual(run("-", stdin="Add terminal resize handling\n").returncode, 0)
             self.assertEqual(run("-", stdin="wip\n").returncode, 1)
+            self.assertEqual(run("-", stdin="fixup! Add the thing now\n").returncode, 1)
+            self.assertEqual(run("-", "--allow-fixup", stdin="fixup! Add the thing now\n").returncode, 0)
             self.assertEqual(run(str(Path(tmp, "missing"))).returncode, 2)
 
     def test_title(self):

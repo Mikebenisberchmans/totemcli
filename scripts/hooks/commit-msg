@@ -1,0 +1,11 @@
+#!/bin/sh
+# Optional hook, enabled by `make hooks`. Skip it once with `git commit --no-verify`.
+# Checks the commit message. fixup!/squash!/amend! commits are allowed here so that
+# `git commit --fixup` works. CI and `make preflight` ask you to autosquash them.
+set -eu
+if ! command -v python3 > /dev/null 2>&1; then
+	echo "commit-msg: python3 not found, skipping the message check" >&2
+	exit 0
+fi
+root=$(git rev-parse --show-toplevel)
+exec python3 "$root/scripts/check-commit-message.py" --allow-fixup "$1"

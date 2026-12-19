@@ -28,6 +28,8 @@ The first build downloads locked dependencies. Tests use temporary files, loopba
 | Run Rust tests | `cargo test --locked --all-targets` |
 | Check a commit message | `python3 scripts/check-commit-message.py --title "Add terminal resize handling"` |
 | Check formatting, Clippy and script syntax | `make lint` |
+| Check your commit messages and the lint steps before you push | `make preflight` |
+| Run the message and format checks on every commit | `make hooks` |
 | Exercise optimized builds, interruptions and recovery | `make check-release` |
 | Measure the local CLI without inference | `python3 tests/latency.py -n 30 target/release/totemcli` |
 
@@ -51,7 +53,9 @@ Write the subject so a reader of `git log` can tell what changed. A pull request
 - Put a blank line between the subject and any body.
 - Fold `fixup!`, `squash!` and `amend!` commits into their targets with `git rebase -i --autosquash` before you open the pull request.
 
-There are no line-length limits. Merge commits and Dependabot commits are skipped. Check a message yourself with `python3 scripts/check-commit-message.py FILE`, or a whole branch with `python3 scripts/check-commit-message.py --range origin/main..HEAD`.
+There are no line-length limits. Merge commits and Dependabot commits are skipped. Check a message yourself with `python3 scripts/check-commit-message.py FILE`, or run `make preflight` to check every commit on your branch (against `origin/main`, or `make preflight BASE=upstream/main`) and then run `make lint`.
+
+To check as you commit, run `make hooks`. It points `core.hooksPath` at `scripts/hooks`, which has a `commit-msg` hook for the message rules and a `pre-commit` hook for `cargo fmt --all --check` only. The hooks are optional and off by default. `git commit --no-verify` skips them, and `git config --unset core.hooksPath` removes them. The commit-msg hook lets `fixup!` commits through so `git commit --fixup` works. `make preflight` and CI ask you to autosquash them first.
 
 ## Submit a pull request
 

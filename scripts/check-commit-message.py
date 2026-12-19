@@ -7,7 +7,8 @@ Standard library only. Usage:
     check-commit-message.py --title TEXT    a pull request title (subject rules only)
     check-commit-message.py --range SPEC    every commit `git log SPEC` lists, e.g. origin/main..HEAD
 
-Add --warn-only to report problems without failing. Exit status: 0 ok, 1 problems found, 2 usage or git error.
+Add --warn-only to report problems without failing. Add --allow-fixup to accept fixup!/squash!/amend! subjects, which
+the commit-msg hook does so that `git commit --fixup` keeps working. Exit status: 0 ok, 1 problems found, 2 usage or git error.
 
 The rules are deliberately small. There are no line-length limits. See "Commit messages" in CONTRIBUTING.md.
 """
@@ -47,12 +48,14 @@ class Problem(NamedTuple):
     reasons: list[str]
 
 
-def check_subject(subject: str) -> list[str]:
+def check_subject(subject: str, allow_fixup: bool = False) -> list[str]:
     """Return what is wrong with one subject line. An empty list means it passes."""
     subject = subject.rstrip()
     if not subject.strip():
         return ["subject is empty"]
     if FIXUP.match(subject):
+        if allow_fixup:
+            return []
         return ["fixup!/squash!/amend! commits must be folded in with `git rebase -i --autosquash`"]
     prefix = PREFIX.match(subject)
     description = subject[prefix.end():] if prefix else subject
@@ -82,13 +85,13 @@ def clean_message(text: str) -> list[str]:
     return lines
 
 
-def check_message(text: str, title_only: bool = False) -> tuple[str, list[str]]:
+def check_message(text: str, title_only: bool = False, allow_fixup: bool = False) -> tuple[str, list[str]]:
     """Return (subject, reasons). Merge commits pass without checks."""
     lines = clean_message(text)
     subject = lines[0] if lines else ""
     if MERGE.match(subject):
         return subject, []
-    reasons = check_subject(subject)
+    reasons = check_subject(subject, allow_fixup)
     if not title_only and len(lines) > 1 and lines[1].strip():
         reasons.append("second line must be blank; separate the subject from the body")
     return subject, reasons
@@ -140,11 +143,12 @@ def main(argv: list[str] | None = None) -> int:
     source.add_argument("--title", help="a pull request title")
     source.add_argument("--range", dest="spec", help="revisions to check, as git log takes them")
     parser.add_argument("--warn-only", action="store_true", help="report problems but exit 0")
+    parser.add_argument("--allow-fixup", action="store_true", help="accept fixup!/squash!/amend! subjects")
     args = parser.parse_args(argv)
 
     problems: list[Problem] = []
     if args.title is not None:
-        subject, reasons = check_message(args.title, title_only=True)
+        subject, reasons = check_message(args.title, title_only=True, allow_fixup=args.allow_fixup)
         if reasons:
             problems.append(Problem("pull request title", subject, reasons))
     elif args.file is not None:
@@ -153,7 +157,7 @@ def main(argv: list[str] | None = None) -> int:
         except OSError as error:
             print(f"error: {error}", file=sys.stderr)
             return 2
-        subject, reasons = check_message(text)
+        subject, reasons = check_message(text, allow_fixup=args.allow_fixup)
         if reasons:
             problems.append(Problem("commit message", subject, reasons))
     else:
@@ -165,7 +169,7 @@ def main(argv: list[str] | None = None) -> int:
         for sha, name, email, parents, message in commits:
             if len(parents) > 1 or is_dependabot(name, email):
                 continue
-            subject, reasons = check_message(message)
+            subject, reasons = check_message(message, allow_fixup=args.allow_fixup)
             if reasons:
                 problems.append(Problem(sha[:7], subject, reasons))
         print(f"Checked {len(commits)} commit(s) in {args.spec}.")
