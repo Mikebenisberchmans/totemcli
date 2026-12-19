@@ -28,6 +28,8 @@ The first build downloads locked dependencies. Tests use temporary files, loopba
 | Run Rust tests | `cargo test --locked --all-targets` |
 | Check a commit message | `python3 scripts/check-commit-message.py --title "Add terminal resize handling"` |
 | Check formatting, Clippy and script syntax | `make lint` |
+| Fail on rustdoc warnings, as CI does | `make doc` |
+| Run ShellCheck on the shell scripts, as CI does | `make shellcheck` |
 | Check your commit messages and the lint steps before you push | `make preflight` |
 | Run the message and format checks on every commit | `make hooks` |
 | Exercise optimized builds, interruptions and recovery | `make check-release` |
@@ -66,4 +68,4 @@ To check as you commit, run `make hooks`. It points `core.hooksPath` at `scripts
 
 Keep changes focused. Include the problem, test evidence and platform limits. For a terminal change, show a sanitized before and after at typical and narrow widths. For performance changes, report the comparison build and sample count. Add your preferred credit to [CONTRIBUTORS.md](CONTRIBUTORS.md) if you like.
 
-CI runs on pushes and pull requests with read-only repository access. It checks Linux, the optimized macOS build, workflow syntax and the locked dependencies. Keep live providers, account data, credentials and generated benchmark artifacts out of Git. Follow the [security policy](SECURITY.md) and [community guidelines](CODE_OF_CONDUCT.md).
+CI runs on pushes and pull requests with read-only repository access. It checks Linux, the optimized macOS build, `cargo check` on the oldest supported Rust (the `rust-version` in `Cargo.toml`), rustdoc warnings, ShellCheck, workflow syntax and the locked dependencies. On a pull request it also checks the title, which must follow the [commit message rules](#commit-messages), and warns about commits that break them. Because the pull request is squashed, only the title blocks a merge. Keep live providers, account data, credentials and generated benchmark artifacts out of Git. Follow the [security policy](SECURITY.md) and [community guidelines](CODE_OF_CONDUCT.md).

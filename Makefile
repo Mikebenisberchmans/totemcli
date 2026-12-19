@@ -1,7 +1,10 @@
-.PHONY: check lint test check-release install preflight hooks
+.PHONY: check lint test check-release install preflight hooks doc shellcheck
 
 # Branch point for the commit message check. Override it, for example: make preflight BASE=upstream/main
 BASE ?= origin/main
+
+# Shell scripts that CI runs through ShellCheck. List files, not npm/*, which also holds a README and JSON.
+SHELL_SCRIPTS = examples/totemcli-aws npm/run npm/pack.sh npm/smoke.sh $(wildcard scripts/hooks/*)
 
 # The normal contributor path uses local fixtures and never starts a real worker.
 check: lint test
@@ -30,6 +33,13 @@ test:
 	cargo test --locked --all-targets
 	cargo build --locked
 	TC_BUILD=debug python3 tests/terminal.py -v
+
+# Optional, and run by CI: rustdoc warnings fail, and so do ShellCheck findings (install shellcheck first).
+doc:
+	RUSTDOCFLAGS="-D warnings" cargo doc --locked --no-deps
+
+shellcheck:
+	shellcheck $(SHELL_SCRIPTS)
 
 check-release:
 	cargo test --locked --release --all-targets

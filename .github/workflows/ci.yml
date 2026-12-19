@@ -66,6 +66,50 @@ jobs:
           if [ "$RUNNER_OS" = macOS ]; then rust_build=release; fi
           node npm/test-launcher.cjs "target/$rust_build/totemcli"
 
+  msrv:
+    name: Rust 1.95 (MSRV)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      # Keep in step with rust-version in Cargo.toml. The first step fails if they differ.
+      RUSTUP_TOOLCHAIN: '1.95'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Check the toolchain matches Cargo.toml
+        run: grep -qx "rust-version = \"$RUSTUP_TOOLCHAIN\"" Cargo.toml
+      - name: Prepare Rust
+        run: |
+          rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --no-self-update
+          rustc --version
+          cargo --version
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          save-if: ${{ github.event_name == 'push' }}
+      - run: cargo check --locked --all-targets
+
+  docs-and-shell:
+    name: Rustdoc and ShellCheck
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Prepare Rust
+        run: |
+          rustup toolchain install stable --profile minimal --no-self-update
+          rustc --version
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          save-if: ${{ github.event_name == 'push' }}
+      - run: make doc
+      # ShellCheck comes with the runner image, so its version follows the image.
+      - run: |
+          shellcheck --version
+          make shellcheck
+
   audit:
     name: Dependencies and workflows
     runs-on: ubuntu-latest

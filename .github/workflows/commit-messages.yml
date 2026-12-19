@@ -1,0 +1,39 @@
+name: Commit messages
+
+# Separate from ci.yml so that editing a title reruns only this check, not the build matrix.
+on:
+  pull_request:
+    types: [opened, edited, synchronize, reopened]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: commit-messages-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  messages:
+    name: PR title and commits
+    # Dependabot titles are generated, and the script also skips its commits.
+    if: github.event.pull_request.user.login != 'dependabot[bot]'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      # The title lands on main when the pull request is squashed, so it must pass.
+      # It goes through the environment, never into the script text.
+      - name: Check the pull request title
+        env:
+          PR_TITLE: ${{ github.event.pull_request.title }}
+        run: python3 scripts/check-commit-message.py --title "$PR_TITLE"
+      # Intermediate commits are squashed away, so problems here only warn.
+      # Drop --warn-only to enforce them.
+      - name: Check the commits in the pull request
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: python3 scripts/check-commit-message.py --warn-only --range "$BASE_SHA..$HEAD_SHA"
